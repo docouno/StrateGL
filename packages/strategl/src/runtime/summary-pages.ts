@@ -269,14 +269,12 @@ export function prepareSummaryPages(
         const { peak } = region;
         const previous = regions[i]!;
         // A later height patch may promote the highest envelope in this region.
-        // Moving one member within the region preserves that envelope, even
-        // though the peak itself may keep its ID while changing position.
+        // Equal counts can conceal a new envelope even under a stationary peak.
         if (
           previous.peak?.rank === peak?.rank &&
           previous.peak?.u === peak?.u &&
           previous.peak?.v === peak?.v &&
-          (previous.count === region.count ||
-            promotionBounds(previous).maxHeightZ === promotionBounds(region).maxHeightZ)
+          promotionBounds(previous).maxHeightZ === promotionBounds(region).maxHeightZ
         ) {
           continue;
         }

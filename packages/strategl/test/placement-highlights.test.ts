@@ -533,18 +533,18 @@ test.each([
     expect(baseline.length).toBeGreaterThan(0);
     // n1 has two ports. Its markers must survive both a shared chunk and a
     // shift in the packed row when n0 (one port) leaves that chunk.
-    const neighbor = [...current.overlays].filter(([, overlay]) => {
-      const line = overlay.polylines[0]!;
-      return line.color === 'contact' && line.segments.length > 2 * SEGMENT_STRIDE;
-    });
-    expect(neighbor).toHaveLength(2);
+    const neighbors = () =>
+      [...current.overlays].filter(([, overlay]) => {
+        const line = overlay.polylines[0]!;
+        return line.color === 'contact' && line.segments.length > 2 * SEGMENT_STRIDE;
+      });
+    expect(neighbors()).toHaveLength(2);
 
     function accept(step: ReturnType<typeof placement.move>) {
       if (typeof step === 'string') {
         throw new Error(step);
       }
-      const { u, v } = step.point;
-      const edit = geometry.prepare(0, u, v);
+      const edit = geometry.prepare(step.positions);
       const publish = presentation.prepareMove(edit);
       edit.commit();
       step.commit();
@@ -552,6 +552,28 @@ test.each([
       return step.transaction;
     }
 
+    const swap = accept(placement.swap('n0', 'n1', placement.revision));
+    const { scene } = layout;
+    const exchanged = packScene({
+      ...layout,
+      scene: {
+        ...scene,
+        placements: scene.placements.map((row, i) => {
+          if (i > 1) return row;
+          const { u, v } = scene.placements[1 - i]!;
+          return { ...row, u, v };
+        }),
+      },
+    });
+    const fresh = createInteractionController({ snapshot: exchanged, ...interaction });
+    if (focused) fresh.setFocus('n0');
+    const swapped = draw(exchanged, fresh.getHighlights(), lod);
+    expect(current.strokes()).toEqual(swapped.strokes());
+    swapped.highlights.dispose();
+    accept(placement.undo(swap));
+    expect(current.strokes()).toEqual(baseline);
+
+    const neighbor = neighbors();
     // Same row, a new row among other selected neighbors, then an empty chunk.
     for (const [localU, localV] of [
       [1, 11],

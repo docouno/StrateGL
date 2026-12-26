@@ -28,6 +28,11 @@ function open(snapshot: SceneSnapshot, initial?: PlacementState) {
   return { placement, geometry };
 }
 
+function move(geometry: PlacementGeometry, rank: number, u: number, v: number) {
+  const { id } = geometry.snapshot.nodes[rank]!;
+  return geometry.prepare(new Map([[id, { u, v }]]));
+}
+
 function arrange(layout: GraphLayout, positions: readonly Point[]): GraphLayout {
   const { scene } = layout;
   const placements = scene.placements.map((row, i) => {
@@ -122,9 +127,9 @@ it('moves the last elevated row to an empty cell at a distant origin and refits 
     });
   }
 
-  const next = geometry.prepare(0, end.u, end.v);
+  const next = move(geometry, 0, end.u, end.v);
   expect([...next.chunks.keys()]).toEqual([0, ci]);
-  expect(next.address).toEqual({ chunk: ci, kind: 'nodes', row: 0 });
+  expect(next.addresses.get(0)!).toEqual({ chunk: ci, kind: 'nodes', row: 0 });
   expect(hits(geometry, start)).toEqual(['node', 'node']);
   expect(hits(geometry, end)).toEqual(['container', 'container']);
   expect(tree.entitySections!.filter(Boolean)).toHaveLength(0);
@@ -151,7 +156,7 @@ it('moves the last elevated row to an empty cell at a distant origin and refits 
     queryFrustumChunks(spatial.buildSpatialIndex(packScene(moved)), camera),
   );
   compare(geometry, moved);
-  geometry.prepare(0, start.u, start.v).commit();
+  move(geometry, 0, start.u, start.v).commit();
   compare(geometry, layout);
   expect(hits(geometry, start)).toEqual(['node', 'node']);
   expect(hits(geometry, end)).toEqual(['container', 'container']);
@@ -206,11 +211,11 @@ it('preserves the Float64 ceiling seen by a tangent isometric camera through mov
   };
   const query = () => queryFrustumChunks(geometry.index, camera);
   expect(query()).toEqual([0]);
-  const next = geometry.prepare(0, 31, 31);
+  const next = move(geometry, 0, 31, 31);
   next.commit();
-  const moved = geometry.snapshot.chunks[next.address.chunk]!.bounds.maxHeightZ;
+  const moved = geometry.snapshot.chunks[next.addresses.get(0)!.chunk]!.bounds.maxHeightZ;
   expect(query()).toEqual([]);
-  geometry.prepare(0, 1, 1).commit();
+  move(geometry, 0, 1, 1).commit();
   const restored = geometry.snapshot.chunks[0]!.bounds.maxHeightZ;
   expect({ moved, restored, visible: query() }).toEqual({
     moved: top,
@@ -231,18 +236,19 @@ it.each([
   const layout = elevated(height, neighbor);
   const source = packScene(layout);
   const { geometry } = open(source);
-  const next = geometry.prepare(0, 31, 31);
+  const next = move(geometry, 0, 31, 31);
   next.commit();
-  const ci = next.address.chunk;
+  const ci = next.addresses.get(0)!.chunk;
   expect(geometry.snapshot.chunks[ci]!.bounds.maxHeightZ).toBe(expected);
   const { geometry: restored } = open(source, {
     baseKey: 'grid',
     revision: 1,
+    automaticSlots: [],
     undoOf: null,
     patch: { nodePins: [{ nodeId: '0', explicitContainerId: 'root', localU: 31, localV: 31 }] },
   });
   expect(restored.snapshot.chunks[ci]!.bounds.maxHeightZ).toBe(expected);
-  restored.prepare(0, 1, 1).commit();
+  move(restored, 0, 1, 1).commit();
   compare(restored, layout);
 });
 
@@ -260,6 +266,7 @@ it('restores a padded source bound only when the original members return', () =>
     {
       baseKey: 'grid',
       revision: 3,
+      automaticSlots: [],
       undoOf: null,
       patch: {
         nodePins: [
@@ -270,8 +277,8 @@ it('restores a padded source bound only when the original members return', () =>
     },
   );
   expect(geometry.snapshot.chunks[0]!.bounds.maxHeightZ).toBe(2);
-  geometry.prepare(1, 29, 31).commit();
-  geometry.prepare(0, 1, 1).commit();
+  move(geometry, 1, 29, 31).commit();
+  move(geometry, 0, 1, 1).commit();
   expect(geometry.snapshot.chunks[0]!.bounds.maxHeightZ).toBe(9);
 });
 
@@ -281,9 +288,9 @@ it('retains a positive Float64 port that rounds to zero under a taller neighbor'
   const port = { id: 'out', side: 'uMin' as const, u: 0, v: 0.5, z: 2 ** -151 };
   nodes[0] = { ...nodes[0]!, ports: [port] };
   const { geometry } = open({ ...source, nodes });
-  const next = geometry.prepare(0, 31, 31);
+  const next = move(geometry, 0, 31, 31);
   next.commit();
-  expect(geometry.snapshot.chunks[next.address.chunk]!.bounds.maxHeightZ).toBe(port.z);
+  expect(geometry.snapshot.chunks[next.addresses.get(0)!.chunk]!.bounds.maxHeightZ).toBe(port.z);
 });
 
 it('never revisits object ports to refit a changed chunk', () => {
@@ -314,11 +321,11 @@ it('never revisits object ports to refit a changed chunk', () => {
   for (const object of [...nodes, ...landmarks]) {
     watch(object.ports, () => reads++);
   }
-  const next = geometry.prepare(0, 31, 31);
+  const next = move(geometry, 0, 31, 31);
   next.commit();
   expect(geometry.snapshot.chunks[0]!.bounds.maxHeightZ).toBe(top);
-  expect(geometry.snapshot.chunks[next.address.chunk]!.bounds.maxHeightZ).toBe(top);
-  geometry.prepare(0, 1, 1).commit();
+  expect(geometry.snapshot.chunks[next.addresses.get(0)!.chunk]!.bounds.maxHeightZ).toBe(top);
+  move(geometry, 0, 1, 1).commit();
   expect(reads).toBe(0);
   expect(nodes[0]!.ports[0]!.z).toBe(top);
   expect(reads).toBe(1);
@@ -331,6 +338,7 @@ it('keeps a pin on its base slot without duplicating the borrowed table', () => 
   const { placement, geometry } = open(source, {
     baseKey: 'grid',
     revision: 2,
+    automaticSlots: [],
     undoOf: null,
     patch: {
       nodePins: [{ nodeId: '0', explicitContainerId: 'root', localU: from.u, localV: from.v }],
@@ -350,6 +358,7 @@ it('recovers unsorted dependent pins in one pass and rewrites all shifted addres
   const { geometry } = open(source, {
     baseKey: 'grid',
     revision: 2,
+    automaticSlots: [],
     undoOf: null,
     patch: {
       nodePins: [
@@ -361,11 +370,11 @@ it('recovers unsorted dependent pins in one pass and rewrites all shifted addres
   const masked = geometry.targets.base!.entityChunks[0]!;
   compare(geometry, arrange(layout, [end, from]), masked);
   const within = { u: 21, v: 19 };
-  const local = geometry.prepare(0, within.u, within.v);
+  const local = move(geometry, 0, within.u, within.v);
   expect(local.chunks.size).toBe(1);
   local.commit();
   compare(geometry, arrange(layout, [within, from]), masked);
-  const cross = geometry.prepare(0, second.u, second.v);
+  const cross = move(geometry, 0, second.u, second.v);
   expect(cross.chunks.size).toBe(2);
   cross.commit();
   for (const [rank, address] of cross.addresses) {
@@ -376,7 +385,7 @@ it('recovers unsorted dependent pins in one pass and rewrites all shifted addres
     ]);
   }
   compare(geometry, arrange(layout, [second, from]));
-  geometry.prepare(0, within.u, within.v).commit();
+  move(geometry, 0, within.u, within.v).commit();
   compare(geometry, arrange(layout, [within, from]), masked);
   expect(source).toEqual(packScene(layout));
 });
@@ -406,7 +415,7 @@ it.each(['origin', 'source', 'destination', 'landmarks'] as const)(
       landmarks: chunks[ci]!.landmarks.spanU.buffer,
     }[field];
     structuredClone(buffer, { transfer: [buffer] });
-    expect(() => geometry.prepare(0, 19, 19)).toThrow(/detached/);
+    expect(() => move(geometry, 0, 19, 19)).toThrow(/detached/);
     expect(geometry.snapshot.chunks[0]).toBe(before[0]);
     expect(geometry.snapshot.chunks[ci]).toBe(before[ci]);
     expect(geometry.targets.entityChunks).toEqual(geometry.targets.base!.entityChunks);
@@ -432,7 +441,7 @@ it('uses bounded private pools when each chunk has independently transferable ta
     expect(targets[key][0]).not.toBe(targets.base![key][0]);
   }
   structuredClone(chunks[0]!.origin, { transfer: [chunks[0]!.origin.buffer] });
-  geometry.prepare(0, 19, 19).commit();
+  move(geometry, 0, 19, 19).commit();
   compare(geometry, arrange(layout, [{ u: 19, v: 19 }]), geometry.targets.base!.entityChunks[0]);
 });
 
@@ -493,19 +502,19 @@ it.each([100, 10_000, 100_000])(
     const rows = new Set<number>();
     watch(geometry.snapshot.chunks, (ci) => chunks.add(ci));
     watch(geometry.targets.chunkNodes, (ci) => rows.add(ci));
-    geometry.prepare(0, 5, 1).commit();
-    geometry.prepare(0, 1, 1).commit();
+    move(geometry, 0, 5, 1).commit();
+    move(geometry, 0, 1, 1).commit();
     expect(chunks).toEqual(new Set([0]));
     expect(rows).toEqual(chunks);
     expect(reads.size).toBe(1);
     expect(writes.size).toBe(0);
 
-    const next = geometry.prepare(0, 17, 1);
+    const next = move(geometry, 0, 17, 1);
     next.commit();
-    geometry.prepare(0, 1, 1).commit();
+    move(geometry, 0, 1, 1).commit();
     expect(rebuild).not.toHaveBeenCalled();
     expect(next.addresses.size).toBe(3);
-    expect(chunks).toEqual(new Set([0, next.address.chunk]));
+    expect(chunks).toEqual(new Set([0, next.addresses.get(0)!.chunk]));
     expect(rows).toEqual(chunks);
     const levels = spatial.decodeSpatialIndex(geometry.index).chunkTreeLevels.length;
     expect(writes.size).toBeGreaterThanOrEqual(levels);
@@ -518,3 +527,50 @@ it.each([100, 10_000, 100_000])(
     expect(rows.size).toBe(chunks.size);
   },
 );
+
+it('rebuilds each affected section once for a swap and its inverse from JSON', () => {
+  const base = layoutGraph(
+    {
+      containers: [root],
+      edges: [],
+      landmarks: [],
+      nodes: [
+        {
+          id: 'a',
+          containerId: 'root',
+          heightEnvelope: 3,
+          ports: [{ id: 'tip', side: 'uMax', u: 1, v: 0.5, z: 3 }],
+        },
+        { id: 'b', containerId: 'root', heightEnvelope: 1 },
+      ],
+    },
+    { minFreeSlots: 254, reserveRatio: 0 },
+  );
+  const source = { u: 1, v: 1 };
+  for (const target of [
+    { u: 3, v: 1 },
+    { u: 31, v: 31 },
+  ]) {
+    const initial = arrange(base, [source, target]);
+    const snapshot = packScene(initial);
+    const { placement, geometry } = open(snapshot);
+    const pair = placement.swap('a', 'b', 0);
+    if (typeof pair === 'string') throw new Error(pair);
+    const edit = geometry.prepare(pair.positions);
+    expect(edit.moved.size).toBe(2);
+    expect(edit.chunks.size).toBe(target.u === 3 ? 1 : 2);
+    compare(geometry, initial);
+    edit.commit();
+    pair.commit();
+    const swapped = arrange(base, [target, source]);
+    compare(geometry, swapped);
+    expect(snapshot).toEqual(packScene(initial));
+    const reopened = open(snapshot, JSON.parse(JSON.stringify(placement.save())) as PlacementState);
+    compare(reopened.geometry, swapped);
+    const undo = reopened.placement.undo(pair.transaction);
+    if (typeof undo === 'string') throw new Error(undo);
+    reopened.geometry.prepare(undo.positions).commit();
+    undo.commit();
+    compare(reopened.geometry, initial);
+  }
+});

@@ -123,7 +123,7 @@ function track(model: SummaryModel) {
 }
 
 it.each([100, 10_000, 100_000])(
-  'keeps one move and undo local in the adaptive hierarchy of %i nodes',
+  'keeps moves, swaps and undos local in the adaptive hierarchy of %i nodes',
   { timeout: 40_000 },
   (count) => {
     const binding = setup(count);
@@ -153,6 +153,10 @@ it.each([100, 10_000, 100_000])(
         placement.move('n0', { explicitContainerId: 'R', localU, localV: 1 }),
       );
       apply(placement.undo(transaction));
+    }
+    for (const other of ['n1', 'n2']) {
+      const pair = apply(placement.swap('n0', other, placement.revision));
+      apply(placement.undo(pair));
     }
     reads.checkTraversal();
   },

@@ -140,6 +140,7 @@ function setup(side: number, slots: readonly Slot[], metric = 1, portHeight = 0)
     camera,
     show,
     hit,
+    swap: (other: string) => publish(placement.swap('n0', other, placement.revision)),
     move,
     undo,
     patch,
@@ -384,8 +385,8 @@ it('discards a failed page preparation and keeps unrelated cells, branches and p
   const top = index.boxes.slice();
   const pages = structuredClone(probe.readPages());
   const point = { u: origin.u + 255, v: origin.v + 255 };
-  const geometry = binding.working!.prepare(0, point.u, point.v);
-  const draft = model.prepareMove!(0, point.u, point.v, geometry.addresses);
+  const geometry = binding.working!.prepare(new Map([['n0', point]]));
+  const draft = model.prepareMove!(geometry.moved, geometry.addresses);
   let staged = 0;
   expect(() =>
     (summary as EditableSummaryPages).prepareMove(
@@ -404,7 +405,7 @@ it('discards a failed page preparation and keeps unrelated cells, branches and p
   const transaction = probe.move([255, 255]);
   expect(index.levels.length).toBeGreaterThan(1);
   expect(draft.regions.size).toBeLessThan(before.length / 4);
-  expect(sections![draft.region]).not.toBe(before[draft.region]);
+  expect(sections![draft.terminals.get(0)!]).not.toBe(before[draft.terminals.get(0)!]);
   for (const [i, section] of sections!.entries()) {
     if (!draft.regions.has(i)) {
       expect(section).toBe(before[i]);
@@ -423,4 +424,41 @@ it('discards a failed page preparation and keeps unrelated cells, branches and p
     expect(local.pages.size).toBe(oldSize);
     expect(local.summary.blocks[0]!.filter((tile, j) => tile === tiles[j])).toHaveLength(3);
   }
+});
+
+it('rebinds promotion bounds when a stationary leader gains a taller neighbor in a swap', () => {
+  const initial: Slot[] = [
+    [63, 63],
+    [1, 1],
+    [3, 1],
+  ];
+  const swapped: Slot[] = [
+    [3, 1],
+    [1, 1],
+    [63, 63],
+  ];
+  const probe = setup(32, initial, 0);
+  const terminal = probe.model.regionByRank[1]!;
+  const region = probe.model.regions[terminal]!;
+  expect(region).toMatchObject({ peak: { id: 'n1' }, count: 2, bounds: { maxHeightZ: 3 } });
+  const transaction = probe.swap('n2');
+  expect(region).toMatchObject({ peak: { id: 'n1' }, count: 2, bounds: { maxHeightZ: 5 } });
+  const check = (slots: Slot[], value: number) => {
+    const fresh = setup(32, slots, value);
+    verify(probe, fresh);
+    expect(probe.model.regions).toEqual(fresh.model.regions);
+    for (const cut of ['leaves', 'full'] as const) {
+      probe.show(cut);
+      fresh.show(cut);
+      for (const slot of slots) {
+        expect(probe.hit(slot)).toEqual(fresh.hit(slot));
+      }
+    }
+  };
+  check(swapped, 0);
+  probe.patch(1);
+  expect(region.peak?.id).toBe('n0');
+  check(swapped, 1);
+  probe.undo(transaction);
+  check(initial, 1);
 });

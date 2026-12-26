@@ -192,8 +192,8 @@ for (const adaptive of [true, false]) {
         await expect(status(page)).toContainText('A · (5, 15) · Pinned');
         await position(page, 5, 15, true);
         expect(await saved(page)).toMatchObject({
-          state: { revision: 2, undoOf: { nodeId: 'A', from: { pinned: true } } },
-          transaction: { revision: 2, forward: { from: { slot: { localV: 17 } } } },
+          state: { revision: 2, undoOf: [{ nodeId: 'A', from: { pinned: true } }] },
+          transaction: { revision: 2, forward: [{ from: { slot: { localV: 17 } } }] },
         });
         expect(
           await page.evaluate(() => {

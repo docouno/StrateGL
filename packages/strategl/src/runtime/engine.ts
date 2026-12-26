@@ -734,7 +734,6 @@ export function installEngine(
     begin: (id) => input!.placement.begin(id),
     cancel: () => input?.placement.cancel() ?? false,
     publish(binding, draft, accepted) {
-      const { nodeId } = draft.transaction.forward;
       const { routing, targets, lod } = binding;
       const staged = binding.prepareMove(draft);
       const publishRoles = presentation!.prepareMove(staged.geometry);
@@ -745,15 +744,16 @@ export function installEngine(
               routing,
               targets,
               activeEdge,
-              nodeId,
-              draft.point,
+              draft.positions,
               lod?.budget ?? Infinity,
             )
           : activeEdge;
       mutatePages(() => {
         staged.commit(backend!);
         if (routing) {
-          moveRouteEnd(routing, nodeId, draft.point);
+          for (const [nodeId, point] of draft.positions) {
+            moveRouteEnd(routing, nodeId, point);
+          }
         }
         requested = edge;
         draft.commit();
@@ -3275,6 +3275,8 @@ export function installEngine(
               return true;
             },
             allow: placement.allow,
+            allowSwap: placement.allowSwap,
+            swap: placement.swap,
             move: placement.move,
             invalidate,
           },

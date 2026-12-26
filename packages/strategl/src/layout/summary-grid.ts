@@ -642,30 +642,42 @@ export function editGrid(
 export function moveNearGrid(
   grid: NearSummaryGrid,
   fragment: PackedFragment,
-  removed: GridMember | undefined,
-  added: GridMember | undefined,
+  removed: readonly GridMember[],
+  added: readonly GridMember[],
   previous: SummaryPeak | null,
   peak: SummaryPeak | null,
 ): NearSummaryGrid {
   const cells = grid.cells.slice();
   const groups = grid.groups.slice();
-  function update(member: GridMember, delta: number): void {
+  // There are at most two edited slots. Measure a shared cell only after
+  // both owners have left their old positions and entered their new ones.
+  const edits: { u: number; v: number; delta: number; added: GridMember[] }[] = [];
+  function include(member: GridMember, delta: number): void {
     const item = member.peak;
     const u = Math.floor((item.u - fragment.u) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
     const v = Math.floor((item.v - fragment.v) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
+    let edit = edits.find((cell) => cell.u === u && cell.v === v);
+    if (!edit) {
+      edit = { u, v, delta: 0, added: [] };
+      edits.push(edit);
+    }
+    edit.delta += delta;
+    if (delta > 0) edit.added.push(member);
+  }
+  for (const member of removed) include(member, -1);
+  for (const member of added) include(member, 1);
+  for (const { u, v, delta, added: incoming } of edits) {
     const at = cellIndex(cells, u, v);
     const found = cells[at]?.u === u && cells[at].v === v;
     const occupiedArea = (found ? cells[at]!.occupiedArea : 0) + delta;
     if (!occupiedArea) {
       cells.splice(at, 1);
       groups.splice(at, 1);
-      return;
+      continue;
     }
-    const current = found ? groups[at]! : [];
-    const group =
-      delta < 0
-        ? current.filter((entry) => entry !== member)
-        : [...current, member].sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
+    const group = found ? groups[at]!.filter((entry) => !removed.includes(entry)) : [];
+    group.push(...incoming);
+    group.sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
     const draft = {
       u,
       v,
@@ -680,18 +692,20 @@ export function moveNearGrid(
     cells.splice(at, Number(found), cell);
     groups.splice(at, Number(found), group);
   }
-  if (removed) {
-    update(removed, -1);
-  }
-  if (added) {
-    update(added, 1);
-  }
-  // The old or new leader can be in an otherwise unchanged cell.
+  // A stationary leader can gain or lose its promotion in a third cell.
   if (previous?.id !== peak?.id) {
-    const other = removed ? peak : previous;
-    if (other) {
-      const index = memberCell(cells, fragment, other);
-      cells[index] = measureCell(cells[index]!, groups[index]!, peak);
+    for (const leader of [previous, peak]) {
+      if (
+        !leader ||
+        removed.some((row) => row.peak.id === leader.id) ||
+        added.some((row) => row.peak.id === leader.id)
+      )
+        continue;
+      const index = memberCell(cells, fragment, leader);
+      const cell = cells[index]!;
+      if (!edits.some(({ u, v }) => cell.u === u && cell.v === v)) {
+        cells[index] = measureCell(cell, groups[index]!, peak);
+      }
     }
   }
   return { cells, groups };

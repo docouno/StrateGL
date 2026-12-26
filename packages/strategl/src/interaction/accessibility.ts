@@ -883,7 +883,7 @@ function createAccessibility(
       // The visible IDs and owners can stay unchanged even when their
       // traversal order, directional neighbors and descriptions change.
       if (traversal?.move) {
-        traversal.move(nextIndex.movedRank!);
+        traversal.move(nextIndex.movedRanks!);
       } else {
         traversal = undefined;
       }

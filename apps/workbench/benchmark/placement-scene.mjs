@@ -143,7 +143,7 @@ export function fixture({ shape, count, pins, seed }) {
     destinations,
     slot,
     baseKey,
-    initial: { baseKey, revision: pins, patch: { nodePins }, undoOf: null },
+    initial: { baseKey, revision: pins, patch: { nodePins }, automaticSlots: [], undoOf: null },
     metadata: {
       field,
       path,

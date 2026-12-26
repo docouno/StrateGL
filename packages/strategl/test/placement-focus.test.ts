@@ -36,17 +36,19 @@ function install(graph: GraphLayout, initial?: PlacementState) {
   const state = createPlacement(validated, 'focus', initial);
   const geometry = createPlacementGeometry(validated, state);
   const index = buildTargetIndex(geometry.snapshot, geometry.targets);
-  function accept(value: PlacementDraft | string, presentation?: InteractionPresentation): number {
+  function accept(
+    value: PlacementDraft | string,
+    presentation?: InteractionPresentation,
+  ): number[] {
     if (typeof value === 'string') {
       throw new Error(value);
     }
-    const rank = index.slots.get(value.transaction.forward.nodeId)! - index.containerCount;
-    const edit = geometry.prepare(rank, value.point.u, value.point.v);
+    const edit = geometry.prepare(value.positions);
     const publish = presentation?.prepareMove(edit);
     edit.commit();
     value.commit();
     publish?.();
-    return rank;
+    return [...edit.moved.keys()];
   }
   return { index, geometry, state, accept };
 }
@@ -117,14 +119,21 @@ it('matches fresh traversal across holes, shelves, nested owners, both projectio
     const id = 'n' + choose(count);
     const i = choose(free.length);
     const prior = state.get(id)!.slot;
-    const move = state.move(id, free[i]!);
+    const swap = step % 3 === 1;
+    const move = swap
+      ? state.swap(
+          id,
+          'n' + ((Number(id.slice(1)) + 1 + choose(count - 1)) % count),
+          state.revision,
+        )
+      : state.move(id, free[i]!);
     if (typeof move === 'string') {
       throw new Error(move);
     }
     live.move!(accept(move));
     if (step % 5 === 0) {
       live.move!(accept(state.undo(move.transaction)));
-    } else {
+    } else if (!swap) {
       free[i] = prior;
     }
 
@@ -311,7 +320,7 @@ it.each(
     if (typeof move === 'string') {
       throw new Error(move);
     }
-    const rank = accept(move, presentation);
+    const rank = accept(move, presentation)[0]!;
     expect(index.entityChunks[rank]!).toBeGreaterThan(index.base!.fragmentMaxChunk[0]!);
     expect(index.entityChunks[rank]!).toBeLessThanOrEqual(index.fragmentMaxChunk[0]!);
     // The active placement traversal must never use these stale extrema.
@@ -372,8 +381,12 @@ it('computes cold non-LOD focusTargetInfo across cross-chunk moves, pre-commit p
       const candidate = { explicitContainerId: root.id, localU, localV };
       const probe = state.move('n0', candidate);
       if (typeof probe !== 'string') {
-        const chunkCol = Math.floor((probe.point.u - geometry.snapshot.origin.u) / 16);
-        const chunkRow = Math.floor((probe.point.v - geometry.snapshot.origin.v) / 16);
+        const chunkCol = Math.floor(
+          (probe.positions.get('n0')!.u - geometry.snapshot.origin.u) / 16,
+        );
+        const chunkRow = Math.floor(
+          (probe.positions.get('n0')!.v - geometry.snapshot.origin.v) / 16,
+        );
         const stride = geometry.snapshot.chunks.at(-1)!.cellV + 1;
         if (chunkCol * stride + chunkRow > baseMaxChunk) {
           farSlot = candidate;
@@ -388,7 +401,7 @@ it('computes cold non-LOD focusTargetInfo across cross-chunk moves, pre-commit p
   if (typeof draft === 'string') {
     throw new Error(draft);
   }
-  const rank = accept(draft, presentation);
+  const rank = accept(draft, presentation)[0]!;
   expect(index.entityChunks[rank]!).toBeGreaterThan(baseMaxChunk);
   expect(index.fragmentMaxChunk[0]!).toBeGreaterThanOrEqual(index.entityChunks[rank]!);
 
@@ -543,3 +556,42 @@ it('honors index.previousPlacement in buildFocusTraversal before commit and upda
   });
   expect(preUndoTraversal.byOrder(root.id, ']')).toBe('n0');
 });
+
+it.each([false, true])(
+  'keeps both old sibling positions until presentation, adaptive=%s',
+  (adaptive) => {
+    const graph = layoutGraph({ containers: [root], nodes: units(100), landmarks: [], edges: [] });
+    const { geometry, state, accept } = install(graph);
+    const { presentation, controller, frame, view, position, handle } = trackWork(
+      geometry,
+      adaptive,
+    );
+    const index = getControllerTargetIndex(controller)!;
+    const positions = () =>
+      ['n0', 'n1', 'n2'].map((id) => {
+        controller.setFocus(id);
+        return position();
+      });
+    const initial = positions();
+    const tx = state.swap('n0', 'n1', 0);
+    if (typeof tx === 'string') throw new Error(tx);
+    const ranks = accept(tx, presentation);
+    presentation.prepare(view);
+    presentation.discard();
+    expect(positions()).toEqual(initial);
+    const pending = buildFocusTraversal(index);
+    expect(walk(pending, 4)).toEqual(['root', 'n0', 'n1', 'n2']);
+    frame();
+    expect(positions()).toEqual([2, 1, 3]);
+    if (pending.move) {
+      pending.move(ranks);
+      expect(walk(pending, 4)).toEqual(['root', 'n1', 'n0', 'n2']);
+      expect(pending.byDirection('n1', 'ArrowRight', plan)).toBe('n0');
+    }
+    accept(state.undo(tx.transaction), presentation);
+    expect(positions()).toEqual([2, 1, 3]);
+    frame();
+    expect(positions()).toEqual(initial);
+    handle.dispose();
+  },
+);

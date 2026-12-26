@@ -54,8 +54,12 @@ function readPair(text: string | null): SavedPlacement | null {
     throw new RangeError('Missing stored placement');
   }
   const pair = value as SavedPlacement;
-  if (pair.state.patch.nodePins.some(({ nodeId }) => !movable(nodeId))) {
-    throw new RangeError('A fixed reference cannot be pinned');
+  if (
+    [pair.state.patch.nodePins, pair.state.automaticSlots].some((rows) =>
+      rows.some(({ nodeId }) => !movable(nodeId)),
+    )
+  ) {
+    throw new RangeError('A fixed reference cannot move');
   }
   return pair;
 }
@@ -142,7 +146,7 @@ export function createPlacementDemo(
           state: activeEditor.save(),
           transaction: kind === 'move' ? transaction : null,
         };
-        const { nodeId, to } = transaction.forward;
+        const { nodeId, to } = transaction.forward[0];
         const verb = kind === 'move' ? 'Moved' : 'Restored';
         message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
         unsaved = true;

@@ -16,12 +16,14 @@ export {
   PlacementError,
   type LayoutPatch,
   type LayoutTransaction,
-  type NodePin,
+  type NodePosition,
   type NodePlace,
   type NodeSlot,
   type PlacementErrorCode,
   type PlacementState,
   type PlacementStep,
+  type PlacementSteps,
+  type PriorPlace,
 } from './layout/placement.js';
 export type {
   Bounds,

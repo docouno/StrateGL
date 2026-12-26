@@ -1663,21 +1663,18 @@ export function createInteractionControllerWithLifetime(
         index.storage === 'snapshot' && highlightState instanceof PlacementHighlights,
         'Expected editable interaction',
       );
-      const moving = index.snapshot.nodes[edit.rank]!.id;
       const current = highlightState;
       const update = current.prepareMove(edit);
       check(
         !update.changes.length || highlightRevision < Number.MAX_SAFE_INTEGER,
         'Interaction highlight revision exhausted',
       );
-      const nextHover =
-        hoveredTarget?.id === moving
-          ? Object.freeze({ ...hoveredTarget, bounds: update.bounds })
-          : hoveredTarget;
-      const nextFocus =
-        focusedTarget?.id === moving
-          ? Object.freeze({ ...focusedTarget, bounds: update.bounds })
-          : focusedTarget;
+      const relocate = (target: InteractionTarget | null) => {
+        const bounds = target && update.bounds.get(target.id);
+        return target && bounds ? Object.freeze({ ...target, bounds }) : target;
+      };
+      const nextHover = relocate(hoveredTarget);
+      const nextFocus = relocate(focusedTarget);
       return () => {
         update.commit();
         hoveredTarget = nextHover;
@@ -1861,7 +1858,7 @@ export function createInteractionControllerWithLifetime(
       staged = undefined;
       initial = undefined;
       if (next.storage === 'snapshot' && next.previousPlacement) {
-        next.movedRank = next.previousPlacement.rank;
+        next.movedRanks = [...next.previousPlacement.keys()];
         next.placementRevision = placementRevision;
         next.previousPlacement = undefined;
         dirtySubscribe = true;

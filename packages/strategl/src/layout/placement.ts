@@ -10,12 +10,12 @@ export interface NodeSlot {
   readonly localV: number;
 }
 
-export interface NodePin extends NodeSlot {
+export interface NodePosition extends NodeSlot {
   readonly nodeId: string;
 }
 
 export interface LayoutPatch {
-  readonly nodePins: readonly NodePin[];
+  readonly nodePins: readonly NodePosition[];
 }
 
 export interface NodePlace {
@@ -29,20 +29,30 @@ export interface PlacementStep {
   readonly to: NodePlace;
 }
 
+/** The initiator comes first, including on undo. */
+export type PlacementSteps = readonly [PlacementStep] | readonly [PlacementStep, PlacementStep];
+
+export interface PriorPlace {
+  readonly nodeId: string;
+  readonly from: NodePlace;
+}
+
 /** One accepted operation. Revision identifies the resulting arrangement. */
 export interface LayoutTransaction {
   readonly baseKey: string;
   readonly revision: number;
-  readonly forward: PlacementStep;
-  readonly inverse: PlacementStep;
+  readonly forward: PlacementSteps;
+  readonly inverse: PlacementSteps;
 }
 
-/** Save with the latest move transaction to allow undo after reopening the same base. */
+/** Save with the latest move or swap transaction to allow undo on the same base. */
 export interface PlacementState {
   readonly baseKey: string;
   readonly revision: number;
   readonly patch: LayoutPatch;
-  readonly undoOf: { readonly nodeId: string; readonly from: NodePlace } | null;
+  /** Only unpinned nodes away from their original slots. */
+  readonly automaticSlots: readonly NodePosition[];
+  readonly undoOf: readonly [PriorPlace] | readonly [PriorPlace, PriorPlace] | null;
 }
 
 export type PlacementErrorCode = 'invalid-initial';
@@ -73,7 +83,7 @@ export type PlacementReason =
 /** A checked step leaves the index untouched until the scene is ready to publish. */
 export interface PlacementDraft {
   readonly transaction: LayoutTransaction;
-  readonly point: Point;
+  readonly positions: ReadonlyMap<string, Point>;
   commit(): void;
 }
 
@@ -87,9 +97,14 @@ export interface PlacementModel {
   world(slot: NodeSlot): Point;
   check(nodeId: string, destination: NodeSlot): PlacementReason | null;
   move(nodeId: string, destination: NodeSlot): PlacementDraft | PlacementReason;
+  exchange(
+    nodeId: string,
+    otherId: string,
+  ): readonly [PlacementStep, PlacementStep] | PlacementReason;
+  swap(nodeId: string, otherId: string, expectedRevision: number): PlacementDraft | PlacementReason;
   undo(transaction: LayoutTransaction): PlacementDraft | PlacementReason;
   save(): PlacementState;
-  forEachPin(visit: (nodeId: string, point: Point) => void): void;
+  forEachPosition(visit: (nodeId: string, point: Point) => void): void;
 }
 
 function id(value: unknown): value is string {
@@ -108,7 +123,7 @@ export function sameSlot(a: NodeSlot, b: NodeSlot): boolean {
   );
 }
 
-function samePlace(a: NodePlace, b: NodePlace): boolean {
+export function samePlace(a: NodePlace, b: NodePlace): boolean {
   return a.pinned === b.pinned && sameSlot(a.slot, b.slot);
 }
 
@@ -129,30 +144,81 @@ function readPlace(raw: unknown): NodePlace {
   return Object.freeze({ slot, pinned });
 }
 
-function readStep(raw: unknown): PlacementStep {
+function readPrior(raw: unknown): PriorPlace {
   check(isPlainObject(raw), 'Invalid placement step');
   const nodeId = own(raw, 'nodeId');
   check(id(nodeId), 'Invalid placement step ID');
-  return { nodeId, from: readPlace(own(raw, 'from')), to: readPlace(own(raw, 'to')) };
+  return Object.freeze({ nodeId, from: readPlace(own(raw, 'from')) });
+}
+
+function readStep(raw: unknown): PlacementStep {
+  const prior = readPrior(raw);
+  return Object.freeze({ ...prior, to: readPlace(own(raw as object, 'to')) });
+}
+
+function readParticipants<T>(
+  raw: unknown,
+  read: (item: unknown) => T,
+): readonly [T] | readonly [T, T] {
+  const rows: T[] = [];
+  forEachDense(raw, 'placement participants', (item, i) => {
+    check(i < 2, 'Too many placement participants');
+    rows.push(read(item));
+  });
+  check(rows.length > 0, 'Missing placement participants');
+  return Object.freeze(rows as [T] | [T, T]);
+}
+
+function mapSteps<T>(
+  steps: PlacementSteps,
+  visit: (step: PlacementStep) => T,
+): readonly [T] | readonly [T, T] {
+  const first = visit(steps[0]);
+  return steps.length === 1
+    ? Object.freeze([first] as const)
+    : Object.freeze([first, visit(steps[1])] as const);
 }
 
 function readTransaction(raw: unknown): LayoutTransaction {
   check(isPlainObject(raw), 'Invalid placement transaction');
   const baseKey = own(raw, 'baseKey');
   const revision = own(raw, 'revision');
-  const forward = readStep(own(raw, 'forward'));
-  const inverse = readStep(own(raw, 'inverse'));
+  const forward = readParticipants(own(raw, 'forward'), readStep);
+  const inverse = readParticipants(own(raw, 'inverse'), readStep);
   check(
     id(baseKey) &&
       integer(revision) &&
       revision > 0 &&
-      forward.nodeId === inverse.nodeId &&
-      samePlace(forward.from, inverse.to) &&
-      samePlace(forward.to, inverse.from) &&
-      !sameSlot(forward.from.slot, forward.to.slot),
+      forward.length === inverse.length &&
+      forward.every(({ nodeId, from, to }, i) => {
+        const reverse = inverse[i]!;
+        return (
+          nodeId === reverse.nodeId &&
+          samePlace(from, reverse.to) &&
+          samePlace(to, reverse.from) &&
+          !sameSlot(from.slot, to.slot) &&
+          from.slot.explicitContainerId === to.slot.explicitContainerId
+        );
+      }) &&
+      (forward.length === 1 || isExchange(forward[0], forward[1])),
     'Invalid placement transaction',
   );
   return { baseKey, revision, forward, inverse };
+}
+
+function isExchange(a: PlacementStep, b: PlacementStep): boolean {
+  return (
+    a.nodeId !== b.nodeId &&
+    sameSlot(a.from.slot, b.to.slot) &&
+    sameSlot(b.from.slot, a.to.slot) &&
+    b.from.pinned === b.to.pinned
+  );
+}
+
+function sortedPositions(rows: NodePosition[]): readonly NodePosition[] {
+  return Object.freeze(
+    rows.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0)),
+  );
 }
 
 interface Field {
@@ -186,7 +252,7 @@ export function createPlacement(
   const { slots, nodeCount, containerCount } = targets;
   const fields = new Map<string, Field>();
   const base = new Array<NodeSlot | null>(nodeCount + captured.landmarks.length).fill(null);
-  const pins = new Map<string, NodeSlot>();
+  const changes = new Map<string, NodePlace>();
   let revision = 0;
   let undoOf: PlacementState['undoOf'] = null;
 
@@ -227,15 +293,14 @@ export function createPlacement(
     if (index === undefined || index < containerCount) {
       return null;
     }
-    return pins.get(nodeId) ?? base[index - containerCount] ?? null;
+    return changes.get(nodeId)?.slot ?? base[index - containerCount] ?? null;
   }
 
   function get(nodeId: string): NodePlace | null {
     if (source(nodeId)) {
       return null;
     }
-    const pin = pins.get(nodeId);
-    return Object.freeze({ slot: pin ?? original(nodeId), pinned: pin !== undefined });
+    return changes.get(nodeId) ?? Object.freeze({ slot: original(nodeId), pinned: false });
   }
 
   function world(slot: NodeSlot): Point {
@@ -267,6 +332,59 @@ export function createPlacement(
     return current === undefined ? null : current === nodeId ? 'same' : 'occupied';
   }
 
+  function exchange(
+    nodeId: string,
+    otherId: string,
+  ): readonly [PlacementStep, PlacementStep] | PlacementReason {
+    const reason = source(nodeId) ?? source(otherId);
+    if (reason) {
+      return reason;
+    }
+    if (nodeId === otherId) {
+      return 'same';
+    }
+    if (revision >= Number.MAX_SAFE_INTEGER - 1) {
+      return 'invalid';
+    }
+    const a = get(nodeId)!;
+    const b = get(otherId)!;
+    if (a.slot.explicitContainerId !== b.slot.explicitContainerId) {
+      return 'outside';
+    }
+    if (destination(nodeId, a.slot) !== 'same' || destination(otherId, b.slot) !== 'same') {
+      return 'stale';
+    }
+    return Object.freeze([
+      Object.freeze({ nodeId, from: a, to: Object.freeze({ slot: b.slot, pinned: true }) }),
+      Object.freeze({
+        nodeId: otherId,
+        from: b,
+        to: Object.freeze({ slot: a.slot, pinned: b.pinned }),
+      }),
+    ] as const);
+  }
+
+  // The binding and the current places must describe a reversible action.
+  // An automatic prior place can itself be the result of an earlier swap.
+  function readBinding(raw: unknown): NonNullable<PlacementState['undoOf']> {
+    const binding = readParticipants(raw, readPrior);
+    const [a, b] = binding;
+    const first = get(a.nodeId);
+    check(!!first?.pinned, 'Invalid undo initiator');
+    if (b) {
+      const other = get(b.nodeId);
+      check(
+        !!other &&
+          first.slot.explicitContainerId === other.slot.explicitContainerId &&
+          isExchange({ ...a, to: first }, { ...b, to: other }),
+        'Inconsistent exchange binding',
+      );
+    } else {
+      check(!destination(a.nodeId, a.from.slot), 'Inconsistent move binding');
+    }
+    return binding;
+  }
+
   function restore(raw: unknown): void {
     check(isPlainObject(raw) && own(raw, 'baseKey') === baseKey, 'Placement base mismatch');
     const saved = own(raw, 'revision');
@@ -274,38 +392,31 @@ export function createPlacement(
     const previous = own(raw, 'undoOf');
     check(integer(saved) && saved >= 0 && isPlainObject(patch), 'Invalid placement state');
 
-    // A pin may claim the base slot of another pinned node in either input order.
-    forEachDense(own(patch, 'nodePins'), 'node pins', (pin) => {
-      const slot = readSlot(pin);
-      const nodeId = own(pin as object, 'nodeId');
-      check(saved > 0 && id(nodeId) && !source(nodeId) && !pins.has(nodeId), 'Invalid node pin');
+    // Release the entire union first. Either section can claim slots from the other.
+    function collect(row: unknown, pinned: boolean) {
+      const slot = readSlot(row);
+      const nodeId = own(row as object, 'nodeId');
+      check(id(nodeId) && !source(nodeId) && !changes.has(nodeId), 'Invalid node position');
       const from = original(nodeId);
-      check(from.explicitContainerId === slot.explicitContainerId, 'Invalid pin owner');
+      check(from.explicitContainerId === slot.explicitContainerId, 'Invalid position owner');
+      check(pinned || !sameSlot(from, slot), 'Redundant automatic position');
       const field = fields.get(from.explicitContainerId)!;
       field.occupied.delete(slotIndex(field, from));
-      pins.set(nodeId, slot);
-    });
-    for (const [nodeId, slot] of pins) {
+      changes.set(nodeId, Object.freeze({ slot, pinned }));
+    }
+    forEachDense(own(patch, 'nodePins'), 'node pins', (row) => collect(row, true));
+    forEachDense(own(raw, 'automaticSlots'), 'automatic slots', (row) => collect(row, false));
+    check(saved > 0 || !changes.size, 'Unexpected initial changes');
+    for (const [nodeId, { slot }] of changes) {
       const field = fields.get(slot.explicitContainerId)!;
       const address = slotIndex(field, slot);
-      check(address >= 0 && !field.occupied.has(address), 'Invalid or occupied pin slot');
+      check(address >= 0 && !field.occupied.has(address), 'Invalid or occupied slot');
       field.occupied.set(address, nodeId);
     }
 
     if (previous !== null) {
-      check(isPlainObject(previous), 'Invalid undo binding');
-      const nodeId = own(previous, 'nodeId');
-      const from = readPlace(own(previous, 'from'));
-      check(
-        saved > 0 &&
-          saved < Number.MAX_SAFE_INTEGER &&
-          id(nodeId) &&
-          pins.has(nodeId) &&
-          !destination(nodeId, from.slot) &&
-          (from.pinned || sameSlot(original(nodeId), from.slot)),
-        'Inconsistent undo binding',
-      );
-      undoOf = Object.freeze({ nodeId, from });
+      check(saved > 0 && saved < Number.MAX_SAFE_INTEGER, 'Invalid undo revision');
+      undoOf = readBinding(previous);
     }
     revision = saved || 0;
   }
@@ -320,30 +431,39 @@ export function createPlacement(
     }
   }
 
-  function draft(nodeId: string, from: NodePlace, to: NodePlace, undo: boolean): PlacementDraft {
+  function draft(forward: PlacementSteps, undo: boolean): PlacementDraft {
     const before = revision;
     const transaction = Object.freeze({
       baseKey,
       revision: before + 1,
-      forward: Object.freeze({ nodeId, from, to }),
-      inverse: Object.freeze({ nodeId, from: to, to: from }),
+      forward,
+      inverse: mapSteps(forward, ({ nodeId, from, to }) =>
+        Object.freeze({ nodeId, from: to, to: from }),
+      ),
     });
-    const nextUndo = undo ? null : Object.freeze({ nodeId, from });
-    const field = fields.get(to.slot.explicitContainerId)!;
-    const point = worldPoint(field.origin, to.slot);
-    const oldAddress = slotIndex(field, from.slot);
-    const nextAddress = routingSlot(field.grid, point.u, point.v);
+    const nextUndo = undo
+      ? null
+      : mapSteps(forward, ({ nodeId, from }) => Object.freeze({ nodeId, from }));
+    const field = fields.get(forward[0].to.slot.explicitContainerId)!;
+    const positions = new Map<string, Point>();
+    for (const { nodeId, to } of forward) {
+      positions.set(nodeId, worldPoint(field.origin, to.slot));
+    }
     return {
       transaction,
-      point,
+      positions,
       commit() {
         check(revision === before, 'Stale placement draft');
-        field.occupied.delete(oldAddress);
-        field.occupied.set(nextAddress, nodeId);
-        if (to.pinned) {
-          pins.set(nodeId, to.slot);
-        } else {
-          pins.delete(nodeId);
+        for (const { from } of forward) {
+          field.occupied.delete(slotIndex(field, from.slot));
+        }
+        for (const { nodeId, to } of forward) {
+          field.occupied.set(slotIndex(field, to.slot), nodeId);
+          if (to.pinned || !sameSlot(to.slot, original(nodeId))) {
+            changes.set(nodeId, to);
+          } else {
+            changes.delete(nodeId);
+          }
         }
         undoOf = nextUndo;
         revision = transaction.revision;
@@ -378,6 +498,7 @@ export function createPlacement(
       return revision;
     },
     source,
+    exchange,
     world,
     slotAt,
     slotFor,
@@ -391,7 +512,22 @@ export function createPlacement(
       if (typeof slot === 'string') {
         return slot;
       }
-      return draft(nodeId, get(nodeId)!, Object.freeze({ slot, pinned: true }), false);
+      const step = Object.freeze({
+        nodeId,
+        from: get(nodeId)!,
+        to: Object.freeze({ slot, pinned: true }),
+      });
+      return draft(Object.freeze([step] as const), false);
+    },
+    swap(nodeId, otherId, expectedRevision) {
+      if (!integer(expectedRevision) || expectedRevision < 0) {
+        return 'invalid';
+      }
+      if (expectedRevision !== revision) {
+        return 'stale';
+      }
+      const steps = exchange(nodeId, otherId);
+      return typeof steps === 'string' ? steps : draft(steps, false);
     },
     undo(raw) {
       const before = revision;
@@ -401,34 +537,46 @@ export function createPlacement(
       } catch {
         return 'invalid';
       }
-      const { nodeId, from, to } = tx.forward;
+      const binding = undoOf;
+      if (revision !== before || tx.baseKey !== baseKey || tx.revision !== revision || !binding) {
+        return 'stale';
+      }
+      if (!tx.forward[0].to.pinned) {
+        return 'invalid';
+      }
       if (
-        revision !== before ||
-        tx.baseKey !== baseKey ||
-        tx.revision !== revision ||
-        !undoOf ||
-        nodeId !== undoOf.nodeId ||
-        !samePlace(from, undoOf.from)
+        binding.length !== tx.forward.length ||
+        !tx.forward.every(({ nodeId, from, to }, i) => {
+          const prior = binding[i]!;
+          return (
+            nodeId === prior.nodeId &&
+            samePlace(from, prior.from) &&
+            samePlace(to, get(nodeId)!) &&
+            destination(nodeId, to.slot) === 'same'
+          );
+        })
       ) {
         return 'stale';
       }
-      if (!to.pinned || revision >= Number.MAX_SAFE_INTEGER) {
-        return 'invalid';
-      }
-      const current = get(nodeId)!;
-      if (!samePlace(to, current)) {
-        return 'stale';
-      }
-      return destination(nodeId, from.slot) ?? draft(nodeId, current, from, true);
+      return draft(tx.inverse, true);
     },
     save() {
-      const nodePins = Array.from(pins, ([nodeId, slot]) => Object.freeze({ nodeId, ...slot }));
-      nodePins.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0));
-      const patch = Object.freeze({ nodePins: Object.freeze(nodePins) });
-      return Object.freeze({ baseKey, revision, patch, undoOf });
+      const pins: NodePosition[] = [];
+      const automatic: NodePosition[] = [];
+      for (const [nodeId, { slot, pinned }] of changes) {
+        (pinned ? pins : automatic).push(Object.freeze({ nodeId, ...slot }));
+      }
+      const patch = Object.freeze({ nodePins: sortedPositions(pins) });
+      return Object.freeze({
+        baseKey,
+        revision,
+        patch,
+        automaticSlots: sortedPositions(automatic),
+        undoOf,
+      });
     },
-    forEachPin(visit) {
-      for (const [nodeId, slot] of pins) {
+    forEachPosition(visit) {
+      for (const [nodeId, { slot }] of changes) {
         visit(nodeId, world(slot));
       }
     },

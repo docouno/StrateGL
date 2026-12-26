@@ -233,18 +233,22 @@ export function prepareMovedHighlight(
   routing: RouteIndex,
   index: ValidatedTargetData,
   requested: RequestedEdge,
-  id: string,
-  { u, v }: Point,
+  positions: ReadonlyMap<string, Point>,
   budget: number,
 ): RequestedEdge {
   const { sourceId, targetId } = routing.edges.get(requested.edgeId)!;
-  if (sourceId !== id && targetId !== id) {
+  if (!positions.has(sourceId) && !positions.has(targetId)) {
     return requested;
   }
   const ends = new Map([
     [sourceId, routing.ends.get(sourceId)!],
     [targetId, routing.ends.get(targetId)!],
   ]);
-  ends.set(id, { ...ends.get(id)!, u, v });
+  for (const [id, end] of ends) {
+    const point = positions.get(id);
+    if (point) {
+      ends.set(id, { ...end, u: point.u, v: point.v });
+    }
+  }
   return prepareHighlight({ ...routing, ends }, index, requested.edgeId, budget);
 }

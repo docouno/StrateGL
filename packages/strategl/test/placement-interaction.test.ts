@@ -82,9 +82,7 @@ function placed(
     if (typeof draft === 'string') {
       throw new Error(draft);
     }
-    const { nodeId } = draft.transaction.forward;
-    const rank = geometry.targets.slots.get(nodeId)! - geometry.targets.containerCount;
-    const edit = geometry.prepare(rank, draft.point.u, draft.point.v);
+    const edit = geometry.prepare(draft.positions);
     const commit = presentation.prepareMove(edit);
     edit.commit();
     draft.commit();
@@ -140,7 +138,7 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   expect(listener).not.toHaveBeenCalled();
   expect(index).toMatchObject({
     placementRevision: 0,
-    previousPlacement: { rank: 0, bounds: before.bounds },
+    previousPlacement: new Map([[0, before.bounds]]),
   });
   expect(changes).toHaveLength(2);
   expect(changes).toContainEqual(
@@ -174,13 +172,13 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   ]);
   expect(index).toMatchObject({
     placementRevision: 0,
-    previousPlacement: { rank: 0, bounds: before.bounds },
+    previousPlacement: new Map([[0, before.bounds]]),
   });
   expect(onHoverChange).not.toHaveBeenCalled();
   presentation.prepare(undefined, ground);
   presentation.commit();
   presentation.flush();
-  expect(index).toMatchObject({ placementRevision: 1, movedRank: 0 });
+  expect(index).toMatchObject({ placementRevision: 1, movedRanks: [0] });
   expect(index.storage === 'snapshot' && index.previousPlacement).toBeUndefined();
   expect(acceptsKeyboardInput(controller)).toBe(true);
   expect(listener).toHaveBeenCalledOnce();
@@ -220,12 +218,12 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   controller.setFocus('0');
   controller.setHover('0');
   const undo = publish(placement.undo(transaction));
-  expect(index).toMatchObject({ previousPlacement: { rank: 0, bounds: { minV: 19 } } });
+  expect(index.storage === 'snapshot' && index.previousPlacement?.get(0)?.minV).toBe(19);
   expect(undo.changes).toHaveLength(2);
   presentation.prepare(undefined);
   presentation.commit();
   presentation.flush();
-  expect(index).toMatchObject({ placementRevision: 2, movedRank: 0 });
+  expect(index).toMatchObject({ placementRevision: 2, movedRanks: [0] });
   expect(controller.getHighlights()).toEqual(old);
   expect(controller.selection).toBe(selection);
 });
@@ -254,7 +252,7 @@ test('rejects a detached borrowed selection without a partial move, even outside
     selection: ['0', 'mark'],
   });
   const before = controller.getHighlights();
-  const update = geometry.prepare(0, 1, 19);
+  const update = geometry.prepare(new Map([['0', { u: 1, v: 19 }]]));
   const buffer = base.chunks[0]!.landmarks.entityIndex.buffer;
   structuredClone(buffer, { transfer: [buffer] });
   expect(() => presentation.prepareMove(update)).toThrow(/detached/);
@@ -1334,4 +1332,36 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     ['1', 'always'],
     [undefined, undefined],
   ]);
+});
+
+test('moves both selected bounds even at unchanged rows and re-picks stationary hover', () => {
+  const { controller, presentation, placement, publish, at } = placed(field(), {
+    defaultSelection: ['0', '1', '2'],
+    defaultHover: '0',
+  });
+  controller.setFocus('1');
+  const before = controller.getHighlights();
+  const a = controller.getTarget('0')!;
+  const b = controller.getTarget('1')!;
+  const { changes, transaction } = publish(placement.swap('0', '1', 0));
+  expect(changes).toHaveLength(2);
+  expect(controller.getTarget('0')).toEqual({ ...a, bounds: b.bounds });
+  expect(controller.getTarget('1')).toEqual({ ...b, bounds: a.bounds });
+  expect(controller.getHighlights().find((t) => t.id === '2')).toEqual(
+    before.find((t) => t.id === '2'),
+  );
+  expect(at(1, 1)).toMatchObject({ kind: 'node', id: '1' });
+  expect(at(3, 1)).toMatchObject({ kind: 'node', id: '0' });
+  presentation.prepare(undefined, at(1, 1));
+  presentation.discard();
+  expect(controller.hoveredId).toBe('0');
+  presentation.prepare(undefined, at(1, 1));
+  presentation.commit();
+  presentation.flush();
+  expect(controller.hoveredId).toBe('1');
+  expect(controller.focusedId).toBe('1');
+  expect(controller.selection).toEqual(['0', '1', '2']);
+  publish(placement.undo(transaction));
+  expect(controller.getTarget('0')).toEqual(a);
+  expect(controller.getTarget('1')).toEqual(b);
 });

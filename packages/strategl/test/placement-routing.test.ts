@@ -84,14 +84,14 @@ it.each([0, 2 ** 40])(
     const reference = prepareScene(packScene(moved), world, 'moved', { routing: true });
     for (const { id } of scene.edges) {
       const active = prepareHighlight(routing, targets, id, Infinity);
-      const next = prepareMovedHighlight(routing, targets, active, 'n0', step.point, Infinity);
+      const next = prepareMovedHighlight(routing, targets, active, step.positions, Infinity);
       expect(next === active).toBe(id === 'other');
       const oracle = prepareHighlight(reference.routing!, reference.targets, id, Infinity);
       expect(next.cost).toBe(oracle.cost);
       expect(sections(next)).toEqual(sections(oracle));
     }
     expect(routing.ends.get('n0')!.v).not.toBe(19);
-    moveRouteEnd(routing, 'n0', step.point);
+    moveRouteEnd(routing, 'n0', step.positions.get('n0')!);
     step.commit();
     const restored = prepareScene(packScene(layout), world, 'restored', {
       placement: { ...placement, initial: binding.placement!.save() },
@@ -107,7 +107,7 @@ it.each([0, 2 ** 40])(
     if (typeof undo === 'string') {
       throw new Error(undo);
     }
-    moveRouteEnd(restored.routing!, 'n0', undo.point);
+    moveRouteEnd(restored.routing!, 'n0', undo.positions.get('n0')!);
     undo.commit();
     const base = createEdgeRouter(layout);
     for (const { id } of scene.edges) {
@@ -144,11 +144,18 @@ it.each([100, 10_000])(
       }
     }
     expect(() => new Map(routing.edges)).toThrow('Global scan');
-    const next = prepareMovedHighlight(routing, targets, edge, 'n0', step.point, Infinity);
-    moveRouteEnd(routing, 'n0', step.point);
+    const next = prepareMovedHighlight(routing, targets, edge, step.positions, Infinity);
+    moveRouteEnd(routing, 'n0', step.positions.get('n0')!);
     expect(next).not.toBe(edge);
     expect(lookup.mock.calls).toEqual([['out'], ['out']]);
     expect(end.mock.calls).toEqual([['n0'], ['n1'], ['n0']]);
+    lookup.mockClear();
+    end.mockClear();
+    const pair = binding.placement!.swap('n0', 'n1', 0);
+    if (typeof pair === 'string') throw new Error(pair);
+    prepareMovedHighlight(routing, targets, edge, pair.positions, Infinity);
+    expect(lookup.mock.calls).toEqual([['out'], ['out']]);
+    expect(end.mock.calls).toEqual([['n0'], ['n1']]);
   },
 );
 
@@ -221,11 +228,10 @@ it.each(['continuous', 'docked'] as const)(
       routing,
       binding.targets,
       before,
-      'a1',
-      draft.point,
+      draft.positions,
       Infinity,
     );
-    moveRouteEnd(routing, 'a1', draft.point);
+    moveRouteEnd(routing, 'a1', draft.positions.get('a1')!);
     draft.commit();
     const movedRoute = routeEdgePath(routing, 'cross');
     expect(movedRoute.route).toBeDefined();
@@ -260,7 +266,7 @@ it.each(['continuous', 'docked'] as const)(
     if (typeof undo === 'string') {
       throw new Error(undo);
     }
-    moveRouteEnd(reopened.routing!, 'a1', undo.point);
+    moveRouteEnd(reopened.routing!, 'a1', undo.positions.get('a1')!);
     undo.commit();
     const baseRoute = createEdgeRouter(layout).route('cross');
     expect(routeEdgePath(reopened.routing!, 'cross').route).toEqual(
@@ -268,3 +274,46 @@ it.each(['continuous', 'docked'] as const)(
     );
   },
 );
+
+it('reroutes once using both final ends, including loops, reverse edges and a stationary source', () => {
+  const layout = makeLayout(0, 2 ** 40);
+  const { scene } = layout;
+  const binding = prepareScene(packScene(layout), world, 'current', { routing: true, placement });
+  const routing = binding.routing!;
+  const move = binding.placement!.swap('n0', 'n1', 0);
+  if (typeof move === 'string') throw new Error(move);
+  const swapped = {
+    ...layout,
+    scene: {
+      ...scene,
+      placements: scene.placements.map((row, i) => {
+        if (i > 1) return row;
+        const { u, v } = scene.placements[1 - i]!;
+        return { ...row, u, v };
+      }),
+    },
+  };
+  const reference = prepareScene(packScene(swapped), world, 'reference', { routing: true });
+  for (const { id } of scene.edges) {
+    const active = prepareHighlight(routing, binding.targets, id, Infinity);
+    const next = prepareMovedHighlight(routing, binding.targets, active, move.positions, Infinity);
+    expect(sections(next)).toEqual(
+      sections(prepareHighlight(reference.routing!, reference.targets, id, Infinity)),
+    );
+  }
+  for (const [id, p] of move.positions) moveRouteEnd(routing, id, p);
+  move.commit();
+  const restored = prepareScene(packScene(layout), world, 'restore', {
+    routing: true,
+    placement: { ...placement, initial: binding.placement!.save() },
+  });
+  const router = createEdgeRouter(swapped);
+  for (const { id } of scene.edges) {
+    const expected = router.route(id);
+    for (const index of [routing, restored.routing!]) {
+      expect(routeEdgePath(index, id).route).toEqual(
+        expected.status === 'routed' ? expected.route : undefined,
+      );
+    }
+  }
+});

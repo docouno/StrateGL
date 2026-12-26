@@ -391,6 +391,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       nodeId: s.nodeId,
       from: s.from,
       target: next.target,
+      swap: null,
       reason: next.reason,
     });
     s.shown = undefined;
@@ -648,6 +649,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             from: s.from,
             target: null,
             reason: 'denied',
+            swap: null,
           });
           finish(s, 'denied');
         }

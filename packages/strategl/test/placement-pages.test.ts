@@ -581,3 +581,50 @@ it('requires routing-grade topology even without a route request', () => {
   expect(() => prepareExplicit(field.source, world, 'next', failed, field)).toThrow(RangeError);
   expect(field.placement!.get('n0')).toEqual({ slot: start, pinned: false });
 });
+
+it.each([false, true])(
+  'exchanges labels and pages within and across chunks, adaptive=%s',
+  (adaptive) => {
+    const layout = fixture();
+    for (const rank of [1, 2]) {
+      const scene = sceneOf(layout, adaptive);
+      const model = scene.placement!;
+      const { apply, backend, pages } = display(scene);
+      const other = 'n' + rank;
+      const end = model.get(other)!.slot;
+      const remote = scene.objectById('n3')!;
+      const stable = remote.addresses.map(({ page }) => pages.get(page.id));
+      const base = structuredClone(scene.source);
+      const tx = apply(model.swap('n0', other, 0));
+      const fresh = sceneOf(
+        {
+          ...layout,
+          scene: {
+            ...layout.scene,
+            placements: layout.scene.placements.map((row, i) => {
+              if (i !== 0 && i !== rank) return row;
+              const { u, v } = layout.scene.placements[i ? 0 : rank]!;
+              return { ...row, u, v };
+            }),
+          },
+        },
+        adaptive,
+      );
+      expectRows(scene, fresh);
+      expect(scene.source).toEqual(base);
+      expect(scene.objectById('n3')).toBe(remote);
+      remote.addresses.forEach(({ page }, i) => expect(pages.get(page.id)).toBe(stable[i]));
+      labelAt(scene, 'n0', end);
+      labelAt(scene, other, start);
+      const patch = scene.patch(backend, other, 'metric', 0.8);
+      expect(patch.patch).toMatchObject({
+        chunk: scene.targets.base!.entityChunks[rank],
+        row: scene.targets.base!.entityRows[rank],
+      });
+      apply(model.undo(tx));
+      labelAt(scene, 'n0', start);
+      labelAt(scene, other, end);
+      expect(scene.snapshot.nodes[rank]!.attributes.metric).toBe(0.8);
+    }
+  },
+);

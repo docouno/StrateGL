@@ -75,9 +75,9 @@ export interface SnapshotTargets extends TargetSlots, ValidatedTargetData {
   readonly peak?: SummaryPeak;
   /** Advanced only when the replacement geometry reaches the display. */
   placementRevision?: number;
-  movedRank?: number;
+  movedRanks?: readonly number[];
   /** Position in the displayed frame while the working rows are already current. */
-  previousPlacement?: { readonly rank: number; readonly bounds: Bounds } | undefined;
+  previousPlacement?: ReadonlyMap<number, Bounds> | undefined;
 }
 
 interface PyramidTargets extends TargetSlots {
@@ -940,7 +940,7 @@ function highlightFor(
   });
 }
 
-export type InteractionMove = Pick<PlacementGeometryEdit, 'rank' | 'chunks' | 'addresses'>;
+export type InteractionMove = Pick<PlacementGeometryEdit, 'moved' | 'chunks' | 'addresses'>;
 
 function countBuffer(counts: Map<ArrayBuffer, number>, buffer: ArrayBuffer, delta: number): void {
   const next = (counts.get(buffer) ?? 0) + delta;
@@ -1086,20 +1086,21 @@ export class PlacementHighlights {
   }
 
   prepareMove(edit: InteractionMove): {
-    readonly bounds: Bounds;
+    readonly bounds: ReadonlyMap<string, Bounds>;
     readonly changes: readonly HighlightTarget[];
     commit(): void;
   } {
     this.validate();
     const { index } = this;
-    const moving = index.snapshot.nodes[edit.rank]!.id;
-    const previousPlacement = {
-      rank: edit.rank,
-      bounds: this.byId.get(moving)?.bounds ?? targetFor(index, moving)!.bounds,
-    };
-    const destination = edit.addresses.get(edit.rank)!;
-    const next = edit.chunks.get(destination.chunk)!;
-    const bounds = entityBounds(next.origin, next.nodes, destination.row);
+    const previousPlacement = new Map<number, Bounds>();
+    const bounds = new Map<string, Bounds>();
+    for (const rank of edit.moved.keys()) {
+      const id = index.snapshot.nodes[rank]!.id;
+      previousPlacement.set(rank, this.byId.get(id)?.bounds ?? targetFor(index, id)!.bounds);
+      const destination = edit.addresses.get(rank)!;
+      const next = edit.chunks.get(destination.chunk)!;
+      bounds.set(id, entityBounds(next.origin, next.nodes, destination.row));
+    }
     const deltas = new Map<ArrayBuffer, number>();
     const changes: HighlightTarget[] = [];
     for (const [rank, address] of edit.addresses) {
@@ -1115,14 +1116,18 @@ export class PlacementHighlights {
         this.count(deltas, previous.chunk, false, -1);
         this.count(deltas, address.chunk, false, 1, true);
       }
-      if (rank !== edit.rank && previous.chunk === address.chunk && previous.row === address.row) {
+      if (
+        !edit.moved.has(rank) &&
+        previous.chunk === address.chunk &&
+        previous.row === address.row
+      ) {
         continue;
       }
       changes.push(
         Object.freeze({
           ...target,
           address: Object.freeze({ ...address }),
-          bounds: rank === edit.rank ? bounds : target.bounds,
+          bounds: bounds.get(target.id) ?? target.bounds,
         }),
       );
     }
