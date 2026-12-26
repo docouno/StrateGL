@@ -123,13 +123,14 @@ function position(a: GridMember, b: GridMember): number {
 // Within a fixed address the rectangle is constant. Density and mean are
 // derived from area, count and sum. An interior move can leave all published
 // values unchanged while the reduction below still needs the new membership.
-function sameCell(a: SummaryCell, b: SummaryCell): boolean {
+export function sameCell(a: SummaryCell, b: SummaryCell): boolean {
   return (
     a.occupiedArea === b.occupiedArea &&
     a.count === b.count &&
     a.heightSum === b.heightSum &&
     a.maxHeight === b.maxHeight &&
     a.bounds.maxHeightZ === b.bounds.maxHeightZ &&
+    a.peakOffset === b.peakOffset &&
     a.blockCount === b.blockCount &&
     a.blockHeight === b.blockHeight &&
     a.runs.length === b.runs.length &&

@@ -140,7 +140,7 @@ function setup(side: number, slots: readonly Slot[], metric = 1, portHeight = 0)
     camera,
     show,
     hit,
-    swap: (other: string) => publish(placement.swap('n0', other, placement.revision)),
+    swap: (other: string, from = 'n0') => publish(placement.swap(from, other, placement.revision)),
     move,
     undo,
     patch,
@@ -461,4 +461,41 @@ it('rebinds promotion bounds when a stationary leader gains a taller neighbor in
   check(swapped, 1);
   probe.undo(transaction);
   check(initial, 1);
+});
+
+it('retains identical block pages while updating membership and the promoted slot', () => {
+  const slots: Slot[] = [
+    [1, 1],
+    [3, 1],
+    [5, 1],
+  ];
+  const probe = setup(8, slots, 0);
+  const before = probe.summary.blocks[0]!;
+  const transaction = probe.swap('n2');
+  expect(probe.summary.blocks[0]).toBe(before);
+  probe.patch(1);
+  const promoted = probe.summary.blocks[0]!;
+  expect(probe.model.regions[0]!.cells[0]!.peakOffset).toBe(2);
+  verify(probe, setup(8, slots.slice().reverse()));
+  probe.undo(transaction);
+  expect(probe.summary.blocks[0]).not.toBe(promoted);
+  verify(probe, setup(8, slots));
+});
+
+it('retains identical blocks when different near cells exchange equal members', () => {
+  const probe = setup(16, [
+    [1, 1],
+    [3, 1],
+    [15, 1],
+    [17, 1],
+  ]);
+  const blocks = probe.summary.blocks.slice();
+  const transaction = probe.swap('n3', 'n2');
+  for (const [index, before] of blocks.entries()) {
+    expect(probe.summary.blocks[index]).toBe(before);
+  }
+  probe.undo(transaction);
+  for (const [index, before] of blocks.entries()) {
+    expect(probe.summary.blocks[index]).toBe(before);
+  }
 });

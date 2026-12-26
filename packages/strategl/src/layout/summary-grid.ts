@@ -10,7 +10,7 @@ import {
   type FarBucket,
   type ItemPeakComparator,
 } from './summary-far.js';
-import { buildFieldGrid, patchFieldGrid, type FieldGrid } from './summary-field.js';
+import { buildFieldGrid, patchFieldGrid, sameCell, type FieldGrid } from './summary-field.js';
 import { MAX_ROWS } from './summary-partition.js';
 import { cellIndex, stableSort } from './summary-sort.js';
 import type { SummaryPeak } from './summary.js';
@@ -695,7 +695,9 @@ export function moveNearGrid(
     const slots = group.map((entry) => entry.peak);
     const maxHeightZ = slots.reduce((z, slot) => Math.max(z, slot.heightEnvelope), 0);
     const cell = measureCell(support(fragment, draft, slots, maxHeightZ), group, peak);
-    cells.splice(at, Number(found), cell);
+    if (!found || !sameCell(cells[at]!, cell)) {
+      cells.splice(at, Number(found), cell);
+    }
     groups.splice(at, Number(found), group);
   }
   // A stationary leader can gain or lose its promotion in a third cell.
