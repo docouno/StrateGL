@@ -1,4 +1,4 @@
-import type { CountMode, OverlayGroupId } from '../overlay-regions/host.js';
+import { isGroupId, type CountMode, type OverlayGroupId } from '../overlay-regions/host.js';
 
 export type Placement = { kind: 'auto' } | { kind: 'map'; u: number; v: number };
 
@@ -31,7 +31,6 @@ export const initialQuestion: Question = {
 
 export const QUESTION_STORAGE_KEY = 'strategl.workbench.overlay-regions.question';
 const MAX_FIXED_TARGETS = 1024;
-const GROUP_IDS: readonly OverlayGroupId[] = ['container-orders', 'tag-urgent', 'tag-review'];
 
 function validPlacement(value: unknown): value is Placement {
   if (!value || typeof value !== 'object' || !('kind' in value)) {
@@ -61,13 +60,7 @@ function validSource(value: unknown): value is TargetSource {
   if (value.kind === 'fixed') {
     return count === 1;
   }
-  return (
-    value.kind === 'group' &&
-    count === 2 &&
-    'groupId' in value &&
-    typeof value.groupId === 'string' &&
-    GROUP_IDS.includes(value.groupId as OverlayGroupId)
-  );
+  return value.kind === 'group' && count === 2 && 'groupId' in value && isGroupId(value.groupId);
 }
 
 function validFixedTargets(value: unknown): value is readonly string[] {
@@ -119,6 +112,7 @@ export interface RecordState {
 // Keep the page's accepted edits across panel changes and visits, even when storage is denied.
 export function questionStore() {
   let current: RecordState | undefined;
+  let awaitingIndex = false;
   function load(): RecordState {
     let raw: string | null;
     try {
@@ -139,34 +133,40 @@ export function questionStore() {
     }
     return { question: initialQuestion, warning: 'invalid' };
   }
+  function persist(question: Question, warning: RecordState['warning'] = null): RecordState {
+    try {
+      const record = awaitingIndex ? { ...question, fixedTargets: [] } : question;
+      localStorage.setItem(QUESTION_STORAGE_KEY, JSON.stringify(record));
+    } catch {
+      warning ??= 'unavailable';
+    }
+    return (current = { question, warning });
+  }
   return {
     read(): RecordState {
       return (current ??= load());
     },
     save(question: Question): RecordState {
-      let warning: RecordState['warning'] = null;
-      try {
-        localStorage.setItem(QUESTION_STORAGE_KEY, JSON.stringify(question));
-      } catch {
-        warning = 'unavailable';
+      return persist(question);
+    },
+    // A restricted root or index can fail before the question mounts.
+    // Keep candidates in memory only, even across intervening edits.
+    suspendFixedTargets() {
+      current ??= load();
+      if (current.question.fixedTargets.length) {
+        awaitingIndex = true;
+        persist(current.question, current.warning);
       }
-      return (current = { question, warning });
     },
     // Remove revoked IDs from fixedTargets without altering an existing storage warning.
     scrubFixedTargets(keep: (id: string) => boolean): RecordState {
       current ??= load();
       const kept = current.question.fixedTargets.filter(keep);
-      if (kept.length === current.question.fixedTargets.length) {
+      if (!awaitingIndex && kept.length === current.question.fixedTargets.length) {
         return current;
       }
-      const nextQuestion: Question = { ...current.question, fixedTargets: kept };
-      current = { question: nextQuestion, warning: current.warning };
-      try {
-        localStorage.setItem(QUESTION_STORAGE_KEY, JSON.stringify(nextQuestion));
-      } catch {
-        // Best-effort persistence: preserve existing warning without masking invalid/unavailable state.
-      }
-      return current;
+      awaitingIndex = false;
+      return persist({ ...current.question, fixedTargets: kept }, current.warning);
     },
   };
 }

@@ -185,15 +185,16 @@ export function targetFocus(
       }
       return;
     }
-    if (attempt.initiatedFromBadge) {
-      if (
-        document.activeElement === attempt.initiator ||
-        (document.activeElement === document.body && !attempt.initiator?.isConnected)
-      ) {
-        surface.focus({ preventScroll: true });
-      }
-    } else if (document.activeElement === attempt.initiator) {
+    if (
+      document.activeElement === attempt.initiator ||
+      (attempt.initiatedFromBadge &&
+        document.activeElement === document.body &&
+        !attempt.initiator?.isConnected)
+    ) {
       revealMap();
+      if (attempt.epoch !== session.hostEpoch || !visit.ownsScene()) {
+        return;
+      }
       if (
         attempt.initiator instanceof HTMLElement &&
         attempt.initiator !== surface &&

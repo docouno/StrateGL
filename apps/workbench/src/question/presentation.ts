@@ -524,6 +524,7 @@ export function presentation(
           const screenPt = clientAt(frame, surfaceRect, pt);
           if (
             coveredByChrome(screenPt, panelRect, hudRect, noticeRect, brandRect) ||
+            (pinInArea && within(cardBounds, screenPt)) ||
             (colScreenRect !== null && within(colScreenRect, screenPt))
           ) {
             continue;

@@ -411,9 +411,7 @@ export function Workbench({
               applyPending(owned);
             },
           },
-          () => {
-            questions.scrubFixedTargets(() => false);
-          },
+          questions,
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since

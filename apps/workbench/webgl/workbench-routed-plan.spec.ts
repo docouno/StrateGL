@@ -424,3 +424,40 @@ test('does not send diagram readers to an absent Map ID field', async ({ page })
   await expect(cards.first()).toHaveAccessibleDescription('No matching instance in this scene');
   await expect(page.getByText('Use Map ID in Controls')).toHaveCount(0);
 });
+
+test('does not resurrect a revoked routed-plan when cancelling benchmark import', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  let markStarted!: () => void;
+  const importStarted = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let releaseImport!: () => void;
+  const importReleased = new Promise<void>((resolve) => {
+    releaseImport = resolve;
+  });
+  const pattern = 'https://workbench.test/assets/benchmark-*.js';
+  await page.route(
+    pattern,
+    async (route) => {
+      markStarted();
+      await importReleased;
+      await route.fallback();
+    },
+    { times: 1 },
+  );
+  try {
+    await button(page, 'Run benchmark').click();
+    await importStarted;
+    await page.evaluate(() => window.appTrace.engine!.setScene(null));
+    await button(page, 'Cancel benchmark').click();
+    await expect(page.locator('.run-state')).toHaveCount(0);
+    await expect(page.getByText('Diagram unavailable.')).toBeVisible();
+    await expect(button(page, 'Run benchmark')).toBeDisabled();
+    expect(await page.evaluate(() => window.appTrace.engine!.getPresentedCamera())).toBeNull();
+  } finally {
+    releaseImport();
+    await page.unroute(pattern);
+  }
+});

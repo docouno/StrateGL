@@ -138,6 +138,8 @@ test('shows overlapping sets without duplication, tracks v1 -> v2 across reload,
   await setTargetSet(page, 'group:tag-review');
   await expect(page.locator('.question-region-badge')).toHaveCount(0);
   await openRegion(page, 'orders');
+  await expect(button(page, 'Focus returns')).toBeVisible();
+  await expect(button(page, 'Focus audit')).toHaveCount(0);
   await lines(page).check();
   await expect.poll(() => links(page)).toEqual(['returns']);
 
@@ -200,7 +202,15 @@ test('partial revocation (v2-all -> v2-restricted) scrubs fixedTargets even when
   await expect(show(page)).not.toBeChecked();
 
   // Phase A: switching v2-all -> v2-restricted scrubs revoked fixedTargets even while Show question is off.
-  await button(page, 'Restricted').click();
+  const pending = await button(page, 'Restricted').evaluate(
+    (restrict: HTMLButtonElement, storageKey) => {
+      restrict.click();
+      return (JSON.parse(localStorage.getItem(storageKey)!) as { fixedTargets: string[] })
+        .fixedTargets;
+    },
+    key,
+  );
+  expect(pending).toEqual([]);
   await waitIdle(page);
   await expect.poll(async () => (await saved(page))!.fixedTargets).toEqual(['requests']);
   await expect(show(page)).not.toBeChecked();
@@ -376,48 +386,39 @@ test('full revocation synchronously clears UI, highlights, ARIA and fixedTargets
 
   // Trigger Revoke access programmatically with document.activeElement === document.body
   // (without Playwright .click() focusing the button first).
-  const activeBeforeRevoke = await page.evaluate(() => {
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-    const revokeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent?.trim() === 'Revoke access',
-    )!;
-    let activeDuringClick: string | null = null;
-    revokeBtn.addEventListener(
-      'click',
-      () => {
-        activeDuringClick = document.activeElement?.tagName ?? null;
-      },
-      { capture: true, once: true },
-    );
-    revokeBtn.click();
-    return activeDuringClick;
-  });
-  expect(activeBeforeRevoke).toBe('BODY');
-  await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
-    'MAP UNAVAILABLE',
+  const afterRevoke = await button(page, 'Revoke access').evaluate(
+    (revoke: HTMLButtonElement, storageKey) => {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      const before = document.activeElement?.tagName;
+      revoke.click();
+      const engine = window.appTrace.engine!;
+      return {
+        before,
+        camera: engine.getPresentedCamera(),
+        highlights: engine.highlightedTargetIds,
+        selection: engine.interaction.selection,
+        focusedId: engine.interaction.focusedId,
+        overlay: document.querySelectorAll('.question-layer,.question-tools,.question-live').length,
+        aria: document.querySelectorAll('[aria-activedescendant],[role="treeitem"]').length,
+        fixed: (JSON.parse(localStorage.getItem(storageKey)!) as { fixedTargets: string[] })
+          .fixedTargets,
+      };
+    },
+    key,
   );
-  await expect(show(page)).toHaveCount(0);
-  await expect(page.locator('.question-layer')).toHaveCount(0);
-  await expect(page.locator('.question-live')).toHaveCount(0);
-  expect((await saved(page))!.fixedTargets).toEqual([]);
-  const afterRevoke = await page.evaluate(() => ({
-    camera: window.appTrace.engine!.getPresentedCamera(),
-    highlights: window.appTrace.engine!.highlightedTargetIds,
-    selection: window.appTrace.engine!.interaction.selection,
-    focusedId: window.appTrace.engine!.interaction.focusedId,
-    activeDescendants: document.querySelectorAll('[aria-activedescendant]').length,
-    treeItems: document.querySelectorAll('[role="treeitem"]').length,
-  }));
   expect(afterRevoke).toEqual({
+    before: 'BODY',
     camera: null,
     highlights: [],
     selection: [],
     focusedId: null,
-    activeDescendants: 0,
-    treeItems: 0,
+    overlay: 0,
+    aria: 0,
+    fixed: [],
   });
+  await expect(show(page)).toHaveCount(0);
 
   // WebGL context loss & restore while revoked must keep HUD at MAP UNAVAILABLE.
   const ext = await page.evaluateHandle(() =>
@@ -429,6 +430,29 @@ test('full revocation synchronously clears UI, highlights, ARIA and fixedTargets
   await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
     'MAP UNAVAILABLE',
   );
+
+  const reads: string[] = [];
+  page.on('request', (req) => {
+    if (req.url().includes('/assets/overlay-regions/')) {
+      reads.push(req.url());
+    }
+  });
+  await button(page, 'Tight').click();
+  await expect(button(page, 'Tight')).toHaveAttribute('aria-pressed', 'true');
+  await button(page, 'V2').click();
+  await expect(button(page, 'V2')).toHaveAttribute('aria-pressed', 'true');
+  await page.evaluate(() => {
+    const next = new URL(location.href);
+    next.searchParams.set('cache', 'default');
+    history.replaceState(null, '', next);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect(button(page, 'Tight')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+    'MAP UNAVAILABLE',
+  );
+  await expect(show(page)).toHaveCount(0);
+  expect(reads).toEqual([]);
 
   // Restore access cleanly reopens the preset.
   await button(page, 'Restore access').click();
@@ -557,6 +581,15 @@ for (const mode of ['plan', 'isometric'] as const) {
     );
     await show(page).check();
     await waitHostReady(page);
+    const matches = await matchSelect(page)
+      .locator('option')
+      .evaluateAll((options) =>
+        options.map((option) => (option as HTMLOptionElement).value).sort(),
+      );
+    expect(new Set(matches).size).toBe(48);
+    const active = () =>
+      page.evaluate(() => [...window.appTrace.engine!.highlightedTargetIds].sort());
+    expect(await active()).toEqual(matches);
     // Close the right-side Controls drawer so isometric Finance is unobstructed by chrome.
     await button(page, 'Close panel').click();
     await waitIdle(page);
@@ -600,6 +633,26 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect(a2PartsDelta).toBe(1);
     expect(a2BytesDelta).toBeGreaterThan(0);
     expect(warehouseState).toBe('open');
+    expect(await active()).toEqual(matches);
+    const exact = await page.evaluate(() => {
+      const engine = window.appTrace.engine!;
+      const view = engine.getPresentedCamera()!;
+      return engine
+        .queryPresentedObjects(view.frameId, {
+          x: 0,
+          y: 0,
+          width: view.widthCss,
+          height: view.heightCss,
+        })!
+        .filter(
+          (obj) => obj.representation === 'exact' && engine.highlightedTargetIds.includes(obj.id),
+        )
+        .map((obj) => obj.id)
+        .sort();
+    });
+    expect(exact).toEqual(
+      Array.from({ length: 31 }, (_, i) => 'bay-' + String(i + 1).padStart(2, '0')),
+    );
     expect(a2Metrics.requiredInstances).toBeNull();
     await expect(badge(page, 'warehouse')).toHaveCount(0);
     expect((await frame(page)).selection).toEqual([]);
@@ -798,5 +851,150 @@ for (const mode of ['plan', 'isometric'] as const) {
       testInfo.outputPath(`overlay-targets-profile-a-${mode}.json`),
       JSON.stringify(report, null, 2) + '\n',
     );
+  });
+}
+
+async function reloadWithFixed(page: Page, ids: string[], fixed = false) {
+  await page.evaluate(
+    ({ key, ids, fixed }) => {
+      const record = JSON.parse(localStorage.getItem(key)!) as Record<string, unknown>;
+      record.fixedTargets = ids;
+      if (fixed) {
+        record.source = { kind: 'fixed' };
+      }
+      localStorage.setItem(key, JSON.stringify(record));
+    },
+    { key, ids, fixed },
+  );
+  await page.reload();
+  await waitIdle(page);
+}
+
+test('filters matches for empty regions and large fixed sets without editing membership', async ({
+  page,
+}) => {
+  await enable(page);
+  await setTargetSet(page, 'group:tag-review');
+  await openRegion(page, 'archive');
+  await expect(page.getByText('No matches in this region.')).toBeVisible();
+  await expect(button(page, 'Focus audit')).toHaveCount(0);
+  await button(page, 'All regions').click();
+  await expect(button(page, 'Focus audit')).toBeVisible();
+  const ids = ['audit', 'bay-01', 'bay-02', 'delivery', 'order-05', 'requests', 'returns'];
+  await reloadWithFixed(page, ids, true);
+  await badge(page, 'orders').click();
+  await expect(matchSelect(page)).toHaveValue('delivery');
+  await expect(matchSelect(page).locator('option')).toHaveCount(4);
+  await button(page, 'All regions').click();
+  await expect(matchSelect(page).locator('option')).toHaveCount(7);
+  expect((await saved(page))!.fixedTargets).toEqual(ids);
+});
+
+test('withholds unverified IDs across a failed restricted read and saves only verified IDs on retry', async ({
+  page,
+}) => {
+  allowAbortedOverlayRequests(page);
+  await enable(page, query.replace('edition=v1', 'edition=v2'));
+  await reloadWithFixed(page, ['audit', 'requests', 'returns']);
+  await expect(page.locator('.question-summary')).toContainText('48 matches');
+  await page.route(
+    '**/v2-restricted/host/fixed-index.json',
+    async (route) => route.fulfill({ json: {} }),
+    { times: 1 },
+  );
+  await button(page, 'Restricted').click();
+  await expect(page.getByRole('alert')).toHaveText('Target data unavailable.');
+  await expect(page.locator('.question-summary')).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.engine!.highlightedTargetIds)).toEqual([]);
+  await show(page).uncheck();
+  expect((await saved(page))!.fixedTargets).toEqual([]);
+  await show(page).check();
+  await expect(page.locator('.question-summary')).toContainText('33 matches');
+  expect((await saved(page))!.fixedTargets).toEqual(['requests']);
+});
+
+test('retries a failed index when linking the current selection from a group', async ({ page }) => {
+  await enable(page);
+  await page.route('**/host/fixed-index.json', async (route) => route.fulfill({ json: {} }), {
+    times: 1,
+  });
+  await reloadWithFixed(page, ['requests']);
+  await expect(page.getByRole('alert')).toHaveText('Target data unavailable.');
+  await page.evaluate(async () => {
+    await window.appTrace.engine!.pyramid!.reveal('returns');
+  });
+  await waitIdle(page);
+  const point = await nodeCenter(page, 'returns');
+  await page.mouse.click(point.x, point.y);
+  await waitIdle(page);
+  await button(page, '+ returns').click();
+  await expect(button(page, 'Focus returns')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await waitHostReady(page);
+});
+
+for (const path of ['/host/groups/tag-review.json', '/location/bay-01.json', '.bin']) {
+  test('drops a late ' + path + ' response after full revocation', async ({ page }) => {
+    await enable(page);
+    const held = await page.evaluateHandle((suffix) => {
+      const read = window.fetch.bind(window);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let ready!: () => void;
+      const received = new Promise<void>((resolve) => {
+        ready = resolve;
+      });
+      window.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!url.endsWith(suffix)) {
+          return read(input, init);
+        }
+        window.fetch = read;
+        // Deliver a real payload even if the request signal has since been aborted.
+        const response = await read(url);
+        await response.clone().arrayBuffer();
+        ready();
+        await gate;
+        return response;
+      };
+      return { received, release };
+    }, path);
+    if (path.startsWith('/host/')) {
+      await page.getByLabel('Target set').selectOption('group:tag-review');
+    } else {
+      await matchSelect(page).selectOption('bay-01');
+      await button(page, 'Focus match ↗').click();
+    }
+    await held.evaluate((pending) => pending.received);
+    const revoke = button(page, 'Revoke access');
+    if (path === '.bin') {
+      // Keep navigation pending through revocation, without a cancelling pointerdown.
+      await revoke.evaluate((button: HTMLButtonElement) => button.click());
+    } else {
+      await revoke.click();
+    }
+    await expect(show(page)).toHaveCount(0);
+    await held.evaluate(async (pending) => {
+      pending.release();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+      'MAP UNAVAILABLE',
+    );
+    await expect(
+      page.locator('.question-tools,.question-live,.question-layer,[role=treeitem]'),
+    ).toHaveCount(0);
+    expect(
+      await page.evaluate(() => {
+        const engine = window.appTrace.engine!;
+        return [
+          engine.getPresentedCamera(),
+          engine.highlightedTargetIds,
+          engine.interaction.focusedId,
+        ];
+      }),
+    ).toEqual([null, [], null]);
   });
 }

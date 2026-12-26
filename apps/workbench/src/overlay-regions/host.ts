@@ -11,7 +11,8 @@ import { readStreamBytes, readStreamJson } from '../precomputed.js';
 export type OverlayEdition = 'v1' | 'v2';
 export type OverlayAccess = 'all' | 'restricted';
 export type OverlayCache = 'default' | 'tight';
-export type OverlayGroupId = 'container-orders' | 'tag-urgent' | 'tag-review';
+const groupIds = ['container-orders', 'tag-urgent', 'tag-review'] as const;
+export type OverlayGroupId = (typeof groupIds)[number];
 export type OverlayVariantKey = `${OverlayEdition}-${OverlayAccess}`;
 export type CountMode = 'mixed' | 'complete';
 
@@ -85,6 +86,43 @@ export interface OverlayHostClient {
 
 const ASSET_KEY = /^[A-Za-z0-9_-]+$/;
 
+export function isGroupId(value: unknown): value is OverlayGroupId {
+  return groupIds.some((id) => id === value);
+}
+
+function isKey(value: unknown): value is string {
+  return typeof value === 'string' && ASSET_KEY.test(value);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validMembership(entries: Readonly<Record<string, HostMembership>>): boolean {
+  return (
+    isRecord(entries) &&
+    Object.entries(entries).every(
+      ([id, entry]) =>
+        isKey(id) &&
+        isRecord(entry) &&
+        isKey(entry.containerId) &&
+        Array.isArray(entry.groups) &&
+        entry.groups.every(isGroupId),
+    )
+  );
+}
+
+function validCount(count: HostRegionCount): boolean {
+  return (
+    isRecord(count) &&
+    Number.isSafeInteger(count.total) &&
+    Number.isSafeInteger(count.capped) &&
+    count.capped >= 0 &&
+    ((count.completeness === 'partial' && count.capped < count.total) ||
+      (count.completeness === 'complete' && count.capped === count.total))
+  );
+}
+
 function sameVersion(a: unknown, b: PyramidVersion): boolean {
   if (!a || typeof a !== 'object') {
     return false;
@@ -150,26 +188,42 @@ export function createHostClient(
         reply.edition !== edition ||
         reply.access !== access ||
         !Array.isArray(reply.groups) ||
+        !reply.groups.every(
+          (group) =>
+            isRecord(group) &&
+            isGroupId(group.id) &&
+            typeof group.label === 'string' &&
+            (group.kind === 'tag' || group.kind === 'hierarchy'),
+        ) ||
         !Array.isArray(reply.containerOrder) ||
-        !reply.containerLabels ||
-        typeof reply.containerLabels !== 'object'
+        !isRecord(reply.containerLabels) ||
+        !reply.containerOrder.every(
+          (id) => isKey(id) && typeof reply.containerLabels[id] === 'string',
+        )
       ) {
         throw new Error('Malformed host overlay metadata');
       }
       return reply;
     },
     async loadGroup(groupId, signal) {
-      if (!ASSET_KEY.test(groupId)) {
+      if (!isGroupId(groupId)) {
         throw new RangeError('Invalid host group ID');
       }
       const reply = await fetchChecked<HostGroupData>('/host/groups/' + groupId + '.json', signal);
       if (
         reply.groupId !== groupId ||
         !Array.isArray(reply.ids) ||
-        !reply.regionCounts ||
-        typeof reply.regionCounts !== 'object' ||
-        !reply.membership ||
-        typeof reply.membership !== 'object'
+        new Set(reply.ids).size !== reply.ids.length ||
+        !isRecord(reply.regionCounts) ||
+        !Object.values(reply.regionCounts).every(validCount) ||
+        !validMembership(reply.membership) ||
+        !reply.ids.every(
+          (id) =>
+            isKey(id) &&
+            Object.hasOwn(reply.membership, id) &&
+            reply.membership[id]!.groups.includes(groupId) &&
+            Object.hasOwn(reply.regionCounts, reply.membership[id]!.containerId),
+        )
       ) {
         throw new Error('Malformed host overlay group');
       }
@@ -177,7 +231,7 @@ export function createHostClient(
     },
     async loadFixedIndex(signal) {
       const reply = await fetchChecked<HostFixedIndex>('/host/fixed-index.json', signal);
-      if (!reply.entries || typeof reply.entries !== 'object') {
+      if (!validMembership(reply.entries)) {
         throw new Error('Malformed host overlay fixed index');
       }
       return reply;

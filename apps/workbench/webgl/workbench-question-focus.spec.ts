@@ -376,3 +376,33 @@ test('rolls back safely when previousFocus was evicted under cache=tight before 
   await expect(page.locator('.question-message')).toContainText('Cannot focus requests');
   await expect(focusBtn).toBeFocused();
 });
+
+test('ignores a focus button from the render before Clear', async ({ page }) => {
+  await enableOrdersFixed(page);
+  const point = await nodeCenter(page, 'returns');
+  await page.mouse.click(point.x, point.y);
+  await waitIdle(page);
+  await button(page, '+ returns').click();
+  await button(page, 'Focus returns').waitFor();
+  await button(page, 'Assets').focus();
+  const before = await frame(page);
+  await button(page, 'Clear').evaluate((clear: HTMLButtonElement) => {
+    const obsolete = document.querySelector<HTMLButtonElement>('[aria-label="Focus returns"]')!;
+    clear.click();
+    obsolete.click();
+  });
+  await expect(button(page, 'Focus returns')).toHaveCount(0);
+  await waitIdle(page);
+  expect((await saved(page))!.fixedTargets).toEqual([]);
+  expect(await frame(page)).toMatchObject({ origin: before.origin, focusedId: before.focusedId });
+  await expect(button(page, 'Assets')).toBeFocused();
+});
+
+test('keyboard activation of a badge reveals the map on a narrow screen', async ({ page }) => {
+  await page.setViewportSize({ width: 500, height: 720 });
+  await enable(page);
+  await badge(page, 'orders').press('Enter');
+  await expect(page.locator('.question-message')).toHaveText('Opened Orders.');
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('application')).toBeFocused();
+});

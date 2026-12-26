@@ -49,6 +49,7 @@ import type {
   OverlayHostClient,
 } from './overlay-regions/host.js';
 import type { PerfMonitor } from './perf-monitor.js';
+import type { QuestionStore } from './question/state.js';
 
 function sceneOptions({ options, labels }: ReturnType<typeof preparePreset>, settings: Settings) {
   return labels ? { ...options, labels: labels[settings.names] } : options;
@@ -137,8 +138,11 @@ export function openSession(
     incomingScene: (current: Settings['scene']) => Settings['scene'] | undefined;
     flush: () => void;
   },
-  onOverlayRevoke?: () => void,
+  questions?: QuestionStore,
 ) {
+  if (initial.scene === 'overlay-regions' && initial.access === 'restricted') {
+    questions?.suspendFixedTargets();
+  }
   let grant = 1;
   let hostEpoch = 1;
   let applied = initial;
@@ -1447,11 +1451,17 @@ export function openSession(
     // revoked graph has no saved source and needs an explicit fresh open.
     const restoreSource = restoreScene && prepared !== null;
     const changed = applied.scene !== settings.scene;
+    const overlay = settings.scene === 'overlay-regions';
+    const revoked = source?.kind === 'precomputed' && source.state === 'revoked';
+    // Changing the presentation or navigating history cannot grant access.
+    // Only an explicit access choice or reopening the example can do that.
+    const accessChoice = action === 'change' && applied.access !== settings.access;
     const replace =
       changed ||
       (action === 'reopen' && !restoreSource) ||
       (settings.scene === 'placement-modes' && applied.placement !== settings.placement) ||
-      (settings.scene === 'overlay-regions' &&
+      (overlay &&
+        (!revoked || accessChoice) &&
         (applied.edition !== settings.edition ||
           applied.access !== settings.access ||
           applied.cache !== settings.cache));
@@ -1480,6 +1490,13 @@ export function openSession(
             }
           : null;
       try {
+        if (
+          overlay &&
+          settings.access === 'restricted' &&
+          (changed || applied.access !== settings.access || applied.edition !== settings.edition)
+        ) {
+          questions?.suspendFixedTargets();
+        }
         installSource(settings, replace, restoreScene);
       } catch (error) {
         if (!live()) {
@@ -1904,7 +1921,7 @@ export function openSession(
         return;
       }
       hostEpoch++;
-      onOverlayRevoke?.();
+      questions?.scrubFixedTargets(() => false);
       if (live() && engine.highlightedTargetIds.length) {
         engine.setTargetHighlights([]);
       }

@@ -137,3 +137,58 @@ it('rejects abort-ignoring late responses and mismatched version payloads', asyn
     'Malformed host overlay metadata',
   );
 });
+
+it('rejects malformed entries before they can reach the renderer or clear saved targets', async () => {
+  const client = createHostClient(
+    '/assets/overlay-regions',
+    'v2',
+    'all',
+    'default',
+    version,
+    65536,
+  );
+  const signal = new AbortController().signal;
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  const respond = (data: object) =>
+    fetch.mockResolvedValueOnce(Response.json({ version, ...data }));
+  const meta = {
+    edition: 'v2',
+    access: 'all',
+    groups: [],
+    containerOrder: ['orders'],
+    containerLabels: { orders: 'Orders' },
+  };
+  respond({ ...meta, groups: [null] });
+  await expect(client.loadMeta(signal)).rejects.toThrow('Malformed host overlay metadata');
+  const entries = { requests: { containerId: 'orders', groups: ['tag-urgent'] } };
+  for (const invalid of [
+    [],
+    { requests: null },
+    { requests: { containerId: 'orders', groups: [null] } },
+  ]) {
+    respond({ entries: invalid });
+    await expect(client.loadFixedIndex(signal)).rejects.toThrow(
+      'Malformed host overlay fixed index',
+    );
+  }
+  const group = {
+    groupId: 'tag-urgent',
+    ids: ['requests'],
+    membership: entries,
+    regionCounts: { orders: { total: 1, capped: 1, completeness: 'complete' } },
+  };
+  for (const patch of [
+    { ids: [null] },
+    { ids: ['requests', 'requests'] },
+    { membership: {} },
+    { regionCounts: { orders: null } },
+    { regionCounts: { orders: { total: 1, capped: 2, completeness: 'partial' } } },
+  ]) {
+    respond({ ...group, ...patch });
+    await expect(client.loadGroup('tag-urgent', signal)).rejects.toThrow(
+      'Malformed host overlay group',
+    );
+  }
+  respond(group);
+  await expect(client.loadGroup('tag-urgent', signal)).resolves.toMatchObject(group);
+});

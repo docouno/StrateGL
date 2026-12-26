@@ -504,3 +504,78 @@ test('avoids layout reads after DOM writes during pan and zoom frames in overvie
     await button(page, 'Close panel').click();
   });
 });
+
+test('removes a covered badge from keyboard navigation until the card moves away', async ({
+  page,
+}) => {
+  await enable(page);
+  const orders = badge(page, 'orders');
+  const box = (await orders.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await drag(page, await center(page), { x: x - 88, y });
+  await expect(orders).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      ({ x, y }) => !!document.elementFromPoint(x, y)?.closest('.question-card'),
+      { x, y },
+    ),
+  ).toBe(true);
+  await button(page, 'Auto').click();
+  await expect(orders).toBeVisible();
+});
+
+for (const duringRelease of [true, false]) {
+  test(
+    'drops preview bounds on navigation during ' +
+      (duringRelease ? 'graph buffer release' : 'graph revocation'),
+    async ({ page }) => {
+      await page.setViewportSize({ width: 360, height: 720 });
+      await enable(page);
+      const previous = page.url();
+      const preset = page.getByLabel('Scene preset');
+      await preset.selectOption('progressive-mixed');
+      await waitIdle(page);
+      await button(page, 'Assets').click();
+      await page.waitForFunction(() => window.appTrace.previews.length > 0);
+      await waitIdle(page);
+      await page.evaluate(
+        ({ url, duringRelease }) => {
+          const engine = window.appTrace.engine!;
+          const navigate = () => {
+            history.replaceState(null, '', url);
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          };
+          if (duringRelease) {
+            // The controller can lose its installation before the graph
+            // has reported revocation to the application.
+            const gl = window.appTrace.contexts.values().next().value!;
+            const remove = gl.deleteBuffer.bind(gl);
+            gl.deleteBuffer = (buffer) => {
+              gl.deleteBuffer = remove;
+              remove(buffer);
+              navigate();
+            };
+          } else {
+            const { interaction } = engine;
+            const stop = interaction.subscribe(() => {
+              if (!interaction.installation) {
+                stop();
+                navigate();
+              }
+            });
+          }
+          engine.revokeGraph();
+        },
+        { url: previous, duringRelease },
+      );
+
+      await expect(preset).toHaveValue('overlay-regions');
+      await waitHostReady(page);
+      await waitIdle(page);
+      expect(await page.evaluate(() => window.appTrace.previews)).toEqual([]);
+      await button(page, 'Center').click();
+      await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
+    },
+  );
+}

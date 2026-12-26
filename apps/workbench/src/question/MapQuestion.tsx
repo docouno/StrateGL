@@ -72,14 +72,28 @@ function formatMembership(
   return `container: ${entry.containerId}` + (sets ? ` · sets: ${sets}` : '');
 }
 
-function linkAbort(visitSignal: AbortSignal, controller: AbortController): () => void {
-  if (visitSignal.aborted) {
-    controller.abort();
-    return () => {};
-  }
-  const onAbort = () => controller.abort();
-  visitSignal.addEventListener('abort', onAbort, { once: true });
-  return () => visitSignal.removeEventListener('abort', onAbort);
+function loadForVisit<T>(
+  visit: QuestionVisit,
+  load: (signal: AbortSignal) => Promise<T>,
+  accept: (data: T) => void,
+  fail: () => void,
+) {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([visit.signal, controller.signal]);
+  // The host may ignore cancellation. Scene ownership also checks the visit epoch.
+  void load(signal).then(
+    (data) => {
+      if (!signal.aborted && visit.ownsScene()) {
+        accept(data);
+      }
+    },
+    () => {
+      if (!signal.aborted && visit.ownsScene()) {
+        fail();
+      }
+    },
+  );
+  return () => controller.abort();
 }
 
 export function MapQuestion({ visit, ...props }: Props & { visit: QuestionVisit | undefined }) {
@@ -126,7 +140,6 @@ function QuestionView({
   const [hostMeta, setHostMeta] = useState<HostMeta | null>(null);
   const [hostGroups, setHostGroups] = useState<Partial<Record<OverlayGroupId, HostGroupData>>>({});
   const [hostFixedIndex, setHostFixedIndex] = useState<HostFixedIndex | null>(null);
-  const [fixedRetry, setFixedRetry] = useState(0);
   const [hostErrors, setHostErrors] = useState<HostErrors>({});
   const [focusedMatchId, setFocusedMatchId] = useState<string | null>(null);
   const [selectedMatchId, setSelectedMatchId] = useState<string>('');
@@ -153,6 +166,10 @@ function QuestionView({
         return false;
       }
       setRecord(store.save({ ...before, ...patch }));
+      // A source edit can also come from + or Box select. Retry only failed reads.
+      if (patch.enabled || patch.source) {
+        setHostErrors((prev) => (patch.enabled ? {} : { meta: prev.meta }));
+      }
       return true;
     },
     [session, store, visit],
@@ -162,126 +179,49 @@ function QuestionView({
   // even when the question toggle is off and source is a group.
   const needsFixedIndex = source.kind === 'fixed' || fixedTargets.length > 0;
   useEffect(() => {
-    if (!needsFixedIndex || hostFixedIndex !== null) {
+    if (!needsFixedIndex || hostFixedIndex !== null || hostErrors.fixed) {
       return;
     }
-    const controller = new AbortController();
-    const unlink = linkAbort(visit.signal, controller);
-    void visit.hostClient.loadFixedIndex(controller.signal).then(
+    return loadForVisit(
+      visit,
+      (signal) => visit.hostClient.loadFixedIndex(signal),
       (index) => {
-        if (
-          controller.signal.aborted ||
-          visit.signal.aborted ||
-          visit.hostEpoch !== session.hostEpoch ||
-          !visit.ownsScene()
-        ) {
-          return;
-        }
-        const scrubbed = store.scrubFixedTargets((id) => Object.hasOwn(index.entries, id));
+        setRecord(store.scrubFixedTargets((id) => Object.hasOwn(index.entries, id)));
         setHostFixedIndex(index);
-        setRecord(scrubbed);
-        setHostErrors((prev) => (prev.fixed !== undefined ? { ...prev, fixed: undefined } : prev));
       },
-      () => {
-        if (
-          controller.signal.aborted ||
-          visit.signal.aborted ||
-          visit.hostEpoch !== session.hostEpoch ||
-          !visit.ownsScene()
-        ) {
-          return;
-        }
-        setHostErrors((prev) => ({ ...prev, fixed: 'Target data unavailable.' }));
-      },
+      () => setHostErrors((prev) => ({ ...prev, fixed: 'Target data unavailable.' })),
     );
-    return () => {
-      unlink();
-      controller.abort();
-    };
-  }, [fixedRetry, hostFixedIndex, needsFixedIndex, session, store, visit]);
+  }, [hostErrors.fixed, hostFixedIndex, needsFixedIndex, store, visit]);
 
-  // Load host metadata when the question is enabled for this visit.
   useEffect(() => {
     if (!enabled || hostMeta !== null) {
       return;
     }
-    const controller = new AbortController();
-    const unlink = linkAbort(visit.signal, controller);
-    void visit.hostClient.loadMeta(controller.signal).then(
-      (meta) => {
-        if (
-          controller.signal.aborted ||
-          visit.signal.aborted ||
-          visit.hostEpoch !== session.hostEpoch ||
-          !visit.ownsScene()
-        ) {
-          return;
-        }
-        setHostMeta(meta);
-        setHostErrors((prev) => (prev.meta !== undefined ? { ...prev, meta: undefined } : prev));
-      },
-      () => {
-        if (
-          controller.signal.aborted ||
-          visit.signal.aborted ||
-          visit.hostEpoch !== session.hostEpoch ||
-          !visit.ownsScene()
-        ) {
-          return;
-        }
-        setHostErrors((prev) => ({ ...prev, meta: 'Target metadata unavailable.' }));
-      },
+    return loadForVisit(
+      visit,
+      (signal) => visit.hostClient.loadMeta(signal),
+      setHostMeta,
+      () => setHostErrors((prev) => ({ ...prev, meta: 'Target metadata unavailable.' })),
     );
-    return () => {
-      unlink();
-      controller.abort();
-    };
-  }, [enabled, hostMeta, session, visit]);
+  }, [enabled, hostMeta, visit]);
 
-  // Load the active host group when enabled in group mode.
   const activeGroupId = enabled && source.kind === 'group' ? source.groupId : null;
   const loadedGroup = activeGroupId ? (hostGroups[activeGroupId] ?? null) : null;
   useEffect(() => {
     if (!activeGroupId || loadedGroup !== null) {
       return;
     }
-    const controller = new AbortController();
-    const unlink = linkAbort(visit.signal, controller);
-    void visit.hostClient.loadGroup(activeGroupId, controller.signal).then(
-      (groupData) => {
-        if (
-          controller.signal.aborted ||
-          visit.signal.aborted ||
-          visit.hostEpoch !== session.hostEpoch ||
-          !visit.ownsScene()
-        ) {
-          return;
-        }
-        setHostGroups((prev) => ({ ...prev, [activeGroupId]: groupData }));
-        setHostErrors((prev) =>
-          prev.group?.groupId === activeGroupId ? { ...prev, group: undefined } : prev,
-        );
-      },
-      () => {
-        if (
-          controller.signal.aborted ||
-          visit.signal.aborted ||
-          visit.hostEpoch !== session.hostEpoch ||
-          !visit.ownsScene()
-        ) {
-          return;
-        }
+    return loadForVisit(
+      visit,
+      (signal) => visit.hostClient.loadGroup(activeGroupId, signal),
+      (data) => setHostGroups((prev) => ({ ...prev, [activeGroupId]: data })),
+      () =>
         setHostErrors((prev) => ({
           ...prev,
           group: { groupId: activeGroupId, message: 'Group targets unavailable.' },
-        }));
-      },
+        })),
     );
-    return () => {
-      unlink();
-      controller.abort();
-    };
-  }, [activeGroupId, loadedGroup, session, visit]);
+  }, [activeGroupId, loadedGroup, visit]);
 
   const activeGroupError =
     activeGroupId !== null && loadedGroup === null && hostErrors.group?.groupId === activeGroupId
@@ -307,7 +247,8 @@ function QuestionView({
   const hostReady =
     enabled &&
     hostMeta !== null &&
-    (source.kind === 'group' ? loadedGroup !== null : hostFixedIndex !== null);
+    (!needsFixedIndex || hostFixedIndex !== null) &&
+    (source.kind === 'fixed' || loadedGroup !== null);
 
   const authorizedIds = useMemo(() => {
     if (!hostReady) {
@@ -463,7 +404,14 @@ function QuestionView({
   // The status bar can reduce the scrollable height of an open drawer.
   useLayoutEffect(() => {
     const active = document.activeElement;
-    if ((message || warning || hostError) && active && tools?.contains(active)) {
+    // Cancelling a reveal on pointerdown can change the message before
+    // focus moves. Scrolling to the previous button would displace the click.
+    if (
+      !pointers.current?.count &&
+      (message || warning || hostError) &&
+      active &&
+      tools?.contains(active)
+    ) {
       active.scrollIntoView({ block: 'nearest' });
     }
   }, [hostError, message, warning, tools]);
@@ -489,11 +437,11 @@ function QuestionView({
   }
 
   const filteredMatches = useMemo(() => {
-    if (!activeRegionId || source.kind !== 'group') {
+    if (!activeRegionId) {
       return authorizedIds;
     }
     return authorizedIds.filter((id) => membershipMap[id]?.containerId === activeRegionId);
-  }, [activeRegionId, authorizedIds, membershipMap, source.kind]);
+  }, [activeRegionId, authorizedIds, membershipMap]);
 
   const effectiveMatchId = filteredMatches.includes(selectedMatchId)
     ? selectedMatchId
@@ -520,7 +468,9 @@ function QuestionView({
 
   const card = size === 'card';
   const countSubtitle = !hostReady
-    ? 'Loading targets…'
+    ? hostError
+      ? 'Targets unavailable'
+      : 'Loading targets…'
     : `${authorizedIds.length} ${authorizedIds.length === 1 ? 'target' : 'targets'}`;
   const content = (
     <>
@@ -549,25 +499,6 @@ function QuestionView({
             setLines(false);
             setFocusedMatchId(null);
             setActiveRegionId(null);
-            if (nextEnabled) {
-              const retryFixed =
-                needsFixedIndex && hostFixedIndex === null && hostErrors.fixed !== undefined;
-              if (retryFixed) {
-                setFixedRetry((n) => n + 1);
-              }
-              setHostErrors((prev) =>
-                prev.meta !== undefined || prev.group !== undefined || retryFixed
-                  ? {
-                      meta: hostMeta === null ? undefined : prev.meta,
-                      fixed: retryFixed ? undefined : prev.fixed,
-                      group:
-                        source.kind === 'group' && !hostGroups[source.groupId]
-                          ? undefined
-                          : prev.group,
-                    }
-                  : prev,
-              );
-            }
             change({ enabled: nextEnabled });
           }}
         />
@@ -583,20 +514,6 @@ function QuestionView({
                 const nextSource = decodeSource(event.target.value);
                 setFocusedMatchId(null);
                 setActiveRegionId(null);
-                if (nextSource.kind === 'fixed') {
-                  if (hostFixedIndex === null && hostErrors.fixed !== undefined) {
-                    setFixedRetry((n) => n + 1);
-                    setHostErrors((prev) =>
-                      prev.fixed !== undefined ? { ...prev, fixed: undefined } : prev,
-                    );
-                  }
-                } else if (!hostGroups[nextSource.groupId]) {
-                  setHostErrors((prev) =>
-                    prev.group?.groupId === nextSource.groupId
-                      ? { ...prev, group: undefined }
-                      : prev,
-                  );
-                }
                 change({ source: nextSource });
               }}
             >
@@ -637,6 +554,7 @@ function QuestionView({
                   disabled={!hostReady || !authorizedIds.length}
                   onClick={() => {
                     setFocusedMatchId(null);
+                    setActiveRegionId(null);
                     change({ fixedTargets: [] });
                   }}
                 >
@@ -644,23 +562,27 @@ function QuestionView({
                 </button>
               )}
             </div>
-            {source.kind === 'group' && hostReady && hostMeta && (
+            {hostReady && hostMeta && (source.kind === 'group' || overviewMode) && (
               <>
-                <p className="question-summary">
-                  {authorizedIds.length} {authorizedIds.length === 1 ? 'match' : 'matches'} ·{' '}
-                  {nonZeroRegions} {nonZeroRegions === 1 ? 'region' : 'regions'}
-                  {hasPartialCounts ? ' · partial' : ''}
-                </p>
-                <label className="label-toggle">
-                  <input
-                    type="checkbox"
-                    checked={countMode === 'complete'}
-                    onChange={(event) =>
-                      change({ countMode: event.target.checked ? 'complete' : 'mixed' })
-                    }
-                  />
-                  Complete totals
-                </label>
+                {source.kind === 'group' && (
+                  <>
+                    <p className="question-summary">
+                      {authorizedIds.length} {authorizedIds.length === 1 ? 'match' : 'matches'} ·{' '}
+                      {nonZeroRegions} {nonZeroRegions === 1 ? 'region' : 'regions'}
+                      {hasPartialCounts ? ' · partial' : ''}
+                    </p>
+                    <label className="label-toggle">
+                      <input
+                        type="checkbox"
+                        checked={countMode === 'complete'}
+                        onChange={(event) =>
+                          change({ countMode: event.target.checked ? 'complete' : 'mixed' })
+                        }
+                      />
+                      Complete totals
+                    </label>
+                  </>
+                )}
                 <div className="question-targets" role="group" aria-label="Target regions">
                   {hostMeta.containerOrder.map((cid) => {
                     const label = containerLabels[cid] ?? cid;
@@ -700,7 +622,8 @@ function QuestionView({
             {hostReady && authorizedIds.length > 0 ? (
               authorizedIds.length <= EXACT_LINE_THRESHOLD ? (
                 <div className="question-targets">
-                  {authorizedIds.map((id) => (
+                  {filteredMatches.length === 0 && <p>No matches in this region.</p>}
+                  {filteredMatches.map((id) => (
                     <button
                       key={id}
                       type="button"
@@ -741,7 +664,11 @@ function QuestionView({
             ) : hostReady ? (
               <p>Select a node, then press +. A box replaces the target list.</p>
             ) : (
-              <p>Loading targets…</p>
+              <p>
+                {hostError
+                  ? 'Targets unavailable. Reopen the question to retry.'
+                  : 'Loading targets…'}
+              </p>
             )}
             <label className="label-toggle">
               <input
@@ -921,7 +848,11 @@ function QuestionView({
             <h2>{title}</h2>
             <p>Can we confirm the handover date for each of these locations?</p>
             {!hostReady ? (
-              <p>Loading targets…</p>
+              <p>
+                {hostError
+                  ? 'Targets unavailable. Reopen the question to retry.'
+                  : 'Loading targets…'}
+              </p>
             ) : authorizedIds.length > 0 ? (
               <ul className="question-details-list">
                 {authorizedIds.map((id) => (

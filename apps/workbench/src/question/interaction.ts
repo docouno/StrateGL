@@ -257,14 +257,18 @@ export function connectQuestion(
 
   function openRegion(containerId: string) {
     const current = read();
-    if (!current.enabled || !overlay || !Object.hasOwn(overlay.containerLabels, containerId)) {
+    if (
+      !current.enabled ||
+      overlay?.question !== current ||
+      !Object.hasOwn(overlay.containerLabels, containerId)
+    ) {
       return;
     }
     const hadGesture = gesture !== null || pointer !== undefined;
     if (hadGesture) {
       end();
     }
-    if (!view.read()) {
+    if (!view.read() || read() !== current) {
       refresh();
       return;
     }
@@ -704,14 +708,20 @@ export function connectQuestion(
     },
     focus(id: string) {
       const current = read();
-      if (!current.enabled || !overlay || !overlay.authorizedIds.includes(id)) {
+      // The store commits synchronously. React can still expose a button
+      // from the previous target set until the end of the current event.
+      if (
+        !current.enabled ||
+        overlay?.question !== current ||
+        !overlay.authorizedIds.includes(id)
+      ) {
         return;
       }
       const hadGesture = gesture !== null || pointer !== undefined;
       if (hadGesture) {
         end();
       }
-      if (!view.read()) {
+      if (!view.read() || read() !== current) {
         refresh();
         return;
       }
