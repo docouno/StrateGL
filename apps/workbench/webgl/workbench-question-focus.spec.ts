@@ -19,6 +19,7 @@ import {
   nodeCenter,
   query,
   saved,
+  setTargetSet,
   show,
   waitHostReady,
 } from './question-fixture.js';
@@ -263,7 +264,62 @@ test('does not steal focus on blur veto or Escape, leaves Show lines off on fail
   expect((await frame(page)).focusedId).not.toBe('requests');
 });
 
-test('handles reentrant focus commands (latest wins), zero pickPresented during card drag, and native select without pointerup', async ({
+for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto']) {
+  test(`honors nested focus commands during ${phase}`, async ({ page }) => {
+    await enable(page);
+    await setTargetSet(page, 'group:tag-review');
+    await lines(page).check();
+    const first = button(page, 'Focus returns');
+    await first.focus();
+    await first.evaluate((first: HTMLButtonElement, phase) => {
+      const engine = window.appTrace.engine!;
+      const { interaction } = engine;
+      const next = document.querySelector<HTMLButtonElement>('[aria-label="Focus audit"]')!;
+      if (phase === 'measurement') {
+        const read = engine.getPresentedCamera.bind(engine);
+        engine.getPresentedCamera = () => {
+          const value = read();
+          engine.getPresentedCamera = read;
+          next.click();
+          return value;
+        };
+      } else if (phase === 'blur') {
+        first.addEventListener('blur', () => next.click(), { once: true });
+      } else {
+        const stop = interaction.subscribe(() => {
+          if (interaction.focusedId === 'returns') {
+            stop();
+            if (phase === 'veto') {
+              interaction.setFocus(null);
+              return;
+            }
+            next.click();
+            if (phase === 'return') {
+              first.click();
+            }
+          }
+        });
+      }
+      first.click();
+    }, phase);
+    const status = page.locator('.question-message');
+    if (phase === 'veto') {
+      await expect(status).toHaveText(/Focus cancelled|Cannot focus/);
+      await waitIdle(page);
+      expect((await frame(page)).focusedId).toBeNull();
+      await expect(first).toBeFocused();
+      return;
+    }
+    const expected = phase === 'return' ? 'returns' : 'audit';
+    await expect(status).toHaveText('Focused ' + expected + '.');
+    await waitIdle(page);
+    expect((await frame(page)).focusedId).toBe(expected);
+    await expect(page.getByRole('application')).toBeFocused();
+    expect(await links(page)).toEqual([expected]);
+  });
+}
+
+test('handles sequential focus commands, zero pickPresented during card drag, and native select without pointerup', async ({
   page,
 }) => {
   await enableOrdersFixed(page);

@@ -255,6 +255,20 @@ export function connectQuestion(
     refresh();
   }
 
+  function requestFocus(current: Question, start: () => void) {
+    focus.request(() => {
+      const hadGesture = gesture !== null || pointer !== undefined;
+      if (hadGesture) {
+        end();
+      }
+      const ready = !!view.read() && read() === current;
+      if (!ready || hadGesture) {
+        refresh();
+      }
+      return ready;
+    }, start);
+  }
+
   function openRegion(containerId: string) {
     const current = read();
     if (
@@ -264,19 +278,8 @@ export function connectQuestion(
     ) {
       return;
     }
-    const hadGesture = gesture !== null || pointer !== undefined;
-    if (hadGesture) {
-      end();
-    }
-    if (!view.read() || read() !== current) {
-      refresh();
-      return;
-    }
     const label = overlay.containerLabels[containerId]!;
-    focus.revealContainer(containerId, label);
-    if (hadGesture) {
-      refresh();
-    }
+    requestFocus(current, () => focus.revealContainer(containerId, label));
   }
 
   function stable() {
@@ -718,18 +721,7 @@ export function connectQuestion(
       ) {
         return;
       }
-      const hadGesture = gesture !== null || pointer !== undefined;
-      if (hadGesture) {
-        end();
-      }
-      if (!view.read() || read() !== current) {
-        refresh();
-        return;
-      }
-      focus.revealMatch(id);
-      if (hadGesture) {
-        refresh();
-      }
+      requestFocus(current, () => focus.revealMatch(id));
     },
     openRegion,
     dispose(this: void) {

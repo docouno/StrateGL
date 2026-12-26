@@ -362,6 +362,8 @@ test('avoids layout reads after DOM writes during pan and zoom frames in overvie
 }) => {
   const runThrashCheck = async (setup: () => Promise<void>) => {
     await setup();
+    await page.getByRole('application').focus();
+    await page.mouse.move(380, 380);
     await waitIdle(page);
     await page.evaluate(
       () =>
@@ -472,11 +474,20 @@ test('avoids layout reads after DOM writes during pan and zoom frames in overvie
         await page.evaluate((f) => window.appTrace.engine!.zoomAt(640, 360, f), factor);
         await waitIdle(page);
       }
+      // Continuous input also exercises the live FPS display and its resize observer.
+      const centerU = () =>
+        page.evaluate(() => window.appTrace.engine!.getPresentedCamera()!.centerU);
+      const before = await centerU();
+      await page.mouse.down();
+      await page.mouse.move(425, 401, { steps: 9 });
+      await page.mouse.up();
+      await waitIdle(page);
+      expect(await centerU()).not.toBe(before);
     } finally {
       result = await probe.evaluate((p) => p.finish());
       await probe.dispose();
     }
-    expect(result.draws).toBeGreaterThanOrEqual(7);
+    expect(result.draws).toBeGreaterThanOrEqual(8);
     expect(result.maxDrawsPerTurn).toBe(1);
     expect(result.drawsOutsideRaf).toBe(0);
     expect(result.readsAfterWrite).toBe(0);

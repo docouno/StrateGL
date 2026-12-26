@@ -120,7 +120,9 @@ export function PerfHud({
         onClick={() => onExpandedChange(!expanded)}
       >
         <span className="perf-hud-indicator" aria-hidden="true" />
-        <span id={statusId}>{status}</span>
+        <span id={statusId} data-idle={label.idle}>
+          {status}
+        </span>
         <span className="perf-hud-arrow" aria-hidden="true" />
       </button>
     </div>

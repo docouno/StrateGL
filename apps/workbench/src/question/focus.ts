@@ -45,6 +45,7 @@ export function targetFocus(
   onMatchFocused: (id: string) => void,
 ) {
   const { engine, surface } = session;
+  let queued: (() => void) | null = null;
   let pending: Attempt | null = null;
   let shown: Destination | null = null;
 
@@ -114,6 +115,13 @@ export function targetFocus(
   }
 
   function cancel(announce = true) {
+    if (queued) {
+      queued = null;
+      if (announce && visit.ownsScene()) {
+        notify('Focus cancelled.');
+      }
+      return true;
+    }
     if (!pending) {
       return false;
     }
@@ -298,9 +306,31 @@ export function targetFocus(
 
   return {
     cancel,
-    revealContainer(containerId: string, label: string) {
-      cancel(false);
+    request(prepare: () => boolean, start: () => void) {
+      // Claim the command before rollback or measurement can issue another.
+      // Let the controller drain the previous focus events before listening
+      // for changes on behalf of this command.
+      const initiator = document.activeElement;
+      queued = start;
+      if (pending) {
+        abandon(pending);
+      }
       shown = null;
+      queueMicrotask(() => {
+        if (queued !== start) {
+          return;
+        }
+        const ready = prepare();
+        if (queued !== start) {
+          return;
+        }
+        queued = null;
+        if (ready && visit.ownsScene() && document.activeElement === initiator) {
+          start();
+        }
+      });
+    },
+    revealContainer(containerId: string, label: string) {
       const nav = engine.pyramid;
       if (!visit.ownsScene() || !nav) {
         return;
@@ -358,8 +388,6 @@ export function targetFocus(
       );
     },
     revealMatch(id: string) {
-      cancel(false);
-      shown = null;
       const nav = engine.pyramid;
       if (!visit.ownsScene() || !nav) {
         return;
