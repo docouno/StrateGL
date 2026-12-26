@@ -685,7 +685,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     if (live !== index) {
       end(live);
-      if (contact.action) {
+      if (!disposed && contact.action) {
         pointer!.interrupt();
       }
       return;
@@ -695,6 +695,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const panDy = (y - panY) * scaleY;
     const travel = dragging || crossed;
     end(live);
+    if (disposed) {
+      return;
+    }
     if (contact.action) {
       if (
         !accepted ||
@@ -777,6 +780,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (index >= 0) {
       const action = contacts[index]!.action;
       end(index);
+      if (disposed) {
+        return;
+      }
       if (action) {
         const hoverToken = pointer!.hoverToken;
         pointer!.clearPointer();
@@ -785,7 +791,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           () => pointer!.interrupt(),
           () => clearIfCurrent(hoverToken, hoverSample),
         );
-      } else if (!disposed) {
+      } else {
         pointer?.clearHover();
       }
     }

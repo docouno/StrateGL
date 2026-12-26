@@ -91,7 +91,6 @@ export function attachRuntimeInput(
   const elements: EventTarget[] = [];
   let disposed = false;
   let generation = 0;
-  let pointerClears = 0;
   let draining = false;
   let pointerKnown = false;
   let pointerX = 0;
@@ -243,40 +242,23 @@ export function attachRuntimeInput(
     }
   }
 
-  function isHoverStale(
-    owner: number,
-    intent: number,
-    clearToken: number,
-    sample: number,
-  ): boolean {
-    return (
-      disposed ||
-      owner !== generation ||
-      intent !== hover.revision ||
-      clearToken !== pointerClears ||
-      sample !== hoverSample
-    );
+  function isHoverStale(owner: number, intent: number, sample: number): boolean {
+    return disposed || owner !== generation || intent !== hover.revision || sample !== hoverSample;
   }
 
   function refreshHover(): void {
     const intent = hover.revision;
     const owner = generation;
-    const clearToken = pointerClears;
     const sample = hoverSample;
-    if (
-      disposed ||
-      !pointerKnown ||
-      !options.view() ||
-      isHoverStale(owner, intent, clearToken, sample)
-    ) {
+    if (disposed || !pointerKnown || !options.view() || isHoverStale(owner, intent, sample)) {
       return;
     }
     hover.pending = true;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
       if (
-        !isHoverStale(owner, intent, clearToken, sample) &&
+        !isHoverStale(owner, intent, sample) &&
         options.view() &&
-        !isHoverStale(owner, intent, clearToken, sample)
+        !isHoverStale(owner, intent, sample)
       ) {
         publishHover(null, sample);
       }
@@ -284,18 +266,18 @@ export function attachRuntimeInput(
     }
     const { x, y } = local;
     if (
-      isHoverStale(owner, intent, clearToken, sample) ||
+      isHoverStale(owner, intent, sample) ||
       !options.canPick() ||
-      isHoverStale(owner, intent, clearToken, sample)
+      isHoverStale(owner, intent, sample)
     ) {
       // Keep the last proposal so a transient resize stays silent.
       return;
     }
     const hit = resolve('displayed', x, y, needsHover);
     if (
-      isHoverStale(owner, intent, clearToken, sample) ||
+      isHoverStale(owner, intent, sample) ||
       !options.canResolve() ||
-      isHoverStale(owner, intent, clearToken, sample)
+      isHoverStale(owner, intent, sample)
     ) {
       return;
     }
@@ -475,21 +457,11 @@ export function attachRuntimeInput(
     }
   }
 
-  function isCurrentHoverIntent(hoverToken: number, clearToken: number, sample: number): boolean {
-    return (
-      !disposed &&
-      hoverToken === hover.revision - generation &&
-      clearToken === pointerClears &&
-      sample === hoverSample
-    );
+  function isCurrentHoverIntent(hoverToken: number, sample: number): boolean {
+    return !disposed && hoverToken === hover.revision - generation && sample === hoverSample;
   }
 
-  function exitHover(
-    notifyPlacement: boolean,
-    hoverToken: number,
-    clearToken: number,
-    sample: number,
-  ): void {
+  function exitHover(notifyPlacement: boolean, hoverToken: number, sample: number): void {
     hover.pending = true;
     let failed = false;
     let primary: unknown;
@@ -503,8 +475,8 @@ export function attachRuntimeInput(
       }
     }
     if (
-      isCurrentHoverIntent(hoverToken, clearToken, sample) &&
-      (!hadPlacement || (options.view() && isCurrentHoverIntent(hoverToken, clearToken, sample)))
+      isCurrentHoverIntent(hoverToken, sample) &&
+      (!hadPlacement || (options.view() && isCurrentHoverIntent(hoverToken, sample)))
     ) {
       try {
         publishHover(null, sample);
@@ -616,39 +588,40 @@ export function attachRuntimeInput(
       return placement.token;
     },
     clearPointer() {
-      pointerClears++;
-      clearPointerLocation();
+      if (!disposed) {
+        clearPointerLocation();
+      }
     },
     checkTap,
     tap(press, x, y, toggle) {
+      if (disposed) {
+        return;
+      }
       taps.push({ press, x, y, toggle });
       drain();
     },
     hover(x, y, accepted, mouse) {
+      if (disposed) {
+        return;
+      }
       const intent = ++hover.revision;
       const hoverToken = intent - generation;
-      const clearToken = pointerClears;
       if (!accepted) {
         clearPointerLocation();
       } else {
         deferHover(x, y);
       }
       const sample = hoverSample;
-      if (!options.view() || !isCurrentHoverIntent(hoverToken, clearToken, sample)) {
+      if (!options.view() || !isCurrentHoverIntent(hoverToken, sample)) {
         return;
       }
       if (!accepted) {
-        exitHover(mouse, hoverToken, clearToken, sample);
+        exitHover(mouse, hoverToken, sample);
         return;
       }
       const afterView = hover.revision;
       const sampled = mouse ? placement.hover(x, y, true) : undefined;
-      if (
-        disposed ||
-        afterView !== hover.revision ||
-        clearToken !== pointerClears ||
-        sample !== hoverSample
-      ) {
+      if (disposed || afterView !== hover.revision || sample !== hoverSample) {
         return;
       }
       if (sampled !== undefined) {
@@ -656,7 +629,6 @@ export function attachRuntimeInput(
           options.canResolve() &&
           !disposed &&
           afterView === hover.revision &&
-          clearToken === pointerClears &&
           sample === hoverSample
         ) {
           publishHover(sampled, sample);
@@ -671,14 +643,13 @@ export function attachRuntimeInput(
       }
       const intent = ++hover.revision;
       const hoverToken = intent - generation;
-      const clearToken = pointerClears;
       clearPointerLocation();
       const sample = hoverSample;
       if (!options.view()) {
         return;
       }
-      if (isCurrentHoverIntent(hoverToken, clearToken, sample)) {
-        exitHover(true, hoverToken, clearToken, sample);
+      if (isCurrentHoverIntent(hoverToken, sample)) {
+        exitHover(true, hoverToken, sample);
       }
     },
   });
@@ -875,7 +846,6 @@ export function attachRuntimeInput(
       clearProposal();
       previewSample = -1;
       if (clearPointer) {
-        pointerClears++;
         hoverSample++;
         pointerKnown = false;
         settledHoverSample = hoverSample;

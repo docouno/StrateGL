@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest';
-import { createInteractionControllerWithLifetime } from '../src/interaction/controller.js';
+import {
+  createInteractionControllerWithLifetime,
+  getNativeInput,
+} from '../src/interaction/controller.js';
 import { pickScene } from '../src/interaction/pick.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '../src/layout.js';
@@ -2836,7 +2839,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           pointerId: 1,
           clientX: p1.x,
           clientY: p1.y,
-          buttons: 1,
+          buttons: 0,
         });
       } else if (nestedMoveFired && !rearmedOnCancelL2 && preview?.reason === 'cancelled') {
         rearmedOnCancelL2 = true;
@@ -3100,6 +3103,86 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     expect(hoverEventsP).toEqual([]);
   } finally {
     extP.input.dispose();
+  }
+
+  // 8i. Reentrant dispose() inside blur -> onPreview(cancelled) (with sync preserving hoverToken)
+  //     and inside pointercancel releasePointerCapture must not emit post-dispose clearHover().
+  let disposedInBlurQ = false;
+  let hoverRevAfterDisposeQ = -1;
+  const hoverEventsQ: (string | null)[] = [];
+  const extQ = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsQ.push(id);
+    },
+    onPreview(preview) {
+      if (!disposedInBlurQ && preview?.reason === 'cancelled') {
+        disposedInBlurQ = true;
+        extQ.controller.sync({ hover: 'n1' });
+        extQ.input.dispose();
+        hoverRevAfterDisposeQ = getNativeInput(extQ.controller).hover.revision;
+      }
+    },
+  });
+  try {
+    const p1 = extQ.pt('n1');
+    expect(extQ.editor.begin('n0')).toEqual({ ok: true });
+    extQ.dispatchPointer('pointerdown', {
+      pointerId: 8,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    hoverEventsQ.length = 0;
+    extQ.surface.dispatchEvent(new Event('blur'));
+    expect(disposedInBlurQ).toBe(true);
+    expect(hoverEventsQ).toEqual([]);
+    expect(getNativeInput(extQ.controller).hover.revision).toBe(hoverRevAfterDisposeQ);
+  } finally {
+    extQ.input.dispose();
+  }
+
+  let disposedInReleaseR = false;
+  let hoverRevAfterDisposeR = -1;
+  const hoverEventsR: (string | null)[] = [];
+  const extR = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsR.push(id);
+    },
+  });
+  try {
+    const p1 = extR.pt('n1');
+    extR.dispatchPointer('pointerdown', {
+      pointerId: 9,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    const origRelease = extR.surface.releasePointerCapture.bind(extR.surface);
+    extR.surface.hasPointerCapture = () => true;
+    extR.surface.releasePointerCapture = () => {
+      if (!disposedInReleaseR) {
+        disposedInReleaseR = true;
+        extR.input.dispose();
+        hoverRevAfterDisposeR = getNativeInput(extR.controller).hover.revision;
+      }
+      origRelease();
+    };
+    hoverEventsR.length = 0;
+    extR.dispatchPointer('pointercancel', {
+      pointerId: 9,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    expect(disposedInReleaseR).toBe(true);
+    expect(hoverEventsR).toEqual([]);
+    expect(getNativeInput(extR.controller).hover.revision).toBe(hoverRevAfterDisposeR);
+  } finally {
+    extR.input.dispose();
   }
 });
 

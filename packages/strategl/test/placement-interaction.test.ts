@@ -14,6 +14,7 @@ import {
   getHighlightTargets,
   getNativeInput,
   subscribeHighlightChanges,
+  type GraphInstallation,
   type HighlightTarget,
   type HoverChangeEvent,
   type InteractionControllerOptions,
@@ -836,17 +837,17 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   ) {
     return (id: string | null | undefined, settle?: string): void => {
       log.push([id, settle]);
-      if (settle === 'always' || settle === 'sync' || settle === 'ack') {
+      if (settle === 'always' || settle === 'sync') {
         getNativeInput(getController()).hover.pending = false;
       }
     };
   }
 
   // Case A: stale non-pointer controlled applyHoverHit hits recoverHover,
-  // clearing recordedHoverProposal and resetting hover once.
-  // Queue a second throwing onSelectionChange behind the stale hover in the SAME drain()
-  // so missing recordedHoverProposal cleanup in recoverHover leaks into drainFailed
-  // and triggers a spurious second recordHover(undefined).
+  // clearing hoverProposal and resetting hover once.
+  // Assert recordedA inside selectionCallsA === 2 BEFORE throwing so deleting the
+  // recoverHover branch fails instead of being masked by drainFailed, and assert again
+  // after throwing so missing hoverProposal cleanup fails via duplicate reset.
   let hitCurrent = true;
   let selectionCallsA = 0;
   const recordedA: (readonly [string | null | undefined, string | undefined])[] = [];
@@ -862,6 +863,10 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
           if (selectionCallsA === 1) {
             a.controller.select('1');
           } else if (selectionCallsA === 2) {
+            expect(recordedA).toEqual([
+              ['0', 'always'],
+              [undefined, undefined],
+            ]);
             throw new Error('later boom');
           }
         },
@@ -893,7 +898,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   ]);
 
   // Case B: a throwing earlier event in drain drops a queued non-pointer controlled hover
-  // and resets recorded hover via recordedHoverProposal ownership.
+  // and resets recorded hover via hoverProposal ownership.
   const recordedB: (readonly [string | null | undefined, string | undefined])[] = [];
   const hoverCallsB: (string | null)[] = [];
   let queuedB = false;
@@ -1036,7 +1041,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
 
   // Case F: unchanged sync({ hover: null }) after a recorded programmatic hover (which already
   // cleared hoverInput.pending = false via 'always') must still take ownership of
-  // recordedHoverProposal, call recordHover(null, 'ack'), and prevent drainFailed from resetting.
+  // hoverProposal, call recordHover(null, 'ack'), and prevent drainFailed from resetting.
   const recordedF: (readonly [string | null | undefined, string | undefined])[] = [];
   let queuedF = false;
   const f = createInteractionControllerWithLifetime(
@@ -1072,7 +1077,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   ]);
 
   // Case G1: stale programmatic applyHoverHit superseded by a second programmatic setHover('1')
-  // after hover.pending became false must transfer recordedHoverProposal so recoverHover(event0)
+  // after hover.pending became false must transfer hoverProposal so recoverHover(event0)
   // does not emit recordHover(undefined).
   const recordedG1: (readonly [string | null | undefined, string | undefined])[] = [];
   const hoverCallsG1: (string | null)[] = [];
@@ -1113,7 +1118,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   expect(hoverCallsG1).toEqual(['1']);
 
   // Case G2: recorded programmatic hover followed by no-op programmatic setHover(null) before
-  // a throwing drain must clear recordedHoverProposal and record [null, 'always'] without a
+  // a throwing drain must clear hoverProposal and record [null, 'always'] without a
   // trailing drainFailed reset.
   const recordedG2: (readonly [string | null | undefined, string | undefined])[] = [];
   let queuedG2 = false;
@@ -1150,7 +1155,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   ]);
 
   // Case H: presentation.commit() with a confirming frame.hit matching current hoveredId (null)
-  // must clear pendingHoverProposal so a superseded queued pointer proposal is neither delivered
+  // must clear hoverProposal so a superseded queued pointer proposal is neither delivered
   // nor reset by a subsequent throwing drain.
   const recordedH1: (readonly [string | null | undefined, string | undefined])[] = [];
   const hoverCallsH1: (string | null)[] = [];
@@ -1219,6 +1224,66 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     ['1', 'always'],
     [null, 'frame'],
   ]);
+
+  // Case H3: presentation.stage(nextIndex) + presentation.commit() with frame.hit === undefined
+  // and unchanged hover must clear hoverProposal and emit recordHover(undefined) once, because
+  // enqueue() skips events bound to the replaced TargetIndex.
+  for (const shouldThrow of [false, true]) {
+    const recordedH3: (readonly [string | null | undefined, string | undefined])[] = [];
+    const hoverCallsH3: (string | null)[] = [];
+    let queuedH3 = false;
+    const h3 = createInteractionControllerWithLifetime(
+      {
+        snapshot: null,
+        interaction: {
+          hover: null,
+          onSelectionChange() {
+            if (shouldThrow) {
+              throw new Error('selection boom H3');
+            }
+          },
+          onHoverChange(event) {
+            hoverCallsH3.push(event.next?.id ?? null);
+          },
+        },
+      },
+      () => true,
+      () => true,
+      recordWithSettle(() => h3.controller, recordedH3),
+    );
+    const installation = Object.freeze({}) as GraphInstallation;
+    const firstTargets = buildTargetIndex(source);
+    const secondTargets = buildTargetIndex(field(12));
+    h3.presentation.clear(installation);
+    h3.presentation.stage(firstTargets);
+    expect(h3.presentation.prepare(undefined)).not.toBe(false);
+    h3.presentation.commit();
+    recordedH3.length = 0;
+
+    h3.controller.subscribe(() => {
+      if (!queuedH3) {
+        queuedH3 = true;
+        h3.controller.setHover('1', 'pointer');
+        h3.presentation.stage(secondTargets);
+        expect(h3.presentation.prepare(undefined)).not.toBe(false);
+        h3.presentation.commit();
+        if (shouldThrow) {
+          h3.controller.select('1');
+        }
+      }
+    });
+    if (shouldThrow) {
+      expect(() => h3.controller.select('0')).toThrow('selection boom H3');
+    } else {
+      h3.controller.select('0');
+    }
+    expect(queuedH3).toBe(true);
+    expect(hoverCallsH3).toEqual([]);
+    expect(recordedH3).toEqual([
+      ['1', 'always'],
+      [undefined, undefined],
+    ]);
+  }
 
   // Case I: resetEvents via clearListeners() leaves an unrecorded programmatic hover untouched
   // while resetting a recorded programmatic hover once.
