@@ -591,13 +591,39 @@ test('keeps badge activation clear of the floating status message', async ({ pag
   const box = (await orders.boundingBox())!;
   const message = (await status.boundingBox())!;
   const from = { x: 260, y: 145 };
-  await drag(page, from, {
+  const to = {
     x: from.x + message.x + message.width / 2 - box.x - box.width / 2,
     y: from.y + message.y + message.height / 2 - box.y - box.height / 2,
-  });
+  };
+  await drag(page, from, to);
   await waitIdle(page);
   await expect(orders).toHaveCount(0);
-  await drag(page, { x: 1000, y: 620 }, { x: 260, y: 145 });
+  await drag(page, to, from);
   await waitIdle(page);
   await expect(orders).toBeVisible();
 });
+
+for (const mode of ['plan', 'isometric']) {
+  test('keeps badge hits unambiguous when zoomed out in ' + mode, async ({ page }) => {
+    await enable(page, query.replace('mode=plan', 'mode=' + mode));
+    await button(page, 'Close panel').click();
+    const badges = page.locator('.question-region-badge');
+    await expect(badges).toHaveCount(3);
+    await page.mouse.move(640, 360);
+    await page.mouse.wheel(0, mode === 'plan' ? 1800 : 1650);
+    await expect(badges).toHaveCount(1);
+    await waitIdle(page);
+    const id = await badges.getAttribute('data-container-id');
+    const name = await badges.getAttribute('aria-label');
+    await badges.click();
+    await expect(page.locator('.question-message')).toHaveText(
+      'Opened ' + name!.split(':')[0] + '.',
+    );
+    await button(page, 'Controls').click();
+    await expect(page.locator('.question-tools [data-container-id]')).toHaveCount(4);
+    await expect(page.locator('.question-tools [data-container-id="' + id + '"]')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+}

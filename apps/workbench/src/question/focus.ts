@@ -335,6 +335,19 @@ export function targetFocus(
       };
       pending = attempt;
       notify('Opening ' + label + '…');
+      // The region header can remain resident after its detail read failed.
+      // Repeating the same command should retry that visible leaf.
+      const map = engine.getStats().pyramid;
+      if (
+        map?.state === 'ready' &&
+        map.detail.failed &&
+        engine.interaction.focusedId === containerId
+      ) {
+        nav.retry();
+        if (!isLive(attempt)) {
+          return;
+        }
+      }
       void nav.reveal(containerId, { signal: controller.signal }).then(
         (result) => {
           if (!isLive(attempt)) {

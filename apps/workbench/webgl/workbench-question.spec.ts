@@ -1059,3 +1059,81 @@ test('revocation inside the outgoing group abort prevents the next edition from 
   await button(page, 'Restore access').click();
   await expect(page.locator('.question-summary')).toContainText('3 matches');
 });
+
+test('retries a failed leaf when opening its region again', async ({ page }) => {
+  allowAbortedOverlayRequests(page);
+  await enable(page);
+  let reads = 0;
+  await page.route('**/v1-all/3.bin', async (route) => {
+    if (++reads === 1) {
+      return route.fulfill({ body: 'incomplete detail' });
+    }
+    return route.fallback();
+  });
+  const warehouse = badge(page, 'warehouse');
+  await warehouse.click();
+  await expect(page.locator('.question-message')).toHaveText('Cannot open Warehouse here.');
+  expect(reads).toBe(1);
+  await warehouse.press('Enter');
+  await expect(page.locator('.question-message')).toHaveText('Opened Warehouse.');
+  await waitIdle(page);
+  expect(reads).toBe(2);
+  await expect(warehouse).toHaveCount(0);
+});
+
+test('withholds inconsistent regions until the question reloads matching host data', async ({
+  page,
+}) => {
+  await enable(page);
+  await show(page).uncheck();
+  await page.route(
+    '**/v1-all/host/meta.json',
+    async (route) => {
+      const meta = JSON.parse(
+        await readFile('dist/assets/overlay-regions/v1-all/host/meta.json', 'utf8'),
+      ) as {
+        containerOrder: string[];
+        containerLabels: Record<string, string>;
+      };
+      meta.containerOrder = meta.containerOrder.filter((id) => id !== 'warehouse');
+      delete meta.containerLabels.warehouse;
+      await route.fulfill({ json: meta });
+    },
+    { times: 1 },
+  );
+  await page.reload();
+  await waitIdle(page);
+  await show(page).check();
+  await expect(page.getByRole('alert')).toHaveText('Inconsistent target data.');
+  await expect(page.locator('.question-region-badge')).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.engine!.highlightedTargetIds)).toEqual([]);
+  await show(page).uncheck();
+  await show(page).check();
+  await expect(badge(page, 'warehouse')).toHaveText('20+');
+});
+
+test('requires a consistent region index before persisting a restricted selection', async ({
+  page,
+}) => {
+  await enable(page, query.replace('edition=v1', 'edition=v2'));
+  await reloadWithFixed(page, ['audit', 'requests', 'returns'], true);
+  await expect(button(page, 'Focus requests')).toBeVisible();
+  await show(page).uncheck();
+  await page.route(
+    '**/v2-restricted/host/fixed-index.json',
+    async (route) => {
+      const index = JSON.parse(
+        await readFile('dist/assets/overlay-regions/v2-restricted/host/fixed-index.json', 'utf8'),
+      ) as { entries: Record<string, unknown> };
+      index.entries.audit = { containerId: 'finance', groups: ['tag-urgent'] };
+      await route.fulfill({ json: index });
+    },
+    { times: 1 },
+  );
+  await button(page, 'Restricted').click();
+  await expect(page.getByRole('alert')).toHaveText('Inconsistent target data.');
+  expect((await saved(page))!.fixedTargets).toEqual([]);
+  await show(page).check();
+  await expect(button(page, 'Focus requests')).toBeVisible();
+  expect((await saved(page))!.fixedTargets).toEqual(['requests']);
+});

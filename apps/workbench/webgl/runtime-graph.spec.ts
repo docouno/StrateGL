@@ -2240,3 +2240,48 @@ test('opening probes resolve both targets after hovering the same ground', async
     expect(pair).toEqual(['c0', 'n0']);
   }
 });
+
+test('retains target highlights from the presented overview through complete delivery', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  await handle.evaluate(({ engine }) => {
+    const { minU, minV, maxU, maxV } = engine.interaction.getTarget('summit')!.bounds;
+    engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 36 }, 0);
+    engine.setTargetHighlights(['summit', 'cell-8']);
+  });
+  const read = () =>
+    handle.evaluate(({ engine, states }) => {
+      const frame = engine.getPresentedCamera();
+      if (!frame || !engine.getStats().idle) {
+        return null;
+      }
+      const target = engine.getPresentedTarget(frame.frameId, 'summit');
+      const objects = engine.queryPresentedObjects(frame.frameId, {
+        x: 0,
+        y: 0,
+        width: frame.widthCss,
+        height: frame.heightCss,
+      });
+      const hit = engine.pickPresented(frame.frameId, 320, 210);
+      return {
+        stage: states.at(-1)?.stage,
+        representation: target?.kind !== 'container' ? target?.representation : null,
+        queried: objects?.find((object) => object.id === 'summit')?.representation,
+        picked: hit?.kind === 'landmark' ? hit.id : null,
+        highlights: engine.highlightedTargetIds,
+        selection: engine.interaction.selection,
+        edge: engine.highlightedEdgeId,
+      };
+    });
+  const stable = { highlights: ['summit', 'cell-8'], selection: [], edge: null, picked: 'summit' };
+  await expect
+    .poll(read)
+    .toEqual({ ...stable, stage: 'overview', representation: 'peak', queried: 'peak' });
+  await handle.evaluate(({ release }) => release!());
+  await expect
+    .poll(read)
+    .toEqual({ ...stable, stage: 'ready', representation: 'exact', queried: 'exact' });
+  await handle.evaluate(({ engine }) => engine.revokeGraph());
+  expect(await handle.evaluate(({ engine }) => engine.highlightedTargetIds)).toEqual([]);
+});

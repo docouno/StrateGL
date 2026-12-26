@@ -263,7 +263,8 @@
 main > .question-message:not(:empty) {
   position: absolute;
   z-index: 2;
-  right: 16px;
+  left: 50%;
+  translate: -50% 0;
   bottom: 16px;
   width: max-content;
   max-width: min(420px, calc(100vw - 32px));

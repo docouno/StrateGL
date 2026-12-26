@@ -8,7 +8,12 @@ import {
   OVERLAY_LIMITS,
   VARIANTS,
 } from './dataset.js';
-import type { HostGroupData, HostMeta } from './host.js';
+import {
+  consistentHostData,
+  type HostFixedIndex,
+  type HostGroupData,
+  type HostMeta,
+} from './host.js';
 
 const PRECOMPUTED_LABELS = new Set([
   'Haven',
@@ -97,6 +102,20 @@ it('satisfies overview OPEN_PITCH < 6, leaf reveal isolation, and tightCache win
     const orders = JSON.parse(
       built.files.get('/' + key + '/host/groups/container-orders.json') as string,
     ) as HostGroupData;
+
+    const index = JSON.parse(
+      built.files.get('/' + key + '/host/fixed-index.json') as string,
+    ) as HostFixedIndex;
+    for (const group of [orders, urgent, review]) {
+      expect(consistentHostData(meta, group, index)).toBe(true);
+    }
+    const moved = { ...index.entries.requests!, containerId: 'archive' };
+    expect(
+      consistentHostData(meta, urgent, {
+        ...index,
+        entries: { ...index.entries, requests: moved },
+      }),
+    ).toBe(false);
 
     expect(orders.ids).toHaveLength(64);
     expect(orders.ids.includes('returns')).toBe(edition === 'v1');

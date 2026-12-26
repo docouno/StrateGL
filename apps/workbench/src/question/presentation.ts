@@ -540,6 +540,17 @@ export function presentation(
           ) {
             continue;
           }
+          // Keep the first unobstructed anchor. All regions remain
+          // available in Controls even when their projected centers coincide.
+          // Reserve the largest count pill plus space for its focus outline.
+          if (
+            activeBadges.some(
+              (other) =>
+                Math.abs(other.x - pt.x) < 52 * scaleX && Math.abs(other.y - pt.y) < 32 * scaleY,
+            )
+          ) {
+            continue;
+          }
           const label = containerLabels[container.id] ?? container.id;
           const text = rc.completeness === 'partial' ? `${rc.count}+` : String(rc.count);
           const ariaLabel =

@@ -111,6 +111,7 @@ export interface RecordState {
 
 // Keep the page's accepted edits across panel changes and visits, even when storage is denied.
 export function questionStore() {
+  const listeners = new Set<() => void>();
   let current: RecordState | undefined;
   let awaitingIndex = false;
   function load(): RecordState {
@@ -140,10 +141,20 @@ export function questionStore() {
     } catch {
       warning ??= 'unavailable';
     }
-    return (current = { question, warning });
+    current = { question, warning };
+    for (const listener of listeners) {
+      listener();
+    }
+    return current;
   }
   return {
-    read(): RecordState {
+    subscribe(this: void, listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    read(this: void): RecordState {
       return (current ??= load());
     },
     save(question: Question): RecordState {

@@ -107,7 +107,8 @@ function validMembership(entries: Readonly<Record<string, HostMembership>>): boo
         isRecord(entry) &&
         isKey(entry.containerId) &&
         Array.isArray(entry.groups) &&
-        entry.groups.every(isGroupId),
+        entry.groups.every(isGroupId) &&
+        new Set(entry.groups).size === entry.groups.length,
     )
   );
 }
@@ -142,6 +143,50 @@ function consistentGroup({ ids, membership, groupId, regionCounts }: HostGroupDa
     Object.entries(regionCounts).every(
       ([id, count]) => isKey(id) && validCount(count) && count.total === (counts.get(id) ?? 0),
     )
+  );
+}
+
+// Responses can arrive in any order. Join only data for the same set of
+// regions, including regions with zero matches in the current group.
+export function consistentHostData(
+  meta: HostMeta,
+  group: HostGroupData | null,
+  index: HostFixedIndex | null,
+): boolean {
+  const regions = meta.containerOrder;
+  if (
+    group &&
+    (regions.length !== Object.keys(group.regionCounts).length ||
+      !regions.every((id) => Object.hasOwn(group.regionCounts, id)))
+  ) {
+    return false;
+  }
+  if (!index) {
+    return true;
+  }
+  const seen = new Set<string>();
+  for (const [id, entry] of Object.entries(index.entries)) {
+    if (!regions.includes(entry.containerId)) {
+      return false;
+    }
+    seen.add(entry.containerId);
+    if (group && entry.groups.includes(group.groupId) !== Object.hasOwn(group.membership, id)) {
+      return false;
+    }
+  }
+  return (
+    seen.size === regions.length &&
+    (!group ||
+      group.ids.every((id) => {
+        const fixed = index.entries[id];
+        const member = group.membership[id]!;
+        return (
+          !!fixed &&
+          fixed.containerId === member.containerId &&
+          fixed.groups.length === member.groups.length &&
+          fixed.groups.every((g) => member.groups.includes(g))
+        );
+      }))
   );
 }
 
@@ -221,6 +266,7 @@ export function createHostClient(
         ) ||
         new Set(reply.groups.map((group: HostGroupMeta) => group.id)).size !== groupIds.length ||
         !Array.isArray(reply.containerOrder) ||
+        !reply.containerOrder.length ||
         new Set(reply.containerOrder).size !== reply.containerOrder.length ||
         !isRecord(reply.containerLabels) ||
         !reply.containerOrder.every(

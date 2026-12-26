@@ -6,10 +6,12 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { ScreenPoint } from 'strategl';
 import {
+  consistentHostData,
   resolveContainerCounts,
   type ContainerCount,
   type HostFixedIndex,
@@ -132,7 +134,7 @@ function QuestionView({
   lines,
   setLines,
 }: ViewProps) {
-  const [{ question, warning }, setRecord] = useState(() => store.read());
+  const { question, warning } = useSyncExternalStore(store.subscribe, store.read);
   const { enabled, source, fixedTargets, countMode, column, placement, orientation, size, action } =
     question;
   const [message, setMessage] = useState('');
@@ -151,6 +153,13 @@ function QuestionView({
   const pointers = useRef<PointerObserver | null>(null);
   const commands = useRef<ReturnType<typeof connectQuestion> | null>(null);
 
+  const activeGroupId = enabled && source.kind === 'group' ? source.groupId : null;
+  const loadedGroup = activeGroupId ? (hostGroups[activeGroupId] ?? null) : null;
+  const inconsistent = useMemo(
+    () => !!hostMeta && !consistentHostData(hostMeta, loadedGroup, hostFixedIndex),
+    [hostMeta, loadedGroup, hostFixedIndex],
+  );
+
   const save = useCallback(
     (before: Question, patch: Partial<Question>, confirm?: () => boolean) => {
       if (!visit.ownsScene()) {
@@ -165,14 +174,19 @@ function QuestionView({
       ) {
         return false;
       }
-      setRecord(store.save({ ...before, ...patch }));
+      store.save({ ...before, ...patch });
       // A source edit can also come from + or Box select. Retry only failed reads.
       if (patch.enabled || patch.source) {
-        setHostErrors((prev) => (patch.enabled ? {} : { meta: prev.meta }));
+        setHostErrors({});
+      }
+      if (inconsistent && (patch.enabled !== undefined || patch.source)) {
+        setHostMeta(null);
+        setHostFixedIndex(null);
+        setHostGroups({});
       }
       return true;
     },
-    [session, store, visit],
+    [inconsistent, session, store, visit],
   );
 
   // Scrub revoked fixedTargets on every visit whenever any fixedTargets exist or fixed mode is active,
@@ -185,16 +199,13 @@ function QuestionView({
     return loadForVisit(
       visit,
       (signal) => visit.hostClient.loadFixedIndex(signal),
-      (index) => {
-        setRecord(store.scrubFixedTargets((id) => Object.hasOwn(index.entries, id)));
-        setHostFixedIndex(index);
-      },
+      setHostFixedIndex,
       () => setHostErrors((prev) => ({ ...prev, fixed: 'Target data unavailable.' })),
     );
-  }, [hostErrors.fixed, hostFixedIndex, needsFixedIndex, store, visit]);
+  }, [hostErrors.fixed, hostFixedIndex, needsFixedIndex, visit]);
 
   useEffect(() => {
-    if (!enabled || hostMeta !== null) {
+    if ((!enabled && !needsFixedIndex) || hostMeta !== null || hostErrors.meta) {
       return;
     }
     return loadForVisit(
@@ -203,10 +214,8 @@ function QuestionView({
       setHostMeta,
       () => setHostErrors((prev) => ({ ...prev, meta: 'Target metadata unavailable.' })),
     );
-  }, [enabled, hostMeta, visit]);
+  }, [enabled, hostErrors.meta, hostMeta, needsFixedIndex, visit]);
 
-  const activeGroupId = enabled && source.kind === 'group' ? source.groupId : null;
-  const loadedGroup = activeGroupId ? (hostGroups[activeGroupId] ?? null) : null;
   useEffect(() => {
     if (!activeGroupId || loadedGroup !== null) {
       return;
@@ -223,12 +232,20 @@ function QuestionView({
     );
   }, [activeGroupId, loadedGroup, visit]);
 
+  useLayoutEffect(() => {
+    if (hostMeta && hostFixedIndex && !inconsistent && visit.ownsScene()) {
+      store.scrubFixedTargets((id) => Object.hasOwn(hostFixedIndex.entries, id));
+    }
+  }, [hostMeta, hostFixedIndex, inconsistent, store, visit]);
+
   const activeGroupError =
     activeGroupId !== null && loadedGroup === null && hostErrors.group?.groupId === activeGroupId
       ? hostErrors.group.message
       : undefined;
   const hostError =
-    (enabled ? (hostErrors.meta ?? activeGroupError) : undefined) ??
+    (inconsistent ? 'Inconsistent target data.' : undefined) ??
+    (enabled || needsFixedIndex ? hostErrors.meta : undefined) ??
+    activeGroupError ??
     (needsFixedIndex ? hostErrors.fixed : undefined) ??
     null;
 
@@ -246,6 +263,7 @@ function QuestionView({
   // Fail-closed authorization: never display raw fixedTargets before host verification completes.
   const hostReady =
     enabled &&
+    !inconsistent &&
     hostMeta !== null &&
     (!needsFixedIndex || hostFixedIndex !== null) &&
     (source.kind === 'fixed' || loadedGroup !== null);

@@ -787,15 +787,15 @@ test('target highlights skip summary peaks, render exact/container contours, sur
         break;
       }
     }
-    const afterGraphReady = engine.highlightedTargetIds.slice();
+    const afterGraphFrame = engine.highlightedTargetIds.slice();
     engine.revokeGraph();
     const afterRevoke = engine.highlightedTargetIds.slice();
-    return { diagramRejected, duringGraph, graphPresented, afterGraphReady, afterRevoke };
+    return { diagramRejected, duringGraph, graphPresented, afterGraphFrame, afterRevoke };
   }, diagramForReject);
   expect(lifecycleCheck.diagramRejected).toBe(true);
   expect(lifecycleCheck.duringGraph).toEqual(['g0', 'g1']);
   expect(lifecycleCheck.graphPresented).toBe(true);
-  expect(lifecycleCheck.afterGraphReady).toEqual(['g0', 'g1']);
+  expect(lifecycleCheck.afterGraphFrame).toEqual(['g0', 'g1']);
   expect(lifecycleCheck.afterRevoke).toEqual([]);
 });
 
