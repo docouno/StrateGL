@@ -16,6 +16,7 @@ interface Props {
   metricsOpen: boolean;
   mapError: boolean;
   revealMap: (point?: ScreenPoint) => void;
+  onLayout?: (run: () => void) => void;
 }
 
 const documentation = 'https://github.com/docouno/StrateGL/blob/main/docs/workbench.md';
@@ -52,6 +53,7 @@ function QuestionView({
   metricsOpen,
   mapError,
   revealMap,
+  onLayout,
   lines,
   setLines,
 }: ViewProps) {
@@ -119,7 +121,12 @@ function QuestionView({
   }, [enabled, revealMap, save, session, store, visit]);
 
   useLayoutEffect(() => {
-    commands.current?.display(question, lines, drawer === 'assets');
+    const run = () => commands.current?.display(question, lines, drawer === 'assets');
+    if (onLayout) {
+      onLayout(run);
+    } else {
+      run();
+    }
   }, [
     question,
     lines,
@@ -132,6 +139,7 @@ function QuestionView({
     session,
     store,
     visit,
+    onLayout,
   ]);
 
   // The status bar can reduce the scrollable height of an open drawer.

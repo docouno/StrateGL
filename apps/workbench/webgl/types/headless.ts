@@ -42,6 +42,15 @@ import {
   type MapLabel,
   type PickFace,
   type PickResult,
+  PlacementError,
+  type PlacementBeginResult,
+  type PlacementChange,
+  type PlacementEditor,
+  type PlacementErrorCode,
+  type PlacementOptions,
+  type PlacementPreview,
+  type PlacementReason,
+  type PlacementResult,
   type PresentedCamera,
   type PyramidEdgeEnd,
   type PyramidEdgeRequest,
@@ -102,10 +111,19 @@ import {
   packScene,
   type EdgeRouteResult as LayoutEdgeRouteResult,
   type EdgeRouter as LayoutEdgeRouter,
+  PlacementError as LayoutPlacementError,
   type LayoutBranch,
   type LayoutContact,
+  type LayoutPatch,
+  type LayoutTransaction,
   type LocalLayoutOptions,
+  type NodePin,
+  type NodePlace,
+  type NodeSlot,
+  type PlacementErrorCode as LayoutPlacementErrorCode,
   type PlacementMode,
+  type PlacementState,
+  type PlacementStep,
   type SceneSnapshot,
   type WorldPack as LayoutWorldPack,
 } from 'strategl/layout';
@@ -240,6 +258,46 @@ getTransferList(snapshot);
 getTransferList(index);
 
 declare const runtime: Engine;
+const destination: NodeSlot = { explicitContainerId: 'root', localU: 1, localV: 19 };
+const placement: PlacementOptions = {
+  baseKey: 'fixed-grid',
+  canMove: (id) => id !== 'locked',
+  onInstall: (active: PlacementEditor) => void active.revision,
+  onPreview: (value: PlacementPreview | null) => void value?.target,
+  onChange: (value: PlacementChange, active: PlacementEditor) =>
+    void [value.transaction.inverse, active.revision],
+};
+const placementErrorCode: PlacementErrorCode = 'invalid-initial';
+const layoutPlacementErrorCode: LayoutPlacementErrorCode = placementErrorCode;
+const placementErrorCheck: boolean = PlacementError === LayoutPlacementError;
+void [layoutPlacementErrorCode, placementErrorCheck];
+const installedEditor: PlacementEditor | null = runtime.setScene(snapshot, { placement });
+const editor: PlacementEditor | null = installedEditor ?? runtime.placement;
+if (editor) {
+  const getUnbound: (id: string) => NodePlace | null = editor.get;
+  const beginUnbound: (id: string) => PlacementBeginResult = editor.begin;
+  const place: NodePlace | null = getUnbound('node');
+  const started: PlacementBeginResult = beginUnbound('node');
+  const cancelled: boolean = editor.cancel();
+  const result: PlacementResult = editor.move('node', destination);
+  if (result.ok) {
+    const tx: LayoutTransaction = result.transaction;
+    const inverse: PlacementStep = tx.inverse;
+    const initial: PlacementState = editor.save();
+    const patch: LayoutPatch = initial.patch;
+    const pins: readonly NodePin[] = patch.nodePins;
+    // @ts-expect-error Saved changes and transaction slots are immutable.
+    inverse.to.slot.localV = 0;
+    // @ts-expect-error The saved list is readonly.
+    initial.patch.nodePins[0] = pins[0]!;
+    runtime.setScene(snapshot, { placement: { ...placement, initial } });
+    runtime.placement?.undo(tx);
+  } else {
+    const rejection: PlacementReason = result.reason;
+    void rejection;
+  }
+  void [place, started, cancelled];
+}
 const shown: PresentedCamera | null = runtime.getPresentedCamera();
 if (shown) {
   const projection = createViewportCamera(shown);

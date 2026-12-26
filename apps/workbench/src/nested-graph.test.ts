@@ -15,7 +15,7 @@ vi.mock(import('strategl/layout'), async (original) => {
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
   interaction: {
-    subscribe: () => () => {},
+    subscribe: vi.fn<(listener: () => void) => () => void>(() => () => {}),
     selection: [] as string[],
     focusedId: null as string | null,
     hoveredId: null as string | null,
@@ -389,6 +389,66 @@ it('still applies a queued navigation after a rejected snapshot', () => {
   session.dispose();
 });
 
+it('does not mark a superseded placed installation unavailable before applying the queued scene', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  onSource.mockClear();
+  engine.setScene.mockClear();
+  engine.setScene.mockImplementationOnce((scene) => {
+    present(scene as runtime.SceneSnapshot | null);
+    session.apply({ ...settings, scene: 'labels-sparse' }, 'navigate');
+    return null;
+  });
+  session.apply({ ...settings, scene: 'multi-footprint' });
+  expect(onSource.mock.calls.flatMap(([source]) => (source ? [source.kind] : []))).toEqual([
+    'placed',
+  ]);
+  expect(engine.setScene.mock.calls.some(([scene]) => scene === null)).toBe(false);
+  expect(engine.setScene.mock.lastCall![1]).toHaveProperty('labels.0');
+  session.dispose();
+});
+
+it('publishes and retains a superseded placed installation when the queued scene is rejected, and ignores foreign placement on Escape', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  onSource.mockClear();
+  engine.setScene.mockClear();
+  engine.setScene
+    .mockImplementationOnce((scene) => {
+      present(scene as runtime.SceneSnapshot | null);
+      session.apply({ ...settings, scene: 'labels-sparse' }, 'navigate');
+      return null;
+    })
+    .mockImplementationOnce(() => {
+      throw new Error('Queued scene rejected');
+    });
+  expect(() => session.apply({ ...settings, scene: 'multi-footprint' })).toThrow(
+    'Queued scene rejected',
+  );
+  expect(onSource.mock.lastCall?.[0]?.kind).toBe('placed');
+  // A subsequent display change keeps the recovered placed scene instead of withdrawing it.
+  session.apply({ ...settings, scene: 'multi-footprint', night: false });
+  expect(onSource.mock.lastCall?.[0]?.kind).toBe('placed');
+  expect(engine.setScene.mock.calls.some(([scene]) => scene === null)).toBe(false);
+
+  // Foreign engine.placement is not cancelled by session.cancelPlacement().
+  const foreignCancel = vi.fn(() => true);
+  (engine as unknown as { placement: { cancel: () => boolean } | null }).placement = {
+    cancel: foreignCancel,
+  };
+  expect(session.hasPlacement).toBe(false);
+  expect(session.cancelPlacement()).toBe(false);
+  expect(foreignCancel).not.toHaveBeenCalled();
+  (engine as unknown as { placement: null }).placement = null;
+  session.dispose();
+});
+
 it('rejects a graph whose token changed before setGraph returned', () => {
   const host = document.createElement('div');
   host.append(document.createElement('canvas'));
@@ -590,5 +650,47 @@ it('keeps routing and labels local when switching to and restoring a precomputed
     session.dispose();
   } finally {
     descriptor.remove();
+  }
+});
+
+it('ignores placed-scene interaction and focus checks queued while a benchmark owns state', async () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=small-100');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const subscribers = new Set<() => void>();
+  engine.interaction.subscribe.mockImplementation((listener: () => void) => {
+    subscribers.add(listener);
+    return () => {
+      subscribers.delete(listener);
+    };
+  });
+  try {
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+    expect(onSource).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'placed' }));
+    expect(session.specimenSource).not.toBeNull();
+    onSource.mockClear();
+
+    // Benchmark holds a state listener and clears selection; a foreign listener clears the scene.
+    const stopState = session.subscribeState(() => {});
+    present(null);
+    for (const notify of [...subscribers]) {
+      notify();
+    }
+    session.checkAfterFocus();
+    // Benchmark releases its state listener right before Workbench restores the scene.
+    stopState();
+    await Promise.resolve();
+
+    expect(onSource).not.toHaveBeenCalled();
+    expect(session.specimenSource).not.toBeNull();
+
+    // Post-benchmark restore cleanly reinstalls the placed preset.
+    session.apply(settings, 'restore');
+    expect(onSource).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'placed' }));
+    expect(session.specimenSource).not.toBeNull();
+    session.dispose();
+  } finally {
+    engine.interaction.subscribe.mockImplementation(() => () => {});
   }
 });

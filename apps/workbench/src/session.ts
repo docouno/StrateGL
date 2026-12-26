@@ -1,11 +1,14 @@
 import {
   mount,
+  type Engine,
+  type EngineOptions,
   type EngineInteraction,
   type FocusChangeEvent,
   type SpecimenPreview,
   type GraphInstallation,
   type GraphState,
   type GraphVersion,
+  type PlacementOptions,
   type PyramidNavigation,
   type PyramidState,
   type RenderBackendState,
@@ -40,6 +43,7 @@ import {
   observePreviews,
   observeScene,
 } from './observations.js';
+import { createPlacementDemo, type PlacementControls } from './placement.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import { isPlan, type Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
@@ -98,6 +102,7 @@ export type SourceState =
   | {
       kind: 'placed';
       routes: SceneSnapshot['edges'] | null;
+      placement?: PlacementControls;
       question?: QuestionVisit;
       error?: string;
     }
@@ -137,7 +142,49 @@ export function openSession(
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let presentation: { visit: QuestionVisit; events: PresentationListener | undefined } | null =
     null;
-  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
+  type RawSource = ReturnType<typeof prepareSource>;
+  type PlacedSource = Extract<RawSource, { kind: 'placed' }> & {
+    readonly demo: ReturnType<typeof createPlacementDemo> | null;
+  };
+  type PreparedSource = PlacedSource | Exclude<RawSource, { kind: 'placed' }>;
+
+  let mountedEngine: Engine | undefined;
+
+  function currentDemo() {
+    return prepared?.kind === 'placed' ? prepared.demo : null;
+  }
+
+  function placementFor(settings: Settings) {
+    if (settings.scene !== 'placement') {
+      return null;
+    }
+    const own = createPlacementDemo(
+      settings.edit,
+      () => mountedEngine,
+      () => {
+        if (active && currentDemo() === own && source?.kind === 'placed') {
+          if (own.installed) {
+            publishInstalled(source.error ?? null);
+          } else {
+            onInteractionChange();
+          }
+        }
+      },
+    );
+    return own;
+  }
+
+  function prepare(settings: Settings, revision: number): PreparedSource {
+    const next = prepareSource(settings, revision, onMapAbort);
+    return next.kind === 'placed' ? { ...next, demo: placementFor(settings) } : next;
+  }
+
+  function install<T>(open: (placement?: PlacementOptions) => T): T {
+    const activeDemo = currentDemo();
+    return activeDemo ? activeDemo.install(open) : open();
+  }
+
+  let prepared: PreparedSource | null = prepare(initial, grant);
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
   let interactionWatch: { owner: EngineInteraction; stop: () => void } | undefined;
@@ -146,6 +193,8 @@ export function openSession(
   let shownEdge = Infinity;
   let syncQueued = false;
   let replacedSheet = false;
+  let replacingPlaced: PlacedSource | null = null;
+  let replacedPlaced = false;
   // Scheduling a frame can run another command on the same document.
   // Moving the camera and choosing a path are independent.
   let revealRequest = 0;
@@ -208,13 +257,21 @@ export function openSession(
 
   // An edit can replace the old sheet and then restore it. A listener can
   // also reinstall the newly published sheet, clearing its path.
-  function onPlanChange() {
+  function onInteractionChange() {
     if (changingSheet() && source?.kind === 'diagram') {
       if (!hasPlan(engine, source.plan)) {
         replacedSheet = true;
         return;
       }
-    } else if (!currentPlan()) {
+    } else if (changing === 'source' && replacingPlaced) {
+      if (!ownsPlacedSource(replacingPlaced)) {
+        replacedPlaced = true;
+      }
+      return;
+    } else if (
+      !currentPlan() &&
+      !(prepared?.kind === 'placed' && source?.kind === 'placed' && canSync())
+    ) {
       // A benchmark can release its listeners before a queued check runs.
       return;
     }
@@ -236,10 +293,52 @@ export function openSession(
     }
   }
 
+  // The benchmark owns the scene between frame subscriptions too.
+  function canSync() {
+    return active && !changingSheet() && !frameListener && !stateListener && backend === 'ready';
+  }
+
+  function placedReplacedMessage(map = prepared) {
+    return map?.kind === 'placed' && map.demo
+      ? 'The grid was replaced.'
+      : 'Choose another scene preset.';
+  }
+
+  function ownsPlacedSource(map: PlacedSource) {
+    return installedSnapshot(map.snapshot) && (map.demo ? map.demo.installed : !engine.placement);
+  }
+
+  function ownsPlaced() {
+    return (
+      active &&
+      prepared?.kind === 'placed' &&
+      source?.kind === 'placed' &&
+      interactionWatch?.owner === engine.interaction &&
+      ownsPlacedSource(prepared)
+    );
+  }
+
+  function verifyPlaced() {
+    if (prepared?.kind === 'placed' && source?.kind === 'placed' && canSync()) {
+      if (source.question) {
+        verifyVisit(source.question);
+      } else if (!ownsPlaced()) {
+        unavailable(placedReplacedMessage());
+      } else if (prepared.demo && source.placement?.id !== prepared.demo.selected()) {
+        publishInstalled(source.error ?? null);
+      }
+    }
+  }
+
   function interactionChanged() {
-    if (source?.kind === 'diagram') {
-      onPlanChange();
-    } else if (presentation) {
+    if (
+      source?.kind === 'diagram' ||
+      (changing === 'source' && replacingPlaced) ||
+      (prepared?.kind === 'placed' && source?.kind === 'placed' && canSync())
+    ) {
+      onInteractionChange();
+    }
+    if (presentation) {
       const { visit, events } = presentation;
       if (visit.ownsScene()) {
         events?.interaction();
@@ -267,6 +366,10 @@ export function openSession(
 
   function syncInteraction() {
     syncQueued = false;
+    if (prepared?.kind === 'placed') {
+      verifyPlaced();
+      return;
+    }
     const current = verifyPlan();
     if (!current) {
       return;
@@ -333,7 +436,7 @@ export function openSession(
         return (
           active &&
           prepared === owner &&
-          installedSnapshot(owner.snapshot) &&
+          ownsPlacedSource(owner) &&
           source?.kind === 'placed' &&
           source.question === question &&
           engine.interaction === interaction
@@ -348,6 +451,7 @@ export function openSession(
         kind: 'placed',
         ...(question && { question }),
         routes: prepared.options.routing ? prepared.snapshot.edges : null,
+        ...(prepared.demo && { placement: prepared.demo.controls }),
         ...(error && { error }),
       });
     } else if (prepared?.kind === 'graph') {
@@ -371,7 +475,7 @@ export function openSession(
     if (prepared?.kind === kind || source?.kind === kind) {
       return true;
     }
-    onPlanChange();
+    onInteractionChange();
     notifyPresentationFrame();
     if (!graph && previewBatch) {
       forgetPreviews();
@@ -400,19 +504,7 @@ export function openSession(
     // Subtracting projected positions can lose a fraction of a CSS pixel on pan.
     return pitch + 1e-9 < diagramReadingZoom;
   }
-  const initialSource =
-    prepared.kind === 'diagram'
-      ? { scene: prepared.diagram, viewMode: 'plan' as const }
-      : {
-          viewMode: initial.mode,
-          ...(prepared.kind === 'graph'
-            ? { graph: prepared.graph, ...prepared.options }
-            : prepared.kind === 'precomputed'
-              ? { scene: prepared.scene, ...prepared.options }
-              : { scene: prepared.snapshot, ...sceneOptions(prepared, initial) }),
-        };
-  const engine = mount(host, {
-    ...initialSource,
+  const engineSettings = {
     interaction: {
       ...(window.__observeWorkbench && {
         onSelectionChange(event) {
@@ -470,6 +562,8 @@ export function openSession(
           if (!current.shown || overview !== current.overview) {
             publish({ ...current, shown: true, overview });
           }
+        } else if (prepared?.kind === 'placed' && canSync() && !ownsPlaced()) {
+          verifyPlaced();
         }
         hud.frame(
           prepared?.kind === 'diagram' ? null : (prepared?.options.lod?.maxInstances ?? null),
@@ -538,8 +632,8 @@ export function openSession(
         if (terminal) {
           prepared = null;
         }
-        if (terminal && source?.kind === 'placed' && source.question) {
-          // Keep the disabled route buttons, but release the visit and its snapshot.
+        if (terminal && source?.kind === 'placed' && (source.question || source.placement)) {
+          // Keep the disabled route buttons, but release the visit or placement and its snapshot.
           publish({ kind: 'placed', routes: source.routes });
         } else if (terminal) {
           // A benchmark replaces the graph with an explicit scene. Only a
@@ -558,14 +652,32 @@ export function openSession(
         onState(state);
         observe({ type: 'state', state });
         stateListener?.(state);
-        // Reinstalling the sheet while WebGL was unavailable can clear
-        // its path without changing the controller. Reconcile on return.
-        if (verifyPlan()) {
-          onPlanChange();
+        // The selection or path may have changed while WebGL was unavailable.
+        if (verifyPlan() || (prepared?.kind === 'placed' && state === 'ready')) {
+          onInteractionChange();
         }
       }
     },
-  });
+  } satisfies Omit<EngineOptions, 'scene' | 'graph'>;
+  const engine: Engine = (mountedEngine = install((placement) => {
+    const first = prepared!;
+    if (first.kind === 'diagram') {
+      return mount(host, { ...engineSettings, scene: first.diagram, viewMode: 'plan' });
+    }
+    return mount(host, {
+      ...engineSettings,
+      viewMode: initial.mode,
+      ...(first.kind === 'graph'
+        ? { graph: first.graph, ...first.options }
+        : first.kind === 'precomputed'
+          ? { scene: first.scene, ...first.options }
+          : {
+              scene: first.snapshot,
+              ...sceneOptions(first, initial),
+              ...(placement && { placement }),
+            }),
+    });
+  }));
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
 
@@ -586,6 +698,10 @@ export function openSession(
     }
     // Live graphs and precomputed sources fit themselves after validation.
     if (prepared?.kind !== 'placed') {
+      return;
+    }
+    if (!ownsPlaced()) {
+      unavailable(placedReplacedMessage());
       return;
     }
     if (scene === 'labels-sparse' || scene === 'labels-dense') {
@@ -614,6 +730,11 @@ export function openSession(
     (interactionWatch?.owner !== engine.interaction || !hasPlan(engine, prepared))
   ) {
     withdrawPlan(prepared);
+  } else if (
+    prepared?.kind === 'placed' &&
+    (interactionWatch?.owner !== engine.interaction || !ownsPlacedSource(prepared))
+  ) {
+    unavailable('The scene changed during installation.');
   } else {
     publishInstalled();
   }
@@ -747,12 +868,12 @@ export function openSession(
   // A listener can install another scene or put a cleared ID back.
   // In the latter case retire its controller. Only a map has already
   // been installed, so reuse that snapshot without repeating layout.
-  function clearInteraction(settings: Settings, map?: ReturnType<typeof preparePreset>) {
+  function clearInteraction(settings: Settings, map?: PlacedSource) {
     const { interaction } = engine;
     const current = () =>
       live() &&
       engine.interaction === interaction &&
-      (!map || (prepared === map && installedSnapshot(map.snapshot)));
+      (!map || (prepared === map && ownsPlacedSource(map)));
     let notice: string | null = null;
     for (const clear of [
       () => interaction.selection.length && interaction.clearSelection(),
@@ -770,7 +891,12 @@ export function openSession(
         interactionError(() => {
           engine.setScene(null);
           if (map && live() && prepared === map) {
-            engine.setScene(map.snapshot, sceneOptions(map, settings));
+            const options = sceneOptions(map, settings);
+            install((placement) =>
+              placement
+                ? engine.setScene(map.snapshot, { ...options, placement })
+                : engine.setScene(map.snapshot, options),
+            );
           }
         }) ?? notice;
     }
@@ -781,7 +907,7 @@ export function openSession(
     const wasPrecomputed = prepared?.kind === 'precomputed';
     let next = prepared;
     if (replace) {
-      next = prepareSource(settings, ++grant, onMapAbort);
+      next = prepare(settings, ++grant);
     } else if (next?.kind === 'diagram') {
       // A benchmark ends the old commands. Text edits keep their applied
       // revision and unpublished draft, even if the restoration fails.
@@ -800,7 +926,7 @@ export function openSession(
       !restoring &&
       settings.scene === 'placement-modes' &&
       applied.scene === settings.scene &&
-      source?.kind === 'placed';
+      ownsPlaced();
     const edge = keep ? engine.highlightedEdgeId : null;
     if (!replace && savedPlan(source)) {
       // Hide commands while keeping the document and its unpublished draft.
@@ -811,7 +937,10 @@ export function openSession(
     if (!live()) {
       return;
     }
-    if (replace && (isPlan(applied.scene) || next.kind === 'diagram')) {
+    // The grid needs stable container and fragment IDs for pins and routing.
+    // Retire the old map first so a rejected reopen cannot confirm it by ID.
+    const reopenGrid = applied.scene === 'placement' && settings.scene === 'placement';
+    if (replace && (isPlan(applied.scene) || next.kind === 'diagram' || reopenGrid)) {
       // An abort listener can reopen a map or install a sheet. Cancel
       // active reads first, then detach any controller the listener left.
       if (engine.interaction.installation || engine.getStats().pyramid) {
@@ -862,14 +991,24 @@ export function openSession(
     const token = owner.installation;
     let graph: GraphInstallation | undefined;
     let notice: string | null = null;
+    replacingPlaced = previous?.kind === 'placed' ? previous : null;
+    replacedPlaced = false;
     try {
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
       } else {
-        engine.setScene(next.snapshot, sceneOptions(next, settings));
+        const { snapshot } = next;
+        const options = sceneOptions(next, settings);
+        install((placement) =>
+          placement
+            ? engine.setScene(snapshot, { ...options, placement })
+            : engine.setScene(snapshot, options),
+        );
       }
     } catch (reason) {
       notice = errorMessage(reason);
+    } finally {
+      replacingPlaced = null;
     }
     if (!live() || prepared !== next) {
       return;
@@ -878,7 +1017,7 @@ export function openSession(
     // normally. Verify the map before and after restoring interaction.
     const installed = () => {
       if (next.kind === 'placed') {
-        return installedSnapshot(next.snapshot);
+        return ownsPlacedSource(next);
       }
       const { installation } = engine.interaction;
       return installation && installation !== token && (!graph || graph === installation);
@@ -892,7 +1031,8 @@ export function openSession(
       !keep &&
       previous?.kind === 'placed' &&
       next.kind === 'placed' &&
-      previous !== next
+      previous !== next &&
+      installed()
     ) {
       // Preserve the old controller's focus return until the new map
       // is accepted. Clear shared IDs before publishing this preset.
@@ -912,8 +1052,14 @@ export function openSession(
         notice &&
         !superseded &&
         (restoring ||
-          isPlan(applied.scene) ||
-          (previous?.kind === 'placed' && installedSnapshot(previous.snapshot)) ||
+          (isPlan(applied.scene) &&
+            engine.interaction === owner &&
+            !engine.placement &&
+            !engine.interaction.installation) ||
+          (previous?.kind === 'placed' &&
+            !replacedPlaced &&
+            engine.interaction === owner &&
+            ownsPlacedSource(previous)) ||
           ((previous?.kind === 'graph' || wasPrecomputed) &&
             token &&
             engine.interaction.installation === token) ||
@@ -928,16 +1074,16 @@ export function openSession(
       unavailable(superseded ? undefined : (notice ?? 'The scene changed during installation.'));
       return;
     }
-    if (superseded) {
-      return;
-    }
     if (next.kind === 'graph' || wasPrecomputed) {
       hud.clearFrame();
+    }
+    watchInteraction();
+    if (superseded) {
+      return;
     }
     if (next.kind === 'placed' && !retained) {
       sceneFrameId = engine.getStats().frameId;
     }
-    watchInteraction();
     publishInstalled(notice && 'Notification failed. ' + notice);
     if (next.kind === 'placed') {
       observeScene(settings, next);
@@ -948,16 +1094,11 @@ export function openSession(
     return live() && prepared === plan && (!pending || pending.settings.scene === plan.preset);
   }
 
-  // The benchmark owns the scene between frame subscriptions too.
   function currentPlan() {
     return source?.kind === 'diagram' &&
       source.plan === prepared &&
       applied.scene === source.plan.preset &&
-      active &&
-      !changingSheet() &&
-      !frameListener &&
-      !stateListener &&
-      backend === 'ready'
+      canSync()
       ? source
       : null;
   }
@@ -1248,7 +1389,9 @@ export function openSession(
     // A retry after a benchmark must reinstall the saved revision. A
     // revoked graph has no saved source and needs an explicit fresh open.
     const restoreSource = restoreScene && prepared !== null;
-    const changed = applied.scene !== settings.scene;
+    const changed =
+      applied.scene !== settings.scene ||
+      (settings.scene === 'placement' && settings.lod !== applied.lod);
     const replace =
       changed ||
       (action === 'reopen' && !restoreSource) ||
@@ -1293,6 +1436,22 @@ export function openSession(
             hud.clearFrame();
           } else if (sheet && source !== previous) {
             resumeSheet(sheet.state, sheet.selection, sheet.focus);
+          } else if (
+            saved?.kind === 'placed' &&
+            (previous?.kind === 'placed' || previous === null)
+          ) {
+            if (interactionWatch?.owner !== engine.interaction || !ownsPlacedSource(saved)) {
+              unavailable(errorMessage(error));
+            } else if (previous === null) {
+              sceneFrameId = engine.getStats().frameId;
+              publishInstalled();
+              observeScene(applied, saved);
+              resetView(applied);
+            } else if (saved.demo) {
+              publishInstalled(previous.error ?? null);
+            } else if (source !== previous) {
+              publish(previous);
+            }
           } else if (source !== previous) {
             publish(previous);
           }
@@ -1308,12 +1467,17 @@ export function openSession(
         hud.state('unavailable');
         publish({ kind: 'precomputed', state: 'error' });
       }
+    } else if (prepared?.kind === 'placed' && !ownsPlaced()) {
+      unavailable(placedReplacedMessage());
     } else if (renamed && prepared?.kind === 'placed') {
       engine.setLabels(dictionary[settings.names]);
       observeScene(settings, prepared);
     }
     if (!live()) {
       return;
+    }
+    if (settings.edit !== applied.edit) {
+      currentDemo()?.setEditing(settings.edit);
     }
     if (toggled || restoreScene) {
       engine.setLabelsVisible(settings.labels);
@@ -1351,9 +1515,16 @@ export function openSession(
       resetView(settings);
     }
     applied = settings;
-    // Both a theme update and the final camera move can revoke the sheet.
+    // Both a theme update and the final camera move can revoke the sheet or map.
     if (active && source?.kind === 'diagram' && source.plan === prepared) {
       verifyPlan(source);
+    } else if (
+      active &&
+      source?.kind === 'placed' &&
+      prepared?.kind === 'placed' &&
+      !ownsPlaced()
+    ) {
+      unavailable(placedReplacedMessage());
     }
   }
 
@@ -1406,9 +1577,13 @@ export function openSession(
       observePreviews(views);
     }
     verifyPlan();
-    if (source?.kind === 'placed' && source.question) {
-      const visit = source.question;
-      queueMicrotask(() => verifyVisit(visit));
+    if (source?.kind === 'placed') {
+      if (source.question) {
+        const visit = source.question;
+        queueMicrotask(() => verifyVisit(visit));
+      } else {
+        queueMicrotask(verifyPlaced);
+      }
     }
   }
 
@@ -1434,10 +1609,10 @@ export function openSession(
         if (source.question) {
           return verifyVisit(source.question);
         }
-        if (prepared.kind === 'placed' && installedSnapshot(prepared.snapshot)) {
+        if (ownsPlaced()) {
           return true;
         }
-        unavailable('Choose another scene preset.');
+        unavailable(placedReplacedMessage());
         return false;
       }
       if (source.kind === 'diagram') {
@@ -1477,10 +1652,21 @@ export function openSession(
     get editing() {
       return changing === 'edit';
     },
+    get hasPlacement() {
+      return ownsPlaced() && prepared?.kind === 'placed' && !!prepared.demo;
+    },
+    cancelPlacement() {
+      return (
+        ownsPlaced() && prepared?.kind === 'placed' && !!prepared.demo && prepared.demo.cancel()
+      );
+    },
     // A native focus listener can withdraw a sheet or map without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
-      if (!syncQueued && currentPlan()) {
+      if (!syncQueued && prepared?.kind === 'placed' && source?.kind === 'placed' && canSync()) {
+        syncQueued = true;
+        queueMicrotask(syncInteraction);
+      } else if (!syncQueued && currentPlan()) {
         queueMicrotask(verifyPlan);
       } else if (!frameListener && !stateListener && source?.kind === 'placed' && source.question) {
         const visit = source.question;
@@ -1493,6 +1679,10 @@ export function openSession(
     focusSpecimen(id: string) {
       const owner = prepared;
       const visit = source?.kind === 'placed' ? source.question : undefined;
+      if (source?.kind === 'placed' && !visit && !ownsPlaced()) {
+        unavailable(placedReplacedMessage());
+        return false;
+      }
       if (
         (source?.kind !== 'placed' && source?.kind !== 'graph') ||
         !live() ||
@@ -1504,6 +1694,10 @@ export function openSession(
       if (!live() || prepared !== owner || (visit && !verifyVisit(visit))) {
         return false;
       }
+      if (source?.kind === 'placed' && !visit && !ownsPlaced()) {
+        unavailable(placedReplacedMessage());
+        return false;
+      }
       // Cancel any pending return to a hidden graph target. A focus
       // subscriber may navigate while the card is still handling the click.
       const { interaction } = engine;
@@ -1512,7 +1706,11 @@ export function openSession(
         if (!live() || prepared !== owner || (visit && !verifyVisit(visit))) {
           return false;
         }
-        if (notice) {
+        if (source?.kind === 'placed' && !visit && !ownsPlaced()) {
+          unavailable(placedReplacedMessage());
+          return false;
+        }
+        if (notice && source) {
           publish({ ...source, error: 'Notification failed. ' + notice });
         }
       }
@@ -1522,7 +1720,15 @@ export function openSession(
       return sceneFrameId;
     },
     highlightEdge(owner: Extract<SourceState, { kind: 'placed' }>, id: string | null) {
-      if (source !== owner || !live() || (owner.question && !verifyVisit(owner.question))) {
+      if (source !== owner || !live()) {
+        return;
+      }
+      if (owner.question) {
+        if (!verifyVisit(owner.question)) {
+          return;
+        }
+      } else if (!ownsPlaced()) {
+        unavailable(placedReplacedMessage());
         return;
       }
       const error = interactionError(() => engine.setEdgeHighlight(id));
@@ -1548,7 +1754,10 @@ export function openSession(
           if (!active || previewBatch !== batch) {
             return;
           }
-          if (previewOwner() === batch.owner) {
+          if (
+            previewOwner() === batch.owner &&
+            !(prepared?.kind === 'placed' && !ownsPlacedSource(prepared))
+          ) {
             applyPreviews([]);
           } else {
             forgetPreviews();
@@ -1562,6 +1771,12 @@ export function openSession(
       if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
         const visit = source.question;
         queueMicrotask(() => verifyVisit(visit));
+        return;
+      }
+      if (prepared.kind === 'placed' && !ownsPlaced()) {
+        if (source?.kind === 'placed') {
+          queueMicrotask(verifyPlaced);
+        }
         return;
       }
       if (prepared.kind === 'diagram' && (source?.kind !== 'diagram' || !verifyPlan(source))) {

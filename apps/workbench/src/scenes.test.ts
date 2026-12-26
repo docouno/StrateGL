@@ -95,7 +95,7 @@ it('enables local detail over the entire nested grid and keeps all 36 rows resid
 });
 
 it.each(placements)('routes both levels of the placement graph in %s', (placement) => {
-  const { placed, snapshot, options } = preparePreset('placement-modes', placement);
+  const { placed, snapshot, options } = preparePreset('placement-modes', { placement });
   expect(options).toEqual({ routing: true, lod: { maxInstances: 512 } });
   expect([...specimenTargets(placed).values()]).toEqual([
     'tower',
@@ -104,7 +104,7 @@ it.each(placements)('routes both levels of the placement graph in %s', (placemen
     'bar',
     'marker',
   ]);
-  const { input } = buildPreset('placement-modes', placement);
+  const { input } = buildPreset('placement-modes', { placement });
   if (!('scene' in input)) {
     throw new Error('Expected the complete layout');
   }
@@ -181,6 +181,38 @@ it('retains the routed layout leaves in the snapshot and keeps it free of static
     }
     expect(router.route('Blocked').status).toBe('blocked');
   }
+});
+
+it('leaves room for local and cross-chunk moves next to the named references', () => {
+  const { placed, snapshot, options } = preparePreset('placement');
+  const direct = preparePreset('placement', { lod: false });
+  expect(direct.placed).toEqual(placed);
+  expect(direct.options).toEqual({ labels: options.labels, routing: true });
+  expect(options.lod).toEqual({ maxInstances: 2_048 });
+  expect(options.labels?.map(({ id }) => id)).toEqual(['A', 'B', 'Gate', 'Pier']);
+  expect(snapshot.leaves[0]?.grid).toEqual({ u: 1, v: 1, columns: 9, rows: 9, occupied: 65 });
+  expect(placed.placements).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ entityId: 'A', u: 1, v: 1 }),
+      expect.objectContaining({ entityId: 'B', u: 3, v: 1 }),
+      expect.objectContaining({ entityId: 'Gate', u: 3, v: 13 }),
+      expect.objectContaining({ entityId: 'Pier', u: 7, v: 13 }),
+    ]),
+  );
+  expect(placed.placements.some(({ u, v }) => u === 5 && (v === 15 || v === 17))).toBe(false);
+  expect(
+    snapshot.chunks.find(({ cellU, cellV }) => cellU === 0 && cellV === 1)?.nodes.u,
+  ).toHaveLength(0);
+  const { input } = buildPreset('placement');
+  if (!('scene' in input)) {
+    throw new Error('Expected a grid layout');
+  }
+  const route = createEdgeRouter(input).route('Link');
+  expect(route).toMatchObject({
+    status: 'routed',
+    edge: { source: { entityId: 'A', portId: 'out' } },
+  });
+  expect(route.status === 'routed' && route.route.points[0]).toEqual({ u: 1.5, v: 2 });
 });
 
 it('translates all placed geometry and fits the physical bounds of the active preset', () => {

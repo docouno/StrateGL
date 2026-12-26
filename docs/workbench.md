@@ -62,6 +62,20 @@ The [box tests](../apps/workbench/src/question/anchors.test.ts) run real CPU `pi
 
 Measure setup separately: the packed host index uses 3,808 and 340,568 bytes respectively, plus one ID reference and an anchor record per node. During map motion or handle drag, Workbench batches DOM reads before writes and reuses line endpoints on a stationary map. To verify idle, sample the frame ID, RAF requests and buffer writes over 300 ms using a timer after **IDLE 0 FPS**. These checks describe work and cache ownership; hardware frame times require a separate measurement.
 
+## Move a node
+
+Open `/?scene=placement&mode=plan&drawer=controls` or choose **Move a node** in **Controls**. The Harbor grid has 65 nodes and two rows with open slots near Gate and Pier. The two named reference points stay fixed. All other nodes can move. Coordinates in the status display are the lower corner of a slot in world units relative to Harbor.
+
+1. Select **A** at (1, 1) and choose **Link** to trace the route from `A.out` to **B**. Drag A to (5, 17) on the last row, below the gap between Gate and Pier. The status shows the destination before release. This move crosses a chunk boundary. The original slot is now free.
+2. Zoom out to the overview, zoom back in and switch to **Isometric**. The selection and route follow A. For a move without dragging, select A, click **Choose destination**, then click (5, 15) in the preceding row. Point inside the unit square. A lane, occupied slot or obscured destination cannot accept a drop. **Cancel** or Escape ends a pending move. With the drawer open, press Escape again to close it.
+3. Close the tab and open the same URL on the same origin. Select A again and choose **Undo**. A returns to (5, 17) and stays pinned. Reload to check the result. **Reset placement** clears only this example's data. Try just one move and undo it after reopening to see A return to **Automatic**.
+
+The action buttons appear in **Controls** and stay available with the drawer closed. When **Undo** or **Reset placement** succeeds, keyboard focus returns to the graph. A refused command keeps focus on its button. On narrow screens, **Assets** shows the destination and any storage warning below the tabs. Switch to **Controls** or close the drawer to reach the buttons. Keep the node and destination clear of the heading and panels. Turn off **Edit placement** to pan from any node while viewing the same arrangement. Use `&lod=0` for direct rendering without adaptive detail. The other presets always use their own navigation controls.
+
+Workbench saves the [accepted placement](engine.md#move-and-restore-a-node) and latest move together under `strategl.workbench.placement` in browser local storage. The URL carries the preset and viewing options. The data stays in this browser profile. An unreadable record, a different layout key or a pin on Gate or Pier opens the original layout with editing disabled until an explicit reset. A mismatched undo record leaves the restored layout in place.
+
+Use one tab for editing. Before saving or resetting, Workbench checks the record it last read or wrote. If the record has changed, Workbench leaves it intact. Reload to use the latest layout. Simultaneous writes can still race. A failed save shows **Unsaved changes** until a save or reset succeeds. Leaving or reloading the example discards unsaved changes.
+
 ## Edit a Mermaid flowchart
 
 Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the entire refund example fits beside the drawer at reading size. Follow **Expired?** to **Issue refund** or **Explain refusal**. Both routes end at **Notify buyer**.
@@ -166,13 +180,14 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `mermaid-flowchart`, `routed-plan`, `drakon`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `placement`, `mermaid-flowchart`, `routed-plan`, `drakon`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `placement` | `separated`, `continuous`, `docked` on `placement-modes` | `separated` |
 | `mode` | `isometric`, `plan` | `plan` for `mermaid-flowchart`, `routed-plan` and `drakon`, `isometric` otherwise |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |
-| `labels` | `1` shows eligible names on label presets and `precomputed`, `0` hides them | `1` |
+| `labels` | `1` shows eligible names on label presets, `placement` and `precomputed`, `0` hides them | `1` |
+| `edit`, `lod` | `1` or `0` for editing and adaptive detail on `placement` | `1`, `1` |
 | `names` | `base` or `multilingual` on label presets | `base` |
 | `motion` | `system`, `reduce`, `allow` | `system` |
 | `preview` | `iso`, `plan`, `both` | `both` |
@@ -201,6 +216,8 @@ In CI the Workbench job checks that the three groups cover the full suite exactl
 For an intentional visual change, run `make update-workbench-snapshots`, inspect the changed PNGs in `apps/workbench/webgl/baselines`, then rerun `make test-webgl`. Actual and diff images from failed comparisons go under `.artifacts/webgl/`. The update target uses the same pinned browser, viewport and device scale as the comparison.
 
 ## Measure performance
+
+Run `make benchmark-placement placement_smoke=1` for a quick functional comparison or `make benchmark-placement` for the full [placement benchmark](placement-benchmark.md).
 
 Use [M1 verification](m1.md) for combined navigation, displayed startup and transition-enabled frame timing. The Controls benchmark below uses the original direct scene.
 

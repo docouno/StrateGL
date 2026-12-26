@@ -120,8 +120,7 @@ function prepare(scene: PlacedScene, lod = false) {
         snapshot,
         world,
         'test',
-        {},
-        true,
+        { lod: true },
       );
       const lod = createLodFrame(
         { ...binding.lod, budget },
@@ -503,8 +502,7 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
     snapshot,
     world,
     'highlight',
-    {},
-    true,
+    { lod: true },
   );
   controller.setFocus('R');
   highlights.sync(controller.getHighlights());

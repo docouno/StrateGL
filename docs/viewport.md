@@ -39,6 +39,21 @@ The adapter observes border-box resizes. It checks for a switch of writing axes 
 
 For custom controls, `panBy(dxCss, dyCss)` moves the content by that screen-space delta. To move the view 48 CSS pixels to the right, call `panBy(-48, 0)`. `zoomAt(xCss, yCss, factor)` scales about a point in the surface's local CSS pixels.
 
+## Move a node on a mounted map
+
+The [engine](engine.md#move-and-restore-a-node) owns input on its surface. Enable `placement` on a resident grid snapshot to let a primary mouse press on an authorized 1×1 node start a move. With adaptive detail, zoom in until the node appears in coarse or full detail. A peak in a summary cannot start a move.
+
+- **Drag** the node without modifiers. Up to and including four local CSS pixels of travel still count as a click if the pointer stays on the same target. Crossing that threshold claims the entire drag, even if the pointer returns to the start. The move preserves the current selection. Dragging background, a locked object or a read-only map still pans.
+- **Point** without dragging. Call `engine.placement.begin(nodeId)` from a button for any visible, permitted node. A successful call returns `{ ok: true }`, focuses the map and leaves selection unchanged. Click with the primary mouse button (press and release on the same free slot; touch and pen contacts cancel the armed gesture). Changing slots during the press or exceeding the tap threshold cancels the attempt.
+
+The dashed outline marks the original footprint. Aim inside a unit slot of the same container. The pointer projects onto the ground at `z = 0` in both views. The lane between slots does not snap to either neighbor. A solid outline marks a free target and a cross marks a blocked slot. A visible object, including the moving node's own roof, blocks the ground beneath it. If necessary, switch to plan view and start again. DOM controls, preview windows and closed regions cannot receive a drop.
+
+Keep the source and at least part of the destination outline visible. A roof or side can be enough even when the source's footprint is offscreen. The engine samples the original hit, the clipped shape and the target edges. It checks visibility at pixel centers in the drawing buffer. In isometric view, one box of the source must cover a small area around a center without a nearer object crossing it. This accounts for edge rounding and can reject a barely visible sliver. A narrow gap between specimen windows can also disappear when their edges round to the same pixel. If the engine cannot confirm visibility, it refuses the gesture. Move the panel, pan, or zoom out if a single slot fills the viewport. Let opaque panels receive pointer events so the browser can detect them during capture.
+
+Use `onPreview` to show the proposed slot and any reason for refusal. The object under the pointer can change while the proposed slot and reason stay the same. Use `onHoverChange` to follow that object. While waiting for the first destination, `begin` reports `target: null` and `reason: 'outside'` if the origin outline fits. The engine submits both outlines together within the active view's instance limit. If they do not fit, the target is unavailable. A release before the preview frame waits for that exact slot to appear and checks it again before accepting. Only `onChange` reports a committed operation.
+
+Press Escape or call `engine.placement.cancel()` to stop a move, including a release waiting for a frame. Clicking a specimen window, losing focus or pointer capture, a second contact, a camera or surface size change, and context loss also cancel the move. A cancelled gesture leaves placement and selection intact. Repeated samples in the same slot and a stationary preview need no animation loop.
+
 ## Project, query and fit
 
 The center `(centerU, centerV)` lies on the ground at the middle of the viewport. For offsets `a = u - centerU`, `b = v - centerV`, add the following offsets to that middle. Screen Y increases downward.

@@ -388,7 +388,7 @@ async function refuseNextMap(page: Page) {
         engine.setScene = install;
         args[0] = { ...scene, geometryRevision: -1 };
       }
-      Reflect.apply(install, engine, args);
+      return Reflect.apply(install, engine, args) as null;
     };
   });
 }
@@ -700,7 +700,7 @@ test('keeps the edited sheet usable when a theme change follows a rejected map',
     const engine = window.appTrace.engine!;
     const install = engine.setScene.bind(engine);
     engine.setScene = (...args: unknown[]) => {
-      Reflect.apply(install, engine, args);
+      const result = Reflect.apply(install, engine, args) as null;
       // The restored sheet gets its own interaction controller.
       const scene = args[0];
       if (scene && typeof scene === 'object' && 'kind' in scene && scene.kind === 'diagram') {
@@ -712,6 +712,7 @@ test('keeps the edited sheet usable when a theme change follows a rejected map',
           }
         });
       }
+      return result;
     };
   });
   await rejectPlacedMap(page);

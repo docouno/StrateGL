@@ -3,10 +3,14 @@ import type { TargetIndex } from '../interaction/target-index.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { COARSE, SUMMARY } from '../layout/detail.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
-import type { SummaryCell, SummaryRegion } from '../layout/summary.js';
+import type { SummaryCell, SummaryModel, SummaryRegion } from '../layout/summary.js';
 import { RUN_STRIDE } from '../layout/summary-grid.js';
+import { INSTANCE_STRIDE } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
-import { intersectsFrustum, ISO_HEIGHT, upper } from '../viewport/geometry.js';
+import { intersectsFrustum, ISO_HEIGHT, upper, type ScreenPoint } from '../viewport/geometry.js';
+import type { AssemblyDetail } from '../world/types.js';
+import type { ObjectEntry } from './instances.js';
+import type { ExposedPixel } from './previews.js';
 import type { PyramidView } from './pyramid-view.js';
 import type { Selection } from './selector.js';
 
@@ -41,7 +45,12 @@ function intersectsLocal(
   return intersectsFrustum(mode, 0, 0, x, y, y + x / 2, u0, v0, z0, u1, v1, z1);
 }
 
-export function intersects(camera: CameraView, bounds: Bounds, marginCss = 0): boolean {
+export function intersects(
+  camera: CameraView,
+  bounds: Bounds,
+  marginCss = 0,
+  top: number = bounds.maxHeightZ,
+): boolean {
   const { centerU, centerV } = camera;
   return intersectsLocal(
     camera,
@@ -51,7 +60,7 @@ export function intersects(camera: CameraView, bounds: Bounds, marginCss = 0): b
     bounds.minZ,
     bounds.maxU - centerU,
     bounds.maxV - centerV,
-    bounds.maxHeightZ,
+    top,
   );
 }
 
@@ -99,11 +108,11 @@ function visiblePyramidObject(
         intersectsLocal(
           camera,
           margin,
-          portDelta(row.u, min[0], centerU),
-          portDelta(row.v, min[1], centerV),
+          localDelta(row.u, min[0], centerU),
+          localDelta(row.v, min[1], centerV),
           min[2],
-          portDelta(row.u, max[0], centerU),
-          portDelta(row.v, max[1], centerV),
+          localDelta(row.u, max[0], centerU),
+          localDelta(row.v, max[1], centerV),
           max[2],
         )
       ) {
@@ -122,12 +131,12 @@ function visibleCellRuns(
   margin: number,
   useCellHeight = false,
 ): boolean {
-  if (!intersects(camera, cell.bounds, margin)) {
-    return false;
-  }
   const { centerU, centerV } = camera;
   const { runs, blockHeight, peakOffset } = cell;
   const topZ = useCellHeight ? cell.bounds.maxHeightZ : blockHeight;
+  if (!intersects(camera, cell.bounds, margin, topZ)) {
+    return false;
+  }
   let row = 0;
   for (let i = 0; i < runs.length; i += RUN_STRIDE) {
     const baseV = originV + runs[i + 1]!;
@@ -166,6 +175,10 @@ function visibleSummaryRuns(
     }
   }
   return false;
+}
+
+export function visibleSummaryBlocks(camera: CameraView, region: SummaryRegion): boolean {
+  return visibleSummaryRuns(camera, region.fragment.u, region.fragment.v, region.cells, 0, false);
 }
 
 /** 0 = nothing visible, 1 = proven member visible, 2 = promoted peak visible.
@@ -261,6 +274,7 @@ export function rowVisible(
   columns: ObjectColumns,
   row: number,
   marginCss = 0,
+  height?: number,
 ): boolean {
   // Both grid endpoints are validated safe integers. Subtract the center
   // once per endpoint, exactly as for page bounds. Adding local offsets to
@@ -295,16 +309,145 @@ export function rowVisible(
     z,
     u + spanU - centerU,
     v + spanV - centerV,
-    z + heightEnvelope,
+    z + (height ?? heightEnvelope),
   );
 }
 
-// Preserve the low bits of a fractional port at a large grid origin.
-function portDelta(base: number, offset: number, center: number): number {
+// Preserve the low bits of fractional offsets at a large grid origin.
+function localDelta(base: number, offset: number, center: number): number {
   const end = base + offset;
   const added = end - base;
   const error = base - (end - added) + (offset - added);
   return end - center + error;
+}
+
+/** Find an exposed point inside the clipped projection of a solid box.
+ * The top and bottom of an isometric box have slopes of ±1/2. Restrict
+ * the horizontal range to columns that actually enter the viewport. */
+function exposedBox(
+  camera: CameraView,
+  u0: number,
+  v0: number,
+  z0: number,
+  u1: number,
+  v1: number,
+  z1: number,
+  exposedPixel: (x: number, y: number) => ExposedPixel | null,
+  preferred: ScreenPoint | undefined,
+): boolean {
+  const { mode, zoom, widthCss, heightCss } = camera;
+  const iso = mode === 'isometric';
+  const k = iso ? zoom / 2 : zoom;
+  const top = heightCss / 2 + k * (iso ? (u0 + v0) / 2 - ISO_HEIGHT * z1 : v0);
+  const bottom = heightCss / 2 + k * (iso ? (u1 + v1) / 2 - ISO_HEIGHT * z0 : v1);
+  const topX = widthCss / 2 + k * (u0 - v0);
+  const bottomX = widthCss / 2 + k * (u1 - v1);
+  let left = Math.max(0, widthCss / 2 + k * (iso ? u0 - v1 : u0));
+  let right = Math.min(widthCss, widthCss / 2 + k * (iso ? u1 - v0 : u1));
+  if (iso) {
+    left = Math.max(left, topX - 2 * (heightCss - top), bottomX - 2 * bottom);
+    right = Math.min(right, topX + 2 * (heightCss - top), bottomX + 2 * bottom);
+  }
+  if (left >= right) {
+    return false;
+  }
+  // A clipped footprint can miss all pixel centers. Plan already has
+  // exact rectangle bounds. Only isometric samples need a scene hit.
+  function exposed(x: number, y: number): boolean {
+    const pixel = exposedPixel(x, y);
+    return (
+      !!pixel &&
+      (iso ||
+        (pixel.x - pixel.marginX > left &&
+          pixel.x + pixel.marginX < right &&
+          pixel.y - pixel.marginY > top &&
+          pixel.y + pixel.marginY < bottom))
+    );
+  }
+
+  // Picking includes a boundary. Only probe inside the clipped shape,
+  // even when we have an actual press in a narrow opening.
+  function column(x: number, y?: number): boolean {
+    if (x <= left || x >= right) {
+      return false;
+    }
+    const lo = Math.max(0, iso ? top + Math.abs(x - topX) / 2 : top);
+    const hi = Math.min(heightCss, iso ? bottom - Math.abs(x - bottomX) / 2 : bottom);
+    if (y !== undefined) {
+      return y > lo && y < hi && exposed(x, y);
+    }
+    return (
+      lo < hi &&
+      (exposed(x, (lo + hi) / 2) || (hi - lo > 1 && (exposed(x, lo + 0.5) || exposed(x, hi - 0.5))))
+    );
+  }
+
+  // Probe the center and both ends of each span. On non-square roofs
+  // the top and bottom corners can lie between these columns.
+  const middle = (left + right) / 2;
+  return (
+    (!!preferred && column(preferred.x, preferred.y)) ||
+    column(middle) ||
+    (right - left > 1 && (column(left + 0.5) || column(right - 0.5))) ||
+    (iso && ((topX !== middle && column(topX)) || (bottomX !== middle && column(bottomX))))
+  );
+}
+
+/** Only the current stage counts. An envelope can extend above it or
+ * include empty space between its parts. */
+export function visibleNode(
+  camera: CameraView,
+  chunk: Chunk,
+  row: number,
+  entry: ObjectEntry,
+  detail: AssemblyDetail,
+  exposed: (x: number, y: number) => ExposedPixel | null,
+  preferred: ScreenPoint | undefined,
+): boolean {
+  const originU = chunk.origin[0]!;
+  const originV = chunk.origin[1]!;
+  // Exclude edge-only contacts despite the frustum's conservative widening.
+  // When a tall roof touches the viewport, the local camera deltas involved
+  // in the projection can be much larger than the viewport itself.
+  const extent = Math.max(
+    1,
+    Math.abs(originU + entry.u - camera.centerU),
+    Math.abs(originV + entry.v - camera.centerV),
+  );
+  const margin =
+    -32 * Number.EPSILON * Math.max(camera.widthCss, camera.heightCss, camera.zoom * extent);
+  if (!rowVisible(camera, chunk, chunk.nodes, row, margin)) {
+    return false;
+  }
+  if (camera.mode === 'plan') {
+    const u = originU + entry.u - camera.centerU;
+    const v = originV + entry.v - camera.centerV;
+    return exposedBox(camera, u, v, 0, u + 1, v + 1, 0, exposed, preferred);
+  }
+  const { page, offset, capacity } = entry.addresses[detail === 'full' ? 0 : 1];
+  const { geometry } = page;
+  const end = (offset + capacity) * INSTANCE_STRIDE;
+  for (let i = offset * INSTANCE_STRIDE; i < end; i += INSTANCE_STRIDE) {
+    const spanU = geometry[i + 3]!;
+    if (spanU === 0) {
+      break; // The remaining slots are reserved for larger stages.
+    }
+    const u = geometry[i]!;
+    const v = geometry[i + 1]!;
+    const z = geometry[i + 2]!;
+    const u0 = localDelta(originU, u, camera.centerU);
+    const v0 = localDelta(originV, v, camera.centerV);
+    const u1 = localDelta(originU, u + spanU, camera.centerU);
+    const v1 = localDelta(originV, v + geometry[i + 4]!, camera.centerV);
+    const z1 = z + geometry[i + 5]!;
+    if (
+      intersectsLocal(camera, margin, u0, v0, z, u1, v1, z1) &&
+      exposedBox(camera, u0, v0, z, u1, v1, z1, exposed, preferred)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function visibleRank(
@@ -342,6 +485,7 @@ export function visibleContent(
   camera: CameraView,
   rank: number,
   margin: number,
+  raisedPortZ?: SummaryModel['raisedPortZ'],
 ): boolean {
   if (visibleRank(index, camera, rank, margin)) {
     return true;
@@ -351,12 +495,24 @@ export function visibleContent(
   }
   const { snapshot, nodeCount } = index;
   const entity = rank < nodeCount ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodeCount]!;
+  if (!entity.ports.length) {
+    return false;
+  }
+  // A reserved region can overlap the viewport even when all its rows are
+  // far outside. Only inspect individual ports if one could reach the view.
+  const top = raisedPortZ?.(rank);
+  if (top === 0) {
+    return false;
+  }
+  const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
+  const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
+  const row = index.entityRows[rank]!;
+  if (top !== undefined && !rowVisible(camera, chunk, columns, row, margin, top)) {
+    return false;
+  }
   for (let i = 0; i < entity.ports.length; i++) {
     const port = entity.ports[i]!;
     const portZ = port.z;
-    const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
-    const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
-    const row = index.entityRows[rank]!;
     const heightEnvelope = columns.heightEnvelope[row];
     check(heightEnvelope !== undefined, 'Invalid or detached snapshot chunk');
     if (portZ > heightEnvelope) {
@@ -375,8 +531,8 @@ export function visibleContent(
           baseZ !== undefined,
         'Invalid or detached snapshot chunk',
       );
-      const u = portDelta(originU + localU, portU, camera.centerU);
-      const v = portDelta(originV + localV, portV, camera.centerV);
+      const u = localDelta(originU + localU, portU, camera.centerU);
+      const v = localDelta(originV + localV, portV, camera.centerV);
       const z = baseZ + portZ;
       if (intersectsLocal(camera, margin, u, v, z, u, v, z)) {
         return true;

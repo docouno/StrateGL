@@ -18,6 +18,7 @@ test('mounts a validated plan, keeps the old frame on rejection and returns to a
       { labels: [] },
       { lod: { maxInstances: 52 } },
       { containerAccents: new Map() },
+      { placement: { baseKey: 'sheet', canMove: () => true } },
     ].map((extra) => {
       try {
         mount(Object.assign({ scene: diagram }, extra) as Parameters<typeof mount>[0]).dispose();
@@ -27,7 +28,7 @@ test('mounts a validated plan, keeps the old frame on rejection and returns to a
       }
     });
   }, diagram);
-  expect(refused).toEqual([true, true, true, true, true]);
+  expect(refused).toEqual(Array(6).fill(true));
   await page.evaluate(() => {
     const { mount, layout, scene } = window.runtimeLab;
     mount({ scene: layout.packScene(scene()), viewMode: 'isometric' });
@@ -48,6 +49,8 @@ test('mounts a validated plan, keeps the old frame on rejection and returns to a
       () => engine.setScene({ ...diagram, source: {} } as PlanDiagram),
       // @ts-expect-error Non-TypeScript callers must receive a synchronous rejection too.
       () => engine.setScene(diagram, { labels: [] }),
+      // @ts-expect-error The strategy owns the position of every step.
+      () => engine.setScene(diagram, { placement: { baseKey: 'sheet', canMove: () => true } }),
       () => engine.setLabels([]),
       () => engine.patchAttribute('one', 'value', 7),
       () => engine.setEdgeHighlight('one-join'),
@@ -76,7 +79,7 @@ test('mounts a validated plan, keeps the old frame on rejection and returns to a
     return { before, color, rejected, unchanged, state, map, back };
   }, diagram);
   expect(result.before.viewMode).toBe('plan');
-  expect(result.rejected).toEqual(Array(8).fill(true));
+  expect(result.rejected).toEqual(Array(9).fill(true));
   expect(result.unchanged.frameId).toBe(result.before.frameId);
   expect(result.state).toEqual({
     selection: ['one'],

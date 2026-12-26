@@ -5,6 +5,7 @@ import {
   type Engine,
   type PlanDiagram,
   type RenderBackendState,
+  type SceneOptions,
   type SceneSnapshot,
 } from 'strategl';
 import { refundExample as a } from './mermaid-source.js';
@@ -72,7 +73,12 @@ function renderer() {
   interaction.select.mockImplementation((id) => {
     interaction.selection = [id];
   });
-  function install(scene: PlanDiagram | SceneSnapshot | null) {
+  let placement: object | null = null;
+  function install(
+    scene: PlanDiagram | SceneSnapshot | null,
+    settings?: SceneOptions,
+  ): object | void {
+    placement = settings?.placement ? {} : null;
     targets.clear();
     if (!scene) {
       interaction.selection = [];
@@ -98,6 +104,10 @@ function renderer() {
         });
       }
     }
+    if (placement) {
+      settings?.placement?.onInstall?.(placement as never);
+      return placement;
+    }
   }
   const setScene = vi.fn(install);
   window.__observeWorkbench = (event) => {
@@ -108,11 +118,14 @@ function renderer() {
   vi.mocked(mount).mockImplementation((host, initial) => {
     host.append(document.createElement('canvas'));
     options = initial;
-    install(initial.scene as PlanDiagram);
+    install(initial.scene as PlanDiagram, initial);
     return {
       getStats: () => ({ state, frameId, frameAtMs: null, idle: true }),
       project: (u: number) => ({ x: u * 48, y: 0 }),
       interaction,
+      get placement() {
+        return placement;
+      },
       flyTo,
       setScene,
       setDiagramHighlight: highlight,
@@ -638,6 +651,29 @@ function directSession() {
   }
   return { app, session, settings, changes, plan };
 }
+
+it('withdraws grid commands if reopening the same map fails after leaving a sheet', () => {
+  const { app, session, changes } = directSession();
+  try {
+    const grid = parseSettings('?scene=placement');
+    session.apply(grid, 'navigate');
+    expect(changes.at(-1)).toMatchObject({ kind: 'placed', placement: { blocked: false } });
+    app.setScene.mockImplementation((next) => {
+      if (next) {
+        throw new Error('Rejected grid');
+      }
+      app.install(null);
+    });
+    session.apply(grid, 'reopen');
+    expect(changes.at(-1)).toMatchObject({
+      kind: 'unavailable',
+      error: 'Scene unavailable. Rejected grid',
+    });
+    expect(app.targets.size).toBe(0);
+  } finally {
+    session.dispose();
+  }
+});
 
 it('keeps new specimen windows when the old drawer finishes closing', async () => {
   const { app, session } = directSession();

@@ -55,15 +55,10 @@ function fixture(selection = ['tower', 'B', 'A2']) {
     camera.fitBounds(binding.bounds, { durationMs: 0 });
     const { regions, regionByFragment } = snapshot.model;
     const views = createRegionView(index, overview);
-    const overlay = createHighlights(
-      backend,
-      snapshot,
-      world,
-      'layer' + serial++ + '/',
-      {},
-      true,
-      previous?.retained,
-    );
+    const overlay = createHighlights(backend, snapshot, world, 'layer' + serial++ + '/', {
+      lod: true,
+      previous: previous?.retained,
+    });
     function draw(mode: 'plan' | 'isometric', focus: string | null = null, hideB = false) {
       const level = Uint8Array.from(regions, (r) =>
         hideB && r.id === 'B' ? 0 : r.children.length ? OPEN : r.rows.length ? COARSE : SUMMARY,

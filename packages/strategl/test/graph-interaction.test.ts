@@ -167,8 +167,7 @@ it.each([true, false])(
       first.targets.snapshot,
       world,
       'test',
-      {},
-      true,
+      { lod: true },
     );
     highlights.sync(controller.getHighlights());
     const ids: string[] = [];
@@ -447,7 +446,7 @@ it('rejects re-entrant sync() when reading state clears or replaces the installa
   expect(second.controller.installation).toBe(replacement);
 });
 
-it('passes undefined to recordHover when sync() adopts a hidden controlled hover target', () => {
+it('marks recordHover hidden when sync() adopts a hidden controlled hover target', () => {
   const recordHover = vi.fn();
   const graph = summaryGraph();
   const flow = produceGraph({ ...graph, edges: encodeEdges(graph) }, {});
@@ -460,10 +459,22 @@ it('passes undefined to recordHover when sync() adopts a hidden controlled hover
   if (!completeDelivery) {
     throw new Error('Expected complete delivery');
   }
+  let ackInsideProposal = false;
   const { controller, presentation } = createInteractionControllerWithLifetime(
     {
       snapshot: completeDelivery.snapshot,
-      interaction: { hover: null },
+      interaction: {
+        hover: null,
+        onHoverChange() {},
+        onFocusChange() {
+          if (ackInsideProposal) {
+            ackInsideProposal = false;
+            controller.setHover('R', 'pointer');
+            recordHover.mockClear();
+            controller.sync({ hover: 'n1' });
+          }
+        },
+      },
     },
     () => true,
     undefined,
@@ -477,10 +488,16 @@ it('passes undefined to recordHover when sync() adopts a hidden controlled hover
     parent: () => -1,
   });
   presentation.commit();
-  // Trigger a pending hover proposal so sync() hits the recordHover branch.
-  controller.setHover('R');
+  // Sync to hidden 'n1' exercises changedHover=true ('sync', hidden=true).
   recordHover.mockClear();
   controller.sync({ hover: 'n1' });
   expect(controller.hoveredId).toBe('n1');
-  expect(recordHover).toHaveBeenCalledWith(undefined);
+  expect(recordHover).toHaveBeenCalledWith('n1', 'sync', true);
+
+  // A queued hover proposal acknowledged synchronously before delivery
+  // with unchanged hover ('n1') exercises ('ack', hidden=true).
+  ackInsideProposal = true;
+  controller.setFocus('R');
+  expect(ackInsideProposal).toBe(false);
+  expect(recordHover).toHaveBeenCalledWith('n1', 'ack', true);
 });

@@ -312,9 +312,10 @@ export function appendFragmentPerimeter(
   origin: Point,
   chunk: Chunk,
   fragment: PackedFragment,
+  edges?: number,
 ): void {
   const { rect, clip, anchor } = groundRects(origin, chunk, fragment);
-  appendPerimeter(out, anchor, rect, clip);
+  appendPerimeter(out, anchor, rect, clip, undefined, edges);
 }
 
 function appendPerimeter(
@@ -323,6 +324,8 @@ function appendPerimeter(
   rect: GroundRect,
   clip: GroundRect,
   cuts?: Cuts,
+  // Bits follow the corners below. Keep the full prefix for clipped dashes.
+  visible = 0b1111,
 ): void {
   const corners: readonly Point[] = [
     { u: rect.minU, v: rect.minV },
@@ -341,7 +344,7 @@ function appendPerimeter(
   let distance = 0;
   for (let i = 0; i < edges.length; i++) {
     const [ownsEdge, from, to, length] = edges[i]!;
-    if (ownsEdge) {
+    if (ownsEdge && (visible & (1 << i)) !== 0) {
       const start = corners[i]!;
       const end = corners[(i + 1) % 4]!;
       const intervals = cuts?.[i];

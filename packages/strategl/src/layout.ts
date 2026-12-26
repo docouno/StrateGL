@@ -8,6 +8,17 @@ export type {
   LayoutStrategy,
   PlanDiagram,
 } from './layout/diagram-model.js';
+export {
+  PlacementError,
+  type LayoutPatch,
+  type LayoutTransaction,
+  type NodePin,
+  type NodePlace,
+  type NodeSlot,
+  type PlacementErrorCode,
+  type PlacementState,
+  type PlacementStep,
+} from './layout/placement.js';
 export type {
   Bounds,
   Chunk,

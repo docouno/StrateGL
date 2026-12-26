@@ -6,13 +6,15 @@ import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import type { PyramidAddress } from '../layout/pyramid.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { AssemblyDetail } from '../world/types.js';
-import type { Selection } from './selector.js';
+import type { RuntimeSummaryTree, Selection } from './selector.js';
 import type { Overview } from './summary-pages.js';
 import { contains, visibleRank } from './visibility.js';
 
 export type FrameDetail = AssemblyDetail | 'empty' | 'summary' | 'mixed';
 
 export interface RegionView extends PickOverview {
+  readonly model: RuntimeSummaryTree;
+  readonly targetIndex: TargetIndex;
   readonly targets: TargetView;
   readonly visibleInstances: number;
   readonly detail: FrameDetail;
@@ -87,7 +89,7 @@ function targetBuffer(index: TargetIndex) {
  * every keyboard address and parent, even when the hit silhouettes change. */
 export function createRegionView(index: TargetIndex, overview: Overview) {
   const { regions } = overview.model;
-  let partRanges: Uint32Array | undefined;
+  let partRanges: ReturnType<typeof buildPartRanges> | undefined;
   const { containerCount, snapshot } = index;
   const pyramid = index.storage === 'pyramid' ? index.snapshot : undefined;
   const peak = index.peak;
@@ -98,11 +100,16 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
     const owners = new Int32Array(peak ? 1 : index.entityRows.length);
     const ranks: number[] = [];
     const detailChunks = new Uint8Array(snapshot.chunks.length);
+    // A move can change a rank's chunk while the previous cut is still displayed.
+    const displayedChunks: number[] | undefined = overview.sections ? [] : undefined;
+    let displayed = 0;
     return {
       // A spread here can leave the first getter (and its packet) reachable
       // from V8's cached object shape after the scene has been released.
       model: overview.model,
+      targetIndex: index,
       index: overview.index,
+      sections: overview.sections,
       silhouettes: overview.silhouettes,
       get partRanges() {
         return (partRanges ??= buildPartRanges(overview.index));
@@ -125,8 +132,13 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         for (let i = 0; i < this.visibleInstances; i++) {
           const rank = ranks[i]!;
           owners[rank] = 0;
-          if (!peak) {
+          if (!peak && !displayedChunks) {
             detailChunks[index.entityChunks[rank]!] = 0;
+          }
+        }
+        if (displayedChunks) {
+          while (displayed > 0) {
+            detailChunks[displayedChunks[--displayed]!] = 0;
           }
         }
         this.visibleInstances = 0;
@@ -135,7 +147,11 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         owners[rank] = part + 1;
         ranks[this.visibleInstances++] = rank;
         if (this.level[part] !== SUMMARY) {
-          detailChunks[index.entityChunks[rank]!] = 1;
+          const chunk = index.entityChunks[rank]!;
+          if (displayedChunks && !detailChunks[chunk]) {
+            displayedChunks[displayed++] = chunk;
+          }
+          detailChunks[chunk] = 1;
         }
       },
     };
@@ -155,6 +171,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       view.clear();
       view.level = selection.level;
       let mask = 0;
+      let hasPrimary = false;
       view.detailChanged = false;
       // Share this order with picking, including speculative hover before drawing.
       const { active } = view;
@@ -166,8 +183,14 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       for (const part of active) {
         const region = regions[part]!;
         view.detailChanged ||= previous?.level[part] !== selection.level[part];
+        // Empty technical sections keep their place in the cut but draw
+        // nothing. An empty primary still contributes ground and a target.
+        if (region.kind !== 'primary' && region.count === 0) {
+          continue;
+        }
         const owner = index.slots.get(region.id)!;
         if (region.kind === 'primary') {
+          hasPrimary = true;
           const parentId = snapshot.containers[owner]!.parentId;
           targets.add(owner, parentId === null ? -1 : (index.slots.get(parentId) ?? -1));
         }
@@ -195,7 +218,9 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       }
       view.detail =
         mask === 0
-          ? 'empty'
+          ? hasPrimary
+            ? 'summary'
+            : 'empty'
           : mask === 1
             ? 'summary'
             : mask === 2

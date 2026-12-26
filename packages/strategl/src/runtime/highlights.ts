@@ -1,4 +1,4 @@
-import { check, typedArrayLength } from '../guards.js';
+import { check, isBufferAttached, typedArrayBuffer, typedArrayLength } from '../guards.js';
 import type {
   HighlightRole,
   HighlightTarget,
@@ -10,12 +10,14 @@ import {
   type TargetIndex,
   type TargetSnapshot,
 } from '../interaction/target-index.js';
+import type { StepContour } from '../layout/diagram-contour.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { PyramidObject } from '../layout/pyramid.js';
-import type { PackedFragment } from '../layout/snapshot.js';
+import type { Bounds, PackedFragment } from '../layout/snapshot.js';
 import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import { SEGMENT_STRIDE, wallContours } from '../render/descriptors.js';
+import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { resolveAssemblyOutline } from '../world/compile.js';
 import type {
@@ -26,7 +28,7 @@ import type {
   WorldFieldStyle,
 } from '../world/types.js';
 import type { DockedSides } from './boundaries.js';
-import { appendFragmentPerimeter } from './ground.js';
+import { appendFragmentPerimeter, groundBounds } from './ground.js';
 import {
   addPolyline,
   appendObjectDecor,
@@ -34,11 +36,13 @@ import {
   gridDebugRows,
   type DebugFlags,
 } from './lines.js';
-import type { ExplicitSceneBinding } from './scene.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
+import { intersects, visibleGround as intersectsGround } from './visibility.js';
 
 const PAGE_SIZE = 32;
+// Container targets span chunks and are addressed through visible ground.
+const FIELD = -1;
 // Grid footprints have positive, integer sides.
 const PLAN_EDGES = 4;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
@@ -62,9 +66,20 @@ interface GroundPiece {
   segments?: number[];
 }
 
+interface GroundTile {
+  readonly edges: readonly (Bounds | undefined)[];
+  frame: number;
+  visible: number;
+  piece: Piece | undefined;
+}
+
 interface RetainedContour {
   readonly id: ResourceId;
   owners: number;
+}
+
+interface GroundOverlay extends RetainedContour {
+  frame?: number;
 }
 
 // The installation owns page IDs. Each projection indexes only the entries
@@ -78,7 +93,7 @@ interface PyramidContours {
 interface Page extends RetainedContour {
   readonly chunk: number;
   readonly origin: ArrayLike<number>;
-  readonly slots: Map<number, ArrayLike<number>>;
+  readonly slots: Map<number, Piece>;
   readonly siblings: Map<string, Page> | undefined;
   readonly group: string;
   readonly key: string;
@@ -89,17 +104,22 @@ interface Page extends RetainedContour {
 }
 
 interface Piece {
+  readonly id: string;
   readonly page: Page;
   readonly row: number;
+  segments: ArrayLike<number>;
 }
 
 interface Entry {
   target: HighlightTarget;
+  frame?: number;
+  debugFrame?: number;
   readonly source: PyramidObject | PackedFragment | undefined;
   patchRevision: number;
   readonly contours: Piece[];
+  ground?: Map<GroundContour, GroundOverlay>;
+  tiles?: Map<number, GroundTile>;
   sheetChunks?: Set<number>;
-  ground?: Map<GroundContour, RetainedContour>;
   readonly decorations: Piece[];
   debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
@@ -115,10 +135,16 @@ interface IsoShape {
 export interface RuntimeHighlights {
   readonly retained: PyramidContours | undefined;
   readonly docked?: DockedSides;
-  sync(targets: readonly HighlightTarget[]): void;
+  sync(targets: readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget>): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
   patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
+  prepareDirect(
+    chunks: readonly number[],
+    camera: CameraView,
+    marginCss: number,
+    portTop: (address: RowAddress) => number,
+  ): void;
   prepareSheet(chunks: readonly number[]): void;
   append(
     chunk: number,
@@ -168,6 +194,35 @@ function dominantRole(target: HighlightTarget): HighlightRole {
       : 'hovered';
 }
 
+function moved(a: HighlightTarget, b: HighlightTarget): boolean {
+  return (
+    a.storage === 'snapshot' &&
+    b.storage === 'snapshot' &&
+    a.kind !== 'container' &&
+    b.kind !== 'container' &&
+    (a.address?.chunk !== b.address?.chunk ||
+      a.bounds.minU !== b.bounds.minU ||
+      a.bounds.minV !== b.bounds.minV)
+  );
+}
+
+// Only the four outer edges own strokes. A chunk can enter the frustum
+// because of its contents while none of those ground edges are visible.
+function groundTile(bounds: Bounds, fragment: PackedFragment): GroundTile {
+  const { minU, minV, maxU, maxV } = bounds;
+  return {
+    edges: [
+      minV === fragment.v ? { ...bounds, maxV: minV } : undefined,
+      maxU === fragment.u + fragment.spanU ? { ...bounds, minU: maxU } : undefined,
+      maxV === fragment.v + fragment.spanV ? { ...bounds, minV: maxV } : undefined,
+      minU === fragment.u ? { ...bounds, maxU: minU } : undefined,
+    ],
+    frame: 0,
+    visible: 0,
+    piece: undefined,
+  };
+}
+
 function retainPieces(from: readonly Piece[], into: Piece[]): void {
   for (const piece of from) {
     if (piece.page.revision) {
@@ -177,19 +232,35 @@ function retainPieces(from: readonly Piece[], into: Piece[]): void {
   }
 }
 
+interface HighlightOptions {
+  readonly debug?: DebugFlags;
+  readonly lod?: boolean;
+  readonly previous?: PyramidContours | undefined;
+  readonly editable?: boolean;
+  readonly stepContours?: readonly StepContour[] | undefined;
+  readonly docked?: DockedSides | undefined;
+}
+
+function isHighlightMap<T>(
+  value: readonly T[] | ReadonlyMap<string, HighlightTarget>,
+): value is ReadonlyMap<string, HighlightTarget> {
+  return value instanceof Map;
+}
+
 export function createHighlights(
   backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'>,
   snapshot: TargetSnapshot,
   world: CompiledWorldPack,
   namespace: string,
-  initialDebug: DebugFlags,
-  lod = false,
-  previous?: PyramidContours,
-  scene?: Pick<ExplicitSceneBinding, 'docked' | 'drawing'>,
+  {
+    debug = {},
+    lod = false,
+    previous,
+    editable = false,
+    stepContours,
+    docked,
+  }: HighlightOptions = {},
 ): RuntimeHighlights {
-  const docked = scene?.docked;
-  const stepContours = scene?.drawing?.contours;
-  let debug = initialDebug;
   let nextPageId = 0;
   let revision = 0;
   let debugRevision = 0;
@@ -199,7 +270,7 @@ export function createHighlights(
   const liveEntry = (id: string, entry: Entry, target: HighlightTarget): boolean =>
     !disposed && entries.get(id) === entry && entry.target === target;
   // Hidden selections need no GPU resources until they first enter a view.
-  const targets = lod ? new Map<string, HighlightTarget>() : undefined;
+  const targets = lod || editable ? new Map<string, HighlightTarget>() : undefined;
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
   const chunkPages = new Map<number, Map<string, Map<string, Page>>>();
   const dirty = new Set<Page>();
@@ -209,9 +280,15 @@ export function createHighlights(
     : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
+  const byChunk = direct && editable ? new Map<number, Set<string>>() : undefined;
+  let pass = 0;
+  let debugPass = 0;
   const sheet = stepContours && direct ? direct.fragments[0] : undefined;
   const fragmentRows =
-    direct && !sheet && Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
+    direct &&
+    !editable &&
+    !sheet &&
+    Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
   if (direct && fragmentRows) {
     for (let ci = 0; ci < direct.chunks.length; ci++) {
       const fragments = direct.chunks[ci]!.ground.fragmentIndex;
@@ -254,6 +331,7 @@ export function createHighlights(
   }
 
   function write(
+    id: string,
     chunk: number,
     kind: string,
     row: number,
@@ -267,7 +345,10 @@ export function createHighlights(
     const siblings = retained ? undefined : pageGroup(chunk, group);
     // A single LOD target can leave a chunk or become its only promoted object.
     // Keep its contour addressable without repacking adjacent selections on pan.
-    const key = kind + (lod ? row : Math.floor(row / PAGE_SIZE));
+    // Port counts are unbounded. Editing another object must never copy
+    // an entire neighbor's diagnostic crosses into the replacement page.
+    const separate = lod || (editable && layer === 'debugContact');
+    const key = kind + (separate ? row : Math.floor(row / PAGE_SIZE));
     let page = siblings?.get(key);
     if (!page) {
       page = {
@@ -286,18 +367,23 @@ export function createHighlights(
       };
       siblings?.set(key, page);
     }
-    page.slots.set(row, segments);
+    const piece = { id, page, row, segments };
+    page.slots.set(row, piece);
     dirty.add(page);
-    return { page, row };
+    return piece;
+  }
+
+  function removePiece({ page, row }: Piece): void {
+    if (retained && --page.owners > 0) {
+      return;
+    }
+    page.slots.delete(row);
+    dirty.add(page);
   }
 
   function remove(pieces: Piece[]): void {
-    for (const { page, row } of pieces) {
-      if (retained && --page.owners > 0) {
-        continue;
-      }
-      page.slots.delete(row);
-      dirty.add(page);
+    for (const piece of pieces) {
+      removePiece(piece);
     }
     pieces.length = 0;
   }
@@ -353,14 +439,14 @@ export function createHighlights(
             }
           }
           let length = 0;
-          for (const slot of page.slots.values()) {
-            length += slot.length;
+          for (const { segments } of page.slots.values()) {
+            length += segments.length;
           }
           const segments = new Float64Array(length);
           let offset = 0;
           for (const slot of page.slots.values()) {
-            segments.set(slot, offset);
-            offset += slot.length;
+            segments.set(slot.segments, offset);
+            offset += slot.segments.length;
           }
           if (page.docked) {
             wallContours.add(segments);
@@ -375,13 +461,11 @@ export function createHighlights(
             failed = true;
             failure = error;
           }
-          // Discard all variants of an incomplete contour. Keep LOD targets so
+          // Discard all variants of an incomplete contour. Keep lazy targets so
           // a later visible frame can reconstruct them without another selection.
-          for (const [id, entry] of entries) {
-            if (
-              entry.contours.some((p) => p.page === page) ||
-              entry.decorations.some((p) => p.page === page)
-            ) {
+          for (const { id } of page.slots.values()) {
+            const entry = entries.get(id);
+            if (entry) {
               evict(id, entry);
             }
           }
@@ -441,7 +525,9 @@ export function createHighlights(
       chunk: address?.chunk ?? -1,
       anchor: owner?.origin ?? [bounds.minU, bounds.minV],
       kind,
-      row,
+      // Repacking can shift the column row of a stationary neighbor. Use
+      // its stable index for the page slot and its current row for reads.
+      row: editable ? entityIndex : row,
       u: columns?.u[row] ?? 0,
       v: columns?.v[row] ?? 0,
       z: columns?.baseZ[row] ?? 0,
@@ -502,7 +588,7 @@ export function createHighlights(
         true,
         role === 'focused' ? 'plan' : undefined,
       );
-      entry.contours.push(write(chunk, kind, row, 'plan', role, segments, origin));
+      entry.contours.push(write(target.id, chunk, kind, row, 'plan', role, segments, origin));
     }
     if (stepContours) {
       return;
@@ -529,10 +615,10 @@ export function createHighlights(
       let piece: Piece;
       if (previous) {
         piece = previous.piece;
-        piece.page.slots.set(piece.row, segments);
+        piece.segments = segments;
         dirty.add(piece.page);
       } else {
-        piece = write(chunk, kind, row, detail, role, segments, origin);
+        piece = write(target.id, chunk, kind, row, detail, role, segments, origin);
         entry.contours.push(piece);
       }
       entry.isoShapes.set(detail, { stage, height, flat, piece });
@@ -578,12 +664,12 @@ export function createHighlights(
     }
     if (segments.outline.length > 0) {
       entry.decorations.push(
-        write(chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
+        write(target.id, chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
       );
     }
     if (segments.contact.length > 0) {
       entry.decorations.push(
-        write(chunk, kind, row, mode, 'debugContact', segments.contact, origin),
+        write(target.id, chunk, kind, row, mode, 'debugContact', segments.contact, origin),
       );
     }
   }
@@ -599,16 +685,172 @@ export function createHighlights(
     }
   }
 
-  function releaseGround(entry: Entry): void {
-    if (!entry.ground) {
+  // A move can expose the whole owning field to a stationary pointer.
+  // Visit ground rows from the frustum, never all rows of that field.
+  function prepareDirect(
+    chunks: readonly number[],
+    camera: CameraView,
+    marginCss: number,
+    portTop: (address: RowAddress) => number,
+  ): void {
+    if (!direct || !byChunk || !targets?.size || disposed) {
       return;
     }
-    for (const contour of entry.ground.values()) {
-      if (--contour.owners === 0) {
-        backend.setChunk(contour.id, null);
+    const before = revision;
+    pass++;
+    const fields = byChunk.has(FIELD);
+    for (const index of chunks) {
+      const ids = byChunk.get(index);
+      if (ids) {
+        for (const id of ids) {
+          const target = targets.get(id)!;
+          // A tall neighbor can bring the chunk into view while this entire
+          // row stays hidden. A port can exceed the rounded column height.
+          const { bounds } = target;
+          let top = bounds.maxHeightZ;
+          if (
+            debug.ports &&
+            camera.mode === 'isometric' &&
+            target.storage === 'snapshot' &&
+            target.kind !== 'container'
+          ) {
+            top = Math.max(top, portTop(target.address!));
+          }
+          if (!intersects(camera, bounds, marginCss, top)) {
+            continue;
+          }
+          const entry = entries.get(id) ?? upsert(target);
+          entry.frame = pass;
+          if (!entry.contours.length) {
+            build(entry, target);
+            if (disposed || before !== revision) {
+              return;
+            }
+          }
+        }
+      }
+      if (!fields) {
+        continue;
+      }
+      const chunk = direct.chunks[index]!;
+      const fragments = chunk.ground.fragmentIndex;
+      check(
+        chunk.origin[0] !== undefined && isBufferAttached(typedArrayBuffer(fragments)),
+        'Invalid or detached snapshot chunk',
+      );
+      for (let row = 0, count = typedArrayLength(fragments); row < count; row++) {
+        const fragment = direct.fragments[fragments[row]!]!;
+        const target = targets.get(fragment.logicalContainerId);
+        if (!target) {
+          continue;
+        }
+        const entry = entries.get(target.id) ?? upsert(target);
+        entry.frame = pass;
+        const tiles = (entry.tiles ??= new Map<number, GroundTile>());
+        let tile = tiles.get(index);
+        if (!tile) {
+          tile = groundTile(groundBounds(direct.origin, chunk, fragment), fragment);
+          tiles.set(index, tile);
+        }
+        tile.frame = pass;
+        let visible = 0;
+        for (let i = 0; i < tile.edges.length; i++) {
+          const edge = tile.edges[i];
+          if (edge && intersectsGround(camera, edge, marginCss)) {
+            visible |= 1 << i;
+          }
+        }
+        if (visible === tile.visible) {
+          continue;
+        }
+        if (tile.piece) {
+          removePiece(tile.piece);
+          tile.piece = undefined;
+        }
+        if (visible) {
+          const segments: number[] = [];
+          appendFragmentPerimeter(segments, direct.origin, chunk, fragment, visible);
+          tile.piece = write(
+            entry.target.id,
+            index,
+            docked?.has(entry.target.id) ? 'wall' : 'ground',
+            row,
+            'container',
+            dominantRole(entry.target),
+            segments,
+            chunk.origin,
+          );
+        }
+        tile.visible = visible;
       }
     }
-    entry.ground.clear();
+    retireInvisible();
+    if (dirty.size) {
+      flush();
+    }
+  }
+
+  // Only materialized entries participate in a sweep. LOD appends mandatory,
+  // hover and debug layers in separate passes.
+  function retireInvisible(layer?: LodLayer): void {
+    const before = revision;
+    if (layer === 'debug') {
+      for (const entry of entries.values()) {
+        if (entry.decorations.length && entry.debugFrame !== debugPass) {
+          remove(entry.decorations);
+          if (!entry.contours.length && !entry.ground?.size && !entry.tiles?.size) {
+            entries.delete(entry.target.id);
+          }
+        }
+        if (disposed || before !== revision) {
+          return;
+        }
+      }
+      return;
+    }
+    for (const entry of entries.values()) {
+      if (layer && (layer === 'hover') !== (dominantRole(entry.target) === 'hovered')) {
+        continue;
+      }
+      if (entry.frame !== pass) {
+        if (layer && entry.decorations.length) {
+          releaseGround(entry);
+          remove(entry.contours);
+          entry.isoShapes.clear();
+          entry.sheetChunks?.clear();
+        } else {
+          evict(entry.target.id, entry);
+        }
+      } else if (entry.tiles || entry.ground) {
+        releaseGround(entry, pass);
+      }
+      if (disposed || before !== revision) {
+        return;
+      }
+    }
+  }
+
+  function releaseGround(entry: Entry, keep?: number): void {
+    if (entry.tiles) {
+      for (const [index, tile] of entry.tiles) {
+        if (tile.frame !== keep) {
+          if (tile.piece) {
+            removePiece(tile.piece);
+          }
+          entry.tiles.delete(index);
+        }
+      }
+    }
+    if (entry.ground) {
+      for (const [piece, contour] of entry.ground) {
+        if (keep === undefined || contour.frame !== keep) {
+          entry.ground.delete(piece);
+          if (--contour.owners === 0) {
+            backend.setChunk(contour.id, null);
+          }
+        }
+      }
+    }
   }
 
   function sourceOf(target: HighlightTarget) {
@@ -619,9 +861,13 @@ export function createHighlights(
 
   function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
-    if (entry && dominantRole(entry.target) === dominantRole(target)) {
+    if (entry && editable && moved(entry.target, target)) {
+      remove(entry.decorations);
+      entry.debugRows = undefined;
+      forgetEstimate(target.id);
+    } else if (entry && dominantRole(entry.target) === dominantRole(target)) {
       // Keep an in-progress direct build live when only a secondary role changes.
-      if (lod) {
+      if (targets) {
         entry.target = target;
       }
       return entry;
@@ -643,7 +889,6 @@ export function createHighlights(
         isoShapes: new Map(),
       };
       entries.set(target.id, entry);
-      forgetEstimate(target.id);
     }
     return entry;
   }
@@ -704,6 +949,7 @@ export function createHighlights(
           if (segments.length > 0) {
             entry.contours.push(
               write(
+                target.id,
                 piece.chunk,
                 docked?.has(target.id) ? 'wall' : 'ground',
                 piece.row,
@@ -721,16 +967,67 @@ export function createHighlights(
     }
   }
 
+  function owner(target: HighlightTarget): number {
+    return target.storage === 'snapshot' && target.kind !== 'container'
+      ? target.address!.chunk
+      : FIELD;
+  }
+
+  // Keep descriptors indexed by their current chunk. Return whether this
+  // target belongs in the current batch of materialized contours.
+  function setTarget(id: string, next?: HighlightTarget): boolean {
+    if (!targets) {
+      return true;
+    }
+    const entry = entries.get(id);
+    let active = !!entry;
+    if (byChunk) {
+      const old = targets.get(id);
+      const from = old && owner(old);
+      const to = next && owner(next);
+      if (from !== to) {
+        if (from !== undefined) {
+          const ids = byChunk.get(from)!;
+          ids.delete(id);
+          if (!ids.size) {
+            byChunk.delete(from);
+          }
+        }
+        if (to !== undefined) {
+          let ids = byChunk.get(to);
+          if (!ids) {
+            byChunk.set(to, (ids = new Set()));
+          }
+          ids.add(id);
+          // Admission belongs to the next row visibility check. Another
+          // selection may already own pages in this chunk.
+          active = false;
+          if (entry) {
+            evict(id, entry);
+          }
+        }
+      }
+    }
+    if (next) {
+      targets.set(id, next);
+    } else {
+      targets.delete(id);
+    }
+    return active;
+  }
+
   // Distinct wrapper IDs may all be selected. Draw their coincident
   // perimeter once, retaining focus dashes and hidden selection state.
   const wrappers = new Map<string, HighlightTarget>();
-  function coalesce(changes: readonly (HighlightTarget | string)[]) {
+  function coalesce(
+    changes: readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget>,
+  ): readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget> {
     if (!docked?.size) {
       return changes;
     }
     const groups = new Set<readonly string[]>();
     const result: (HighlightTarget | string)[] = [];
-    for (const change of changes) {
+    for (const change of isHighlightMap(changes) ? changes.values() : changes) {
       const id = typeof change === 'string' ? change : change.id;
       const group = docked.get(id);
       if (group) {
@@ -764,29 +1061,31 @@ export function createHighlights(
     return result;
   }
 
-  function apply(input: readonly (HighlightTarget | string)[]): void {
+  function apply(
+    input: readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget>,
+  ): void {
     const changes = coalesce(input);
     revision++;
     const prior = previous;
     previous = undefined;
     // Register the whole batch before a geometry getter can change the selection.
-    for (const change of changes) {
+    for (const change of isHighlightMap(changes) ? changes.values() : changes) {
       if (disposed) {
         return;
       }
       if (typeof change === 'string') {
         drop(change);
-      } else {
-        targets?.set(change.id, change);
-        if (!lod || entries.has(change.id)) {
-          upsert(change);
-        } else if (retained && prior?.entries.size) {
-          inherit(change, prior);
-        }
+      } else if (setTarget(change.id, change)) {
+        upsert(change);
+      } else if (retained && prior?.entries.size) {
+        inherit(change, prior);
+      } else if (editable && lod) {
+        // Pricing can precede materialization, even for an offscreen row.
+        forgetEstimate(change.id);
       }
     }
-    if (!lod) {
-      for (const target of changes) {
+    if (!lod && entries.size) {
+      for (const target of isHighlightMap(changes) ? changes.values() : changes) {
         if (typeof target === 'string') {
           continue;
         }
@@ -805,7 +1104,7 @@ export function createHighlights(
   }
 
   function drop(id: string): void {
-    targets?.delete(id);
+    setTarget(id);
     forgetEstimate(id);
     const entry = entries.get(id);
     if (entry) {
@@ -829,7 +1128,7 @@ export function createHighlights(
     }
     const piece = entries.get(id)?.isoShapes.get(detail)?.piece;
     if (piece) {
-      return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
+      return piece.segments.length / SEGMENT_STRIDE;
     }
     const costs = estimates[detail];
     let count = costs.get(id);
@@ -884,17 +1183,17 @@ export function createHighlights(
     if (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered')) {
       return offset;
     }
-    const entry = entries.get(target.id) ?? upsert(target);
     if (target.kind === 'container') {
       if (layer === 'debug') {
         return offset;
       }
       // Ground pages have their own anchors, even in a package that has
       // no object rows. Retain the contour by the resident page identity.
+      const before = revision;
       const fragment =
         target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
       const visible = visibleGround(fragment);
-      if (!liveEntry(target.id, entry, target)) {
+      if (disposed || revision !== before || (targets && targets.get(target.id) !== target)) {
         return offset;
       }
       if (layer === 'hover') {
@@ -905,7 +1204,11 @@ export function createHighlights(
           }
         }
       }
-      const pages = (entry.ground ??= new Map<GroundContour, RetainedContour>());
+      const entry = entries.get(target.id) ?? upsert(target);
+      if (editable) {
+        entry.frame = pass;
+      }
+      const pages = (entry.ground ??= new Map<GroundContour, GroundOverlay>());
       for (const piece of visible) {
         const { originU, originV, perimeter } = piece;
         if (!perimeter) {
@@ -939,14 +1242,42 @@ export function createHighlights(
           contour = { id, owners: 1 };
           pages.set(piece, contour);
         }
+        if (editable) {
+          contour.frame = pass;
+        }
         out[offset++] = contour.id;
       }
       return offset;
     }
     let variant: Variant = mode;
+    let entry: Entry;
     if (layer === 'debug') {
-      if (entry.debugRows === 0) {
+      const existing = entries.get(target.id);
+      if (existing?.debugRows === 0) {
         return offset;
+      }
+      let rows: number | undefined;
+      if (!existing) {
+        const activeDebug = debug;
+        const beforeDebug = debugRevision;
+        const before = revision;
+        rows = gridDebugRows(placement(target), field.contact.radiusWorld, activeDebug);
+        if (
+          rows === 0 ||
+          disposed ||
+          revision !== before ||
+          debugRevision !== beforeDebug ||
+          (targets && targets.get(target.id) !== target)
+        ) {
+          return offset;
+        }
+      }
+      entry = existing ?? entries.get(target.id) ?? upsert(target);
+      if (rows !== undefined) {
+        entry.debugRows = rows;
+      }
+      if (editable) {
+        entry.debugFrame = debugPass;
       }
       writeDebug(entry, mode);
     } else {
@@ -967,10 +1298,15 @@ export function createHighlights(
       if (
         layer === 'hover' &&
         (contourCost(target.id, variant) > remaining ||
+          disposed ||
           revision !== costBefore ||
-          !liveEntry(target.id, entry, target))
+          (targets && targets.get(target.id) !== target))
       ) {
         return offset;
+      }
+      entry = entries.get(target.id) ?? upsert(target);
+      if (editable) {
+        entry.frame = pass;
       }
       if (!entry.contours.length || (variant !== 'plan' && !entry.isoShapes.has(variant))) {
         updateObject(entry, target, variant);
@@ -1037,13 +1373,15 @@ export function createHighlights(
   return {
     retained,
     ...(docked ? { docked } : {}),
-    sync(incoming: readonly HighlightTarget[]): void {
+    sync(incoming: readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget>): void {
       if (disposed) {
         return;
       }
       const active = targets ?? entries;
       if (active.size) {
-        const next = new Set(incoming.map((target) => target.id));
+        const next = isHighlightMap(incoming)
+          ? incoming
+          : new Set(incoming.map((target) => target.id));
         for (const id of active.keys()) {
           if (!next.has(id)) {
             drop(id);
@@ -1121,6 +1459,7 @@ export function createHighlights(
       }
       flush();
     },
+    prepareDirect,
     prepareSheet(chunks) {
       // A diagram has one fragment. Build its outline on first sight
       // of each cell while the sheet has an interaction role.
@@ -1139,7 +1478,9 @@ export function createHighlights(
         const segments: number[] = [];
         appendFragmentPerimeter(segments, direct.origin, chunk, sheet);
         if (segments.length) {
-          entry.contours.push(write(index, 'ground', 0, 'container', role, segments, chunk.origin));
+          entry.contours.push(
+            write(entry.target.id, index, 'ground', 0, 'container', role, segments, chunk.origin),
+          );
         }
       }
       if (dirty.size) {
@@ -1178,11 +1519,23 @@ export function createHighlights(
       const start = offset;
       const before = revision;
       const beforeDebug = debugRevision;
+      if (editable) {
+        if (layer === 'debug') {
+          debugPass++;
+        } else {
+          pass++;
+        }
+      }
+      let visited = false;
       if (!disposed && remaining > 0) {
-        const fits =
-          layer !== 'debug' ||
-          ((debug.ports || debug.footprint || debug.origin) &&
-            visitLod(view, mode, visibleGround, layer, undefined, 0) <= remaining);
+        let fits = true;
+        if (layer === 'debug') {
+          const needed =
+            debug.ports || debug.footprint || debug.origin
+              ? visitLod(view, mode, visibleGround, layer, undefined, 0)
+              : 0;
+          fits = needed > 0 && needed <= remaining;
+        }
         if (
           fits &&
           !disposed &&
@@ -1190,15 +1543,25 @@ export function createHighlights(
           (layer !== 'debug' || beforeDebug === debugRevision)
         ) {
           offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
-          if (
-            !disposed &&
-            revision === before &&
-            (layer !== 'debug' || debugRevision === beforeDebug) &&
-            dirty.size
-          ) {
-            flush();
-          }
+          visited = true;
         }
+      }
+      if (
+        editable &&
+        !disposed &&
+        before === revision &&
+        (layer !== 'debug' || beforeDebug === debugRevision)
+      ) {
+        retireInvisible(layer);
+      }
+      if (
+        (visited || editable) &&
+        !disposed &&
+        revision === before &&
+        (layer !== 'debug' || debugRevision === beforeDebug) &&
+        dirty.size
+      ) {
+        flush();
       }
       // A later getter can also release pages already appended for earlier targets.
       if (disposed || before !== revision || (layer === 'debug' && beforeDebug !== debugRevision)) {
@@ -1219,6 +1582,7 @@ export function createHighlights(
         drop(id);
       }
       targets?.clear();
+      byChunk?.clear();
       wrappers.clear();
       estimates.coarse.clear();
       estimates.full.clear();

@@ -262,6 +262,7 @@ async function runSimulatedFrames(
   });
   const engine: Engine = {
     pyramid: null,
+    placement: null,
     specimens: [],
     highlightedEdgeId: null,
     setEdgeHighlight: vi.fn(),
@@ -296,6 +297,7 @@ async function runSimulatedFrames(
       count = scene.nodes.length + scene.landmarks.length;
       uploads++;
       invalidate();
+      return null;
     },
     setPreviews: vi.fn(),
     setDebug: vi.fn(),

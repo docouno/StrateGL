@@ -19,15 +19,18 @@ import {
   isResident,
   logicalParentId,
   patchHighlights,
+  PlacementHighlights,
   registerControllerIndex,
   requireTarget,
   resolveVisibleFocus,
   restagePyramidHighlights,
   sameArray,
-  sameHighlights,
+  sameHighlightState,
+  sourceAddress,
   targetFor,
   type HighlightPatch,
   type HighlightState,
+  type InteractionMove,
   type SelectionDelta,
   type TargetIndex,
   type TargetView,
@@ -204,7 +207,8 @@ export interface ActiveController extends BaseController {
 }
 
 // A string removes that target. Null requests a rebuild after a wholesale change.
-type HighlightListener = (changes: readonly (HighlightTarget | string)[] | null) => void;
+type HighlightUpdate = readonly (HighlightTarget | string)[] | null;
+type HighlightListener = (changes: HighlightUpdate) => void;
 type InputCommands = Pick<
   ActiveController,
   | 'getTarget'
@@ -224,10 +228,19 @@ interface ControllerObservers {
   readonly hover: HoverInput;
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<AccessibilityListener>;
+  highlightTargets(): readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget>;
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
+  awaitingScene(): boolean;
+  isSelected(id: string): boolean;
 }
 const observers = /* @__PURE__ */ new WeakMap<BaseController, ControllerObservers>();
+
+export function getHighlightTargets(
+  controller: BaseController,
+): readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget> {
+  return observers.get(controller)!.highlightTargets();
+}
 
 export function getNativeInput(controller: BaseController): Pick<ControllerObservers, 'hover'> {
   return observers.get(controller)!;
@@ -248,6 +261,14 @@ export function acceptsKeyboardInput(controller: BaseController): boolean {
 
 export function awaitingFocus(controller: BaseController): boolean {
   return observers.get(controller)?.awaitingFocus() ?? false;
+}
+
+export function awaitingScene(controller: BaseController): boolean {
+  return observers.get(controller)?.awaitingScene() ?? false;
+}
+
+export function isControllerSelected(controller: BaseController, id: string): boolean | undefined {
+  return observers.get(controller)?.isSelected(id);
 }
 
 type AccessibilityListener = (clear?: boolean) => void;
@@ -378,6 +399,23 @@ function selectId(
   return mintSelection(next);
 }
 
+// A superseded scene can carry commands into the next one. Only an ordered
+// subset of the previous selection can be explained by removals alone.
+function sceneSelectionMode(previous: readonly string[], next: readonly string[]): SelectionMode {
+  if (next.length >= previous.length) {
+    return 'replace';
+  }
+  let start = 0;
+  for (const id of next) {
+    const at = previous.indexOf(id, start);
+    if (at === -1) {
+      return 'replace';
+    }
+    start = at + 1;
+  }
+  return 'remove';
+}
+
 function knownId(index: TargetIndex, id: string | null): string | null {
   return id !== null && index.slots.has(id) ? id : null;
 }
@@ -470,10 +508,20 @@ export interface InteractionPresentation {
   reset(waitForFrame: boolean, restoreHover?: boolean): void;
   /** Invalidate an installation synchronously, including any queued user events. */
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
-  /** Publish the validated index now. The owner flushes observers after binding its pages. */
-  setScene(targets: TargetIndex): void;
+  /** Bind the new index now, or keep it when only visibility changes. */
+  bindScene(targets: TargetIndex | undefined, rejectInitial?: () => void): void;
+  /** A replacement can reuse both the current catalog and its upload. */
+  supersedeScene(): void;
+  /** Stage the bound catalog's contours without calling host formatters. */
+  flushHighlights(): void;
+  /** Notify observers once the renderer accepts the replacement. */
+  publishScene(this: void): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
   stage(targets: TargetIndex): readonly HighlightTarget[];
+  /** Stage address changes before publishing the replacement object rows. */
+  prepareMove(edit: InteractionMove): () => HighlightUpdate;
+  /** Recover just the roles touched in an abandoned frame of an editable scene. */
+  restoreHighlights(changes: readonly (HighlightTarget | string)[]): HighlightUpdate;
   discard(): void;
   prepare(
     view: TargetView | undefined,
@@ -553,6 +601,8 @@ export function validateInteractionOptions(
   };
 }
 
+export type HoverSettle = 'always' | 'sync' | 'propose' | 'ack' | 'frame' | 'frame-propose';
+
 export function createInteractionControllerWithLifetime(
   {
     interaction: options = {},
@@ -569,7 +619,7 @@ export function createInteractionControllerWithLifetime(
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
-  recordHover?: (id: string | null | undefined) => void,
+  recordHover?: (id: string | null | undefined, settle?: HoverSettle, hidden?: boolean) => void,
   hasPresentation = () => true,
 ): {
   controller: ActiveController;
@@ -651,8 +701,10 @@ export function createInteractionControllerWithLifetime(
   if (!hoverControlled && hoveredId !== null) {
     check(index.slots.has(hoveredId), 'Unknown interaction target');
   }
-  let hoveredTarget = onHoverChange === undefined ? null : targetFor(index, hoveredId);
+  let hoveredTarget = onHoverChange === undefined ? null : hostTarget(index, hoveredId);
   let focusedTarget: InteractionTarget | null = null;
+  // Events follow accepted geometry. Accessibility follows the displayed revision.
+  let placementRevision = 0;
   let highlightState: HighlightState = buildHighlights(index, selection, hoveredId, focusedId);
   let highlightRevision = 0;
 
@@ -661,12 +713,23 @@ export function createInteractionControllerWithLifetime(
   const accessibilityListeners = new Set<AccessibilityListener>();
   const pendingReleases: Array<() => void> = [];
   const eventQueue: Array<() => void> = [];
-  let pendingHoverProposal: HoverChangeEvent | undefined;
+  let eventHead = 0;
+  // Synchronous commands see the current catalog. Keep the last published
+  // state through upload and formatting, up to the first host notification.
+  let pendingScene:
+    | {
+        notify: () => void;
+        waiting: boolean;
+        rejectInitial: (() => void) | undefined;
+      }
+    | undefined;
+  let hoverProposal: HoverChangeEvent | undefined;
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
-  let refreshingAccessibility = false;
-  let highlightChanges: readonly (HighlightTarget | string)[] | null | undefined;
+  let refreshingAccessibilityDepth = 0;
+  let skippedAccessibility: Map<AccessibilityListener, number> | undefined;
+  let highlightChanges: HighlightUpdate | undefined;
   let drainFailed = false;
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
@@ -696,13 +759,25 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function awaitingPlacement(): boolean {
+    return index.storage === 'snapshot' && index.previousPlacement !== undefined;
+  }
+
+  function hostTarget(
+    next: TargetIndex,
+    id: string | null,
+    view = next.view,
+  ): InteractionTarget | null {
+    return sourceAddress(next, targetFor(next, id, view));
+  }
+
   function hoverTargetFor(
     next: TargetIndex,
     id: string | null,
     view = next.view,
   ): InteractionTarget | null {
     return onHoverChange && (next !== index || id !== hoveredId || (pyramid && view !== index.view))
-      ? targetFor(next, id, view)
+      ? hostTarget(next, id, view)
       : hoveredTarget;
   }
 
@@ -712,32 +787,69 @@ export function createInteractionControllerWithLifetime(
     view = next.view,
   ): InteractionTarget | null {
     return onFocusChange && (next !== index || id !== focusedId || (pyramid && view !== index.view))
-      ? targetFor(next, id, view)
+      ? hostTarget(next, id, view)
       : focusedTarget;
   }
 
-  function enqueue<Event>(
+  type UserEvent =
+    SelectionChangeEvent | HoverChangeEvent | FocusChangeEvent | BackgroundClickEvent;
+
+  function resetEvents(): void {
+    generation++;
+    // Each event borrows its target index. Drop obsolete catalogs now,
+    // even inside a listener or while waiting for WebGL to recover.
+    eventQueue.length = 0;
+    eventHead = 0;
+    if (hoverProposal) {
+      hoverProposal = undefined;
+      recordHover?.(undefined);
+    }
+  }
+
+  // A subscriber can move a node between queuing a change and delivering it.
+  // Keep the original transition and resolve only the destination in the new rows.
+  function afterPlacement<Event extends UserEvent>(event: Event): Event {
+    if ('target' in event) {
+      return event.target?.kind === 'node'
+        ? { ...event, target: hostTarget(index, event.target.id) }
+        : event;
+    }
+    return 'next' in event && event.next?.kind === 'node'
+      ? { ...event, next: hostTarget(index, event.next.id) }
+      : event;
+  }
+
+  function enqueue<Event extends UserEvent>(
     callback: (event: Event) => void,
     event: Event,
     requiresPresentation = false,
-    onStale?: (event: Event) => void,
+    onStale?: (event: Event, moved: boolean) => void,
   ): void {
     const targetIndex = index;
-    const scene = generation;
+    const placement = placementRevision;
     eventQueue.push(() => {
-      if (scene !== generation || targetIndex !== index) {
+      // A context query can replace the scene after this event has left
+      // the queue. Only the original installation can deliver or recover it.
+      const owner = generation;
+      const current = !requiresPresentation || (targetIndex === index && isHitCurrent());
+      if (targetIndex !== index || !isCurrent(owner)) {
         return;
       }
-      if (requiresPresentation && !isHitCurrent()) {
-        onStale?.(event);
+      const moved = placement !== placementRevision;
+      if (requiresPresentation && (!current || moved)) {
+        onStale?.(event, moved);
       } else {
-        callback(event);
+        callback(moved ? afterPlacement(event) : event);
       }
     });
   }
 
-  function runDrained(fn: () => void): void {
-    if (!isLive()) {
+  function rejectScene(): void {
+    pendingScene?.rejectInitial?.();
+  }
+
+  function runDrained(fn: () => void, onError?: () => void): void {
+    if (pendingScene?.waiting || !isLive()) {
       return;
     }
     try {
@@ -746,6 +858,11 @@ export function createInteractionControllerWithLifetime(
       if (!drainFailed) {
         drainFailed = true;
         drainError = error;
+        try {
+          onError?.();
+        } catch {
+          // Keep the original description error.
+        }
       }
     }
   }
@@ -758,36 +875,110 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
-  // A GPU failure may withdraw the new scene before its queued events
-  // are delivered. Report removal from the last state seen by the host.
-  let pendingSceneChanges: (() => void) | undefined;
+  function flushHighlights(): void {
+    if (highlightChanges !== undefined) {
+      const changes = highlightChanges;
+      highlightChanges = undefined;
+      for (const listener of overlayListeners) {
+        listener(changes);
+      }
+    }
+  }
+
+  function isWaitingScene(): boolean {
+    return Boolean(pendingScene?.waiting);
+  }
+
+  function skippedInWaiting(refresh: AccessibilityListener): boolean {
+    return skippedAccessibility?.get(refresh) === revision;
+  }
 
   function drain(): void {
-    pendingSceneChanges = undefined;
+    let waitingFailed = false;
+    let waitingError: unknown;
+    if (pendingScene?.waiting) {
+      // Include contours in the upload that owns this catalog. Commands
+      // can also arrive from the upload itself, before the final GL check.
+      if (!isLive()) {
+        return;
+      }
+      flushHighlights();
+      if (!isLive()) {
+        return;
+      }
+      if (isWaitingScene()) {
+        if (!dirtySubscribe || !accessibilityListeners.size) {
+          return;
+        }
+        const wasDraining = draining;
+        draining = true;
+        refreshingAccessibilityDepth++;
+        const runWaiting = (refresh: AccessibilityListener): void => {
+          try {
+            refresh();
+          } catch (error) {
+            if (!isWaitingScene()) {
+              (skippedAccessibility ??= new Map()).set(refresh, revision);
+            }
+            if (!waitingFailed) {
+              waitingFailed = true;
+              waitingError = error;
+              try {
+                rejectScene();
+              } catch {
+                // Keep the original description error.
+              }
+            }
+          }
+        };
+        try {
+          if (accessibilityListeners.size === 1) {
+            runWaiting(accessibilityListeners.values().next().value!);
+          } else if (accessibilityListeners.size > 1) {
+            for (const refresh of [...accessibilityListeners]) {
+              if (!isLive() || !isWaitingScene()) {
+                break;
+              }
+              if (accessibilityListeners.has(refresh)) {
+                runWaiting(refresh);
+              }
+            }
+          }
+        } finally {
+          refreshingAccessibilityDepth--;
+          draining = wasDraining;
+        }
+        if (wasDraining || pendingScene?.waiting || !isLive()) {
+          if (!wasDraining) {
+            skippedAccessibility = undefined;
+          }
+          if (waitingFailed) {
+            throw waitingError;
+          }
+          return;
+        }
+      }
+    }
     if (draining) {
       return;
     }
     draining = true;
-    drainFailed = false;
-    drainError = undefined;
-    let head = 0;
+    drainFailed = waitingFailed;
+    drainError = waitingError;
     let recoveryPasses = 0;
     try {
       // System observers see reentrant commits before the next queued user event.
       // After an exception, drop remaining user callbacks but flush committed state to
       // invalidate and subscribers (bounded against oscillating throwing listeners).
       while (
+        !pendingScene?.waiting &&
         isLive() &&
-        ((!drainFailed && head < eventQueue.length) ||
+        ((!drainFailed && eventHead < eventQueue.length) ||
           ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
             (!drainFailed || recoveryPasses++ < 8)))
       ) {
         if (highlightChanges !== undefined) {
-          const changes = highlightChanges;
-          highlightChanges = undefined;
-          for (const listener of overlayListeners) {
-            runDrained(() => listener(changes));
-          }
+          runDrained(flushHighlights);
         } else if (dirtyInvalidate) {
           dirtyInvalidate = false;
           if (invalidate !== undefined) {
@@ -795,21 +986,47 @@ export function createInteractionControllerWithLifetime(
           }
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
-          refreshingAccessibility = true;
-          for (const refresh of accessibilityListeners) {
-            runDrained(refresh);
+          const skipped = skippedAccessibility;
+          skippedAccessibility = undefined;
+          refreshingAccessibilityDepth++;
+          try {
+            if (accessibilityListeners.size === 1) {
+              const refresh = accessibilityListeners.values().next().value!;
+              if (skipped?.get(refresh) !== revision) {
+                runDrained(refresh, rejectScene);
+              }
+            } else if (accessibilityListeners.size > 1) {
+              for (const refresh of [...accessibilityListeners]) {
+                if (
+                  !accessibilityListeners.has(refresh) ||
+                  skipped?.get(refresh) === revision ||
+                  skippedInWaiting(refresh)
+                ) {
+                  continue;
+                }
+                runDrained(refresh, rejectScene);
+              }
+            }
+          } finally {
+            refreshingAccessibilityDepth--;
           }
-          refreshingAccessibility = false;
           releasePublished();
           // A description or announcement can commit a newer state. Finish
           // publishing its highlights and ARIA tree before notifying the host.
-          if (dirtySubscribe) {
+          if (dirtySubscribe || pendingScene?.waiting) {
+            dirtySubscribe = true;
             continue;
           }
+          // Subscriber exceptions cannot undo an accepted installation.
+          pendingScene = undefined;
           if (listeners.size === 1) {
             runDrained(listeners.values().next().value!.listener!);
           } else if (listeners.size > 1) {
             for (const entry of [...listeners]) {
+              if (isWaitingScene()) {
+                dirtySubscribe = true;
+                break;
+              }
               if (listeners.has(entry)) {
                 runDrained(entry.listener!);
                 // A host listener can also change the active descendant.
@@ -821,21 +1038,33 @@ export function createInteractionControllerWithLifetime(
             }
           }
         } else {
-          runDrained(eventQueue[head++]!);
+          pendingScene = undefined;
+          runDrained(eventQueue[eventHead++]!);
         }
       }
       if (drainFailed) {
-        if (pendingHoverProposal) {
+        if (hoverProposal) {
           recordHover?.(undefined);
         }
         throw drainError;
       }
     } finally {
-      eventQueue.length = 0;
-      pendingHoverProposal = undefined;
-      dirtyInvalidate = false;
-      dirtySubscribe = false;
-      highlightChanges = undefined;
+      // A subscriber can replace the scene inside a draw or upload. Resume
+      // undelivered changes when the renderer releases those bindings.
+      if (pendingScene?.waiting && !drainFailed) {
+        eventQueue.splice(0, eventHead);
+      } else {
+        eventQueue.length = 0;
+        hoverProposal = undefined;
+      }
+      eventHead = 0;
+      if (!pendingScene?.waiting) {
+        pendingScene = undefined;
+        dirtyInvalidate = false;
+        dirtySubscribe = false;
+        highlightChanges = undefined;
+      }
+      skippedAccessibility = undefined;
       drainFailed = false;
       drainError = undefined;
       draining = false;
@@ -866,11 +1095,11 @@ export function createInteractionControllerWithLifetime(
       checkHover?: boolean;
     } = {},
   ): boolean {
-    if (native && hit && !isHitCurrent()) {
-      return false;
-    }
     const owner = generation;
     const before = readRevision(checkHover);
+    if (native && hit && (!isHitCurrent() || !isCurrent(owner, before, checkHover))) {
+      return false;
+    }
     const sceneChanged = nextIndex !== index;
     const selectionChanged = knownDelta !== undefined || !sameArray(selection, nextSelection);
     const hoverChanged = hoveredId !== nextHover;
@@ -916,7 +1145,7 @@ export function createInteractionControllerWithLifetime(
       nextHighlightState = frame.patch
         ? applyHighlightPatch(staged.highlights, frame.patch)
         : staged.highlights;
-      highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
+      highlightsChanged = !sameHighlightState(highlightState, nextHighlightState);
     } else if (frame) {
       highlightPatch = frame.patch;
       highlightsChanged = highlightPatch !== null;
@@ -934,7 +1163,7 @@ export function createInteractionControllerWithLifetime(
       highlightsChanged = highlightPatch !== null;
     } else {
       nextHighlightState = buildHighlights(nextIndex, nextSelection, nextDisplayedHover, nextFocus);
-      highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
+      highlightsChanged = !sameHighlightState(highlightState, nextHighlightState);
     }
 
     const nextHoveredTarget = frame ? frame.hoverTarget : hoverTargetFor(nextIndex, nextHover);
@@ -949,6 +1178,16 @@ export function createInteractionControllerWithLifetime(
 
     revision++;
     index = nextIndex;
+    if (sceneChanged) {
+      placementRevision = 0;
+      // Even identical descriptors can refer to a different set of borrowed buffers.
+      if (
+        nextHighlightState instanceof PlacementHighlights ||
+        highlightState instanceof PlacementHighlights
+      ) {
+        highlightState = nextHighlightState!;
+      }
+    }
     if (selectionChanged) {
       selection = nextSelection;
     }
@@ -986,7 +1225,15 @@ export function createInteractionControllerWithLifetime(
       }
     }
     if (!frame && overlayListeners.size && (highlightsChanged || sceneChanged)) {
-      highlightChanges = highlightChanges === undefined ? (highlightPatch?.changes ?? null) : null;
+      const changes = highlightPatch?.changes ?? null;
+      if (highlightChanges === undefined) {
+        highlightChanges = changes;
+      } else {
+        highlightChanges =
+          highlightChanges && changes && highlightState instanceof PlacementHighlights
+            ? highlightState.restore(highlightChanges.concat(changes))
+            : null;
+      }
     }
     dirtySubscribe = true;
     if (membershipChanged) {
@@ -1021,15 +1268,15 @@ export function createInteractionControllerWithLifetime(
     source: InteractionSource,
     hit: PickResult | null,
   ): boolean {
-    if (native && hit && !isHitCurrent()) {
-      return false;
-    }
     const owner = generation;
     const before = readRevision(false);
+    if (native && hit && (!isHitCurrent() || !isCurrent(owner, before, false))) {
+      return false;
+    }
     const previous = selection;
     const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
     const notify = next !== previous && onSelectionChange;
-    const target = notify ? targetFor(index, id) : null;
+    const target = notify ? hostTarget(index, id) : null;
     if (!isCurrent(owner, before, false)) {
       return false;
     }
@@ -1049,7 +1296,15 @@ export function createInteractionControllerWithLifetime(
     if (notify) {
       enqueue(
         notify,
-        { ...(installation ? { installation } : {}), previous, next, target, hit, mode, source },
+        {
+          ...(installation ? { installation } : {}),
+          previous,
+          next,
+          target,
+          hit: sourceAddress(index, hit),
+          mode,
+          source,
+        },
         hit !== null,
         recoverSelection,
       );
@@ -1060,43 +1315,52 @@ export function createInteractionControllerWithLifetime(
     return true;
   }
 
-  function recoverSelection(event: SelectionChangeEvent): void {
+  function recoverSelection(event: SelectionChangeEvent, moved: boolean): void {
     if (!selectionControlled && selection === event.next) {
-      onSelectionChange?.({ ...event, hit: null, source: 'scene' });
+      onSelectionChange?.({
+        ...(moved ? afterPlacement(event) : event),
+        hit: null,
+        source: 'scene',
+      });
     }
   }
 
-  function recoverHover(event: HoverChangeEvent): void {
+  function recoverHover(event: HoverChangeEvent, moved: boolean): void {
     if (hoverControlled) {
-      if (pendingHoverProposal === event) {
-        pendingHoverProposal = undefined;
+      if (hoverProposal === event) {
+        hoverProposal = undefined;
         recordHover?.(undefined);
       }
-    } else if (hoveredTarget === event.next) {
-      // The logical change was already committed. Its hit belonged to the
-      // presentation invalidated by an earlier observer.
-      onHoverChange?.({ ...event, hit: null, source: 'scene' });
+    } else if (
+      hoveredTarget === event.next ||
+      // Placement updates the bounds while retaining this exact address object.
+      // Leaving and returning to the same ID creates a different address.
+      (moved &&
+        hoveredTarget?.kind === 'node' &&
+        event.next?.kind === 'node' &&
+        hoveredTarget.address === event.next.address)
+    ) {
+      onHoverChange?.({ ...event, next: hoveredTarget, hit: null, source: 'scene' });
     }
   }
 
-  function deliverHoverProposal(event: HoverChangeEvent): void {
-    if (pendingHoverProposal === event) {
-      pendingHoverProposal = undefined;
-      onHoverChange?.(event);
+  function enqueueHover(event: HoverChangeEvent, recorded = false): void {
+    let deliver = onHoverChange!;
+    if (hoverControlled) {
+      const replaces = replacesHoverProposal(event.source);
+      if (replaces || recorded) {
+        hoverProposal = event;
+        deliver = (current) => {
+          if (hoverProposal === event) {
+            hoverProposal = undefined;
+            onHoverChange?.(current);
+          } else if (!replaces) {
+            onHoverChange?.(current);
+          }
+        };
+      }
     }
-  }
-
-  function enqueueHover(event: HoverChangeEvent): void {
-    const proposal = hoverControlled && replacesHoverProposal(event.source);
-    if (proposal) {
-      pendingHoverProposal = event;
-    }
-    enqueue(
-      proposal ? deliverHoverProposal : onHoverChange!,
-      event,
-      event.hit !== null,
-      recoverHover,
-    );
+    enqueue(deliver, event, event.hit !== null, recoverHover);
   }
 
   function retryNativeHover(native: boolean, owner: number, intentRevision: number): void {
@@ -1122,10 +1386,10 @@ export function createInteractionControllerWithLifetime(
     let next: InteractionTarget | null = null;
     let applied = true;
     if (changed && hoverControlled && onHoverChange) {
-      if (native && hit && !isHitCurrent()) {
+      if (native && hit && (!isHitCurrent() || !isCurrent(owner, before))) {
         applied = false;
       } else {
-        next = targetFor(index, nextId);
+        next = hostTarget(index, nextId);
         if (!isCurrent(owner, before)) {
           applied = false;
         }
@@ -1146,19 +1410,38 @@ export function createInteractionControllerWithLifetime(
     if (!native) {
       hoverInput.revision++;
     }
-    if (hoverInput.pending || pendingHoverProposal || replacesHoverProposal(source)) {
-      pendingHoverProposal = undefined;
-      recordHover?.(suppressed && !hit ? undefined : nextId);
+    const shouldRecord = hoverInput.pending || hoverProposal || replacesHoverProposal(source);
+    let recordedEvent = false;
+    if (shouldRecord) {
+      hoverProposal = undefined;
+      const recorded = suppressed && !hit ? undefined : nextId;
+      recordedEvent = recorded !== undefined;
+      if (!native && recorded !== undefined) {
+        recordHover?.(recorded, 'always');
+      } else if (
+        native &&
+        changed &&
+        hoverControlled &&
+        onHoverChange !== undefined &&
+        recorded !== undefined
+      ) {
+        recordHover?.(recorded, 'propose');
+      } else {
+        recordHover?.(recorded);
+      }
     }
     if (changed && onHoverChange !== undefined) {
-      enqueueHover({
-        ...(installation ? { installation } : {}),
-        previousId,
-        previous,
-        next,
-        hit,
-        source,
-      });
+      enqueueHover(
+        {
+          ...(installation ? { installation } : {}),
+          previousId,
+          previous,
+          next,
+          hit: sourceAddress(index, hit),
+          source,
+        },
+        recordedEvent,
+      );
     }
     if (changed || refreshHover) {
       drain();
@@ -1210,8 +1493,8 @@ export function createInteractionControllerWithLifetime(
       }
       if (
         !selectionControlled &&
-        previousSelection !== selection &&
-        onSelectionChange !== undefined
+        onSelectionChange !== undefined &&
+        !sameArray(previousSelection, selection)
       ) {
         enqueue(onSelectionChange, {
           ...(currentInstallation ? { installation: currentInstallation } : {}),
@@ -1219,7 +1502,7 @@ export function createInteractionControllerWithLifetime(
           next: selection,
           target: null,
           hit: null,
-          mode: 'remove',
+          mode: sceneSelectionMode(previousSelection, selection),
           source: 'scene',
         });
       }
@@ -1275,8 +1558,8 @@ export function createInteractionControllerWithLifetime(
       return staged?.selected ?? selectionSet;
     },
     clear(token, notifySceneRemoval = false) {
-      const notify = notifySceneRemoval ? (pendingSceneChanges ?? sceneChanges()) : undefined;
-      pendingSceneChanges = undefined;
+      const notify = notifySceneRemoval ? (pendingScene?.notify ?? sceneChanges()) : undefined;
+      pendingScene = undefined;
       if (installation !== null || token === null) {
         initial = undefined;
       }
@@ -1292,9 +1575,23 @@ export function createInteractionControllerWithLifetime(
         refresh(true);
       }
     },
-    setScene(nextIndex) {
+    supersedeScene() {
+      if (pendingScene) {
+        pendingScene.rejectInitial = undefined;
+        resetEvents();
+        pendingScene.notify();
+      }
+    },
+    bindScene(nextIndex = index, rejectInitial) {
+      skippedAccessibility = undefined;
       if (nextIndex.snapshot === index.snapshot) {
         assertAttached(index);
+        if (pendingScene) {
+          presentation.supersedeScene();
+          pendingScene.waiting = true;
+        } else {
+          pendingScene = { notify: sceneChanges(), waiting: true, rejectInitial };
+        }
         return;
       }
 
@@ -1303,7 +1600,7 @@ export function createInteractionControllerWithLifetime(
         nextIndex.view = null;
       }
       for (let attempt = 0; attempt < 8; attempt++) {
-        const notify = pendingSceneChanges ?? sceneChanges();
+        const notify = pendingScene?.notify ?? sceneChanges();
         const nextSelection = selectionControlled
           ? selection
           : selection.every((id) => nextIndex.slots.has(id))
@@ -1313,13 +1610,14 @@ export function createInteractionControllerWithLifetime(
         const nextFocus = knownId(nextIndex, focusedId);
 
         if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
-          generation++;
+          // A controller created while empty is no longer waiting for its first graph.
+          initial = undefined;
+          resetEvents();
           prepared = undefined;
           preparedOwner = -1;
           restoreId = null;
           intent = { id: null, revision: intent.revision + 1 };
-          pendingHoverProposal = undefined;
-          pendingSceneChanges = notify;
+          pendingScene = { notify, waiting: true, rejectInitial };
           notify();
           return;
         }
@@ -1329,6 +1627,13 @@ export function createInteractionControllerWithLifetime(
       }
       throw new RangeError('Scene changed during preparation');
     },
+    publishScene() {
+      if (pendingScene?.waiting) {
+        pendingScene.waiting = false;
+        drain();
+      }
+    },
+    flushHighlights,
     stage(next) {
       check(installation !== null, 'No active installation');
       const before = revision;
@@ -1353,6 +1658,48 @@ export function createInteractionControllerWithLifetime(
       };
       return highlights.targets;
     },
+    prepareMove(edit) {
+      check(
+        index.storage === 'snapshot' && highlightState instanceof PlacementHighlights,
+        'Expected editable interaction',
+      );
+      const moving = index.snapshot.nodes[edit.rank]!.id;
+      const current = highlightState;
+      const update = current.prepareMove(edit);
+      check(
+        !update.changes.length || highlightRevision < Number.MAX_SAFE_INTEGER,
+        'Interaction highlight revision exhausted',
+      );
+      const nextHover =
+        hoveredTarget?.id === moving
+          ? Object.freeze({ ...hoveredTarget, bounds: update.bounds })
+          : hoveredTarget;
+      const nextFocus =
+        focusedTarget?.id === moving
+          ? Object.freeze({ ...focusedTarget, bounds: update.bounds })
+          : focusedTarget;
+      return () => {
+        update.commit();
+        hoveredTarget = nextHover;
+        focusedTarget = nextFocus;
+        placementRevision++;
+        revision++;
+        if (update.changes.length) {
+          highlightRevision++;
+        }
+        // A subscriber may have changed roles in this same drain. Publish their
+        // final rows and removals once, before an obsolete delta can replay.
+        if (highlightChanges !== undefined) {
+          const pending = highlightChanges;
+          highlightChanges = undefined;
+          return pending === null ? null : current.restore(pending.concat(update.changes));
+        }
+        return update.changes;
+      };
+    },
+    restoreHighlights(changes) {
+      return highlightState instanceof PlacementHighlights ? highlightState.restore(changes) : null;
+    },
     discard() {
       prepared = undefined;
       preparedOwner = -1;
@@ -1360,9 +1707,8 @@ export function createInteractionControllerWithLifetime(
     },
     reset(wait, restoreHover = !wait) {
       intent = { id: null, revision: intent.revision + 1 };
-      generation++;
+      resetEvents();
       revision++;
-      pendingHoverProposal = undefined;
       restoreId = null;
       focusAncestors = EMPTY_SELECTION;
       pendingReveal = false;
@@ -1371,7 +1717,7 @@ export function createInteractionControllerWithLifetime(
       index.view = wait ? null : undefined;
       // Changing LOD invalidates queued input, but the same catalog still
       // owes removals from the previous scene to the host.
-      pendingSceneChanges?.();
+      pendingScene?.notify();
       if (restoreHover && displayedHover !== hoveredId) {
         commit(index, selection, hoveredId, focusedId, { refreshHover: true });
       }
@@ -1387,6 +1733,7 @@ export function createInteractionControllerWithLifetime(
       const before = readRevision();
       if (
         !staged &&
+        !awaitingPlacement() &&
         view === index.view &&
         hit === undefined &&
         (!pyramidFocus || (!pyramidFocus.focusedReveal && pyramidFocus.focusId === focusedId))
@@ -1451,9 +1798,9 @@ export function createInteractionControllerWithLifetime(
       const focusTarget = focusTargetFor(next, focus, view);
       const notifyHover = onHoverChange && currentHover !== proposal;
       const previousHover =
-        notifyHover && initial && staged ? targetFor(next, currentHover) : hoveredTarget;
+        notifyHover && initial && staged ? hostTarget(next, currentHover) : hoveredTarget;
       const proposalTarget =
-        notifyHover && hoverControlled ? targetFor(next, proposal, view) : hoverTarget;
+        notifyHover && hoverControlled ? hostTarget(next, proposal, view) : hoverTarget;
       if (!isCurrent(owner, before)) {
         return false;
       }
@@ -1494,7 +1841,7 @@ export function createInteractionControllerWithLifetime(
       preparedOwner = -1;
       const previousFocus = focusedTarget;
       const previousFocusId = focusedId;
-      const changedIndex = staged !== undefined;
+      const changedIndex = staged !== undefined && staged.index !== index;
       const next = staged?.index ?? index;
       const previousHoverId = staged ? staged.hover : hoveredId;
       if (next.view !== frame.view) {
@@ -1513,6 +1860,12 @@ export function createInteractionControllerWithLifetime(
       }
       staged = undefined;
       initial = undefined;
+      if (next.storage === 'snapshot' && next.previousPlacement) {
+        next.movedRank = next.previousPlacement.rank;
+        next.placementRevision = placementRevision;
+        next.previousPlacement = undefined;
+        dirtySubscribe = true;
+      }
       if (frame.focusedReveal) {
         rememberFocus(focusedId);
         pendingReveal = false;
@@ -1521,7 +1874,16 @@ export function createInteractionControllerWithLifetime(
         rememberFocus(restoreId ?? focusedId, true);
       }
       if (frame.hit !== undefined || previousHoverId !== frame.proposal) {
-        recordHover?.(frame.proposal);
+        hoverProposal = undefined;
+        recordHover?.(
+          frame.proposal,
+          hoverControlled && previousHoverId !== frame.proposal && onHoverChange !== undefined
+            ? 'frame-propose'
+            : 'frame',
+        );
+      } else if (changedIndex && hoverProposal) {
+        hoverProposal = undefined;
+        recordHover?.(undefined);
       }
       if (previousFocusId !== focusedId && onFocusChange !== undefined) {
         enqueue(onFocusChange, {
@@ -1536,13 +1898,13 @@ export function createInteractionControllerWithLifetime(
           previousId: previousHoverId,
           previous: frame.previousHover,
           next: frame.proposalTarget,
-          hit: frame.hit ?? null,
+          hit: sourceAddress(next, frame.hit ?? null),
           source: frame.hit === undefined ? 'scene' : 'pointer',
         });
       }
     },
     get publishing() {
-      return dirtySubscribe || refreshingAccessibility;
+      return dirtySubscribe || refreshingAccessibilityDepth > 0;
     },
     afterAccessibility(release) {
       if (presentation.publishing) {
@@ -1558,16 +1920,20 @@ export function createInteractionControllerWithLifetime(
   function commands(native: boolean): InputCommands {
     return {
       getTarget(id) {
-        return targetFor(index, id);
+        return native ? targetFor(index, id) : hostTarget(index, id);
       },
       applyHoverHit(hit, source = 'pointer') {
         validateSource(source);
-        if (native && !isHitCurrent()) {
-          return;
-        }
         const owner = generation;
         const before = readRevision();
         const intentRevision = hoverInput.revision;
+        if (native && !isHitCurrent()) {
+          return;
+        }
+        if (!isCurrent(owner, before)) {
+          retryNativeHover(native, owner, intentRevision);
+          return;
+        }
         const id = hitTarget(hit);
         if (isCurrent(owner, before)) {
           changeHover(native, id, hit, source);
@@ -1578,11 +1944,11 @@ export function createInteractionControllerWithLifetime(
       applyClickHit(hit, mode = 'replace', source = 'pointer') {
         validateMode(mode);
         validateSource(source);
-        if (native && !isHitCurrent()) {
-          return;
-        }
         const owner = generation;
         const before = readRevision(false);
+        if (native && (!isHitCurrent() || !isCurrent(owner, before, false))) {
+          return;
+        }
         const point = onBackgroundClick !== undefined ? bgPoint : undefined;
         const targetId = hitTarget(hit, point);
         if (!isCurrent(owner, before, false)) {
@@ -1664,6 +2030,10 @@ export function createInteractionControllerWithLifetime(
           pendingReveal ||
           (index.view && (id !== null || restoreId !== null || intent.id !== null));
         if (!changed && !explicit) {
+          // A retained ID can now name a different item in the new scene.
+          if (pendingScene?.waiting) {
+            drain();
+          }
           return;
         }
         if (changed) {
@@ -1785,9 +2155,14 @@ export function createInteractionControllerWithLifetime(
       }
       if (syncedHover !== undefined) {
         hoverInput.revision++;
-        if (changedHover || hoverInput.pending || pendingHoverProposal) {
-          pendingHoverProposal = undefined;
-          recordHover?.(displayedHover === nextHover ? nextHover : undefined);
+        if (changedHover || hoverInput.pending || hoverProposal) {
+          hoverProposal = undefined;
+          recordHover?.(nextHover, changedHover ? 'sync' : 'ack', displayedHover !== nextHover);
+        } else {
+          recordHover?.(undefined, 'ack');
+        }
+        if (hoverInput.pending) {
+          dirtyInvalidate = true;
         }
       }
       drain();
@@ -1798,8 +2173,8 @@ export function createInteractionControllerWithLifetime(
       const next =
         snapshot === (index.source ?? index.snapshot) ? index : buildTargetIndex(snapshot);
       if (isCurrent(owner)) {
-        presentation.setScene(next);
-        drain();
+        presentation.bindScene(next);
+        presentation.publishScene();
       }
     },
     subscribe(listener) {
@@ -1816,14 +2191,19 @@ export function createInteractionControllerWithLifetime(
     hover: hoverInput,
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
-    hasPresentation,
+    highlightTargets: () =>
+      highlightState instanceof PlacementHighlights ? highlightState.map : highlightState.targets,
+    hasPresentation: () => hasPresentation() && !awaitingPlacement(),
     awaitingFocus: () => restoreId !== null || pendingReveal,
+    awaitingScene: () => pendingScene?.waiting ?? false,
+    isSelected: (id) => selectionSet.has(id),
   });
   return {
     controller,
     presentation,
     clearListeners() {
-      pendingSceneChanges = undefined;
+      resetEvents();
+      pendingScene = undefined;
       restoreId = null;
       focusAncestors = EMPTY_SELECTION;
       reveal = null;
@@ -1833,6 +2213,7 @@ export function createInteractionControllerWithLifetime(
       for (const entry of listeners) {
         entry.listener = undefined;
       }
+      skippedAccessibility = undefined;
       listeners.clear();
       overlayListeners.clear();
       accessibilityListeners.clear();

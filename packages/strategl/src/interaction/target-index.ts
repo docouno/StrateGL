@@ -1,14 +1,22 @@
-import { assertBuffersAttached, check, isBufferAttached, isPlainObject } from '../guards.js';
+import {
+  assertBuffersAttached,
+  check,
+  isBufferAttached,
+  isBufferList,
+  isPlainObject,
+} from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
+import type { PlacementGeometryEdit } from '../layout/placement-geometry.js';
 import type { PyramidAddress } from '../layout/pyramid.js';
 import { samePyramidVersion } from '../layout/pyramid-format.js';
-import type {
-  Bounds,
-  PackedFragment,
-  PackedLandmark,
-  PackedNode,
-  SceneSnapshot,
+import {
+  sameBounds,
+  type Bounds,
+  type PackedFragment,
+  type PackedLandmark,
+  type PackedNode,
+  type SceneSnapshot,
 } from '../layout/snapshot.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import { assertPyramidAttached, type PyramidView } from '../runtime/pyramid-view.js';
@@ -20,6 +28,7 @@ import type {
   HighlightTarget,
   InteractionTarget,
 } from './controller.js';
+import type { PickResult } from './pick.js';
 
 /** Changes identity with the presented targets, addresses or accessible parents. */
 export interface TargetView {
@@ -64,6 +73,11 @@ export interface SnapshotTargets extends TargetSlots, ValidatedTargetData {
   readonly source?: SceneSnapshot;
   /** Present only in a compact catalog without addressable detail. */
   readonly peak?: SummaryPeak;
+  /** Advanced only when the replacement geometry reaches the display. */
+  placementRevision?: number;
+  movedRank?: number;
+  /** Position in the displayed frame while the working rows are already current. */
+  previousPlacement?: { readonly rank: number; readonly bounds: Bounds } | undefined;
 }
 
 interface PyramidTargets extends TargetSlots {
@@ -156,13 +170,15 @@ export function getControllerTargetIndex(controller: BaseController): TargetInde
   return readIndex?.() ?? null;
 }
 
-export interface HighlightState {
+interface OrderedHighlights {
   readonly targets: readonly HighlightTarget[];
   readonly selectionChunkCounts: Map<number, number>;
 }
 
+export type HighlightState = OrderedHighlights | PlacementHighlights;
+
 export interface HighlightPatch {
-  readonly targets: readonly HighlightTarget[];
+  readonly targets: readonly HighlightTarget[] | null;
   readonly changes: readonly (HighlightTarget | string)[];
   readonly chunkKey: number;
   readonly chunkDelta: number;
@@ -200,6 +216,7 @@ export function buildTargetIndex(
     ...(validated
       ? { snapshot, ...validated }
       : validateSceneSnapshot(snapshot, { targetsOnly: 'interaction' })),
+    ...(validated?.base && { placementRevision: 0 }),
   };
 }
 
@@ -613,6 +630,34 @@ export function targetFor(
   });
 }
 
+/** A host dereferences rows in its own snapshot. Geometry and hit validation
+ * keep using the current working row until this last step. */
+export function sourceAddress<T extends InteractionTarget | PickResult | null>(
+  index: TargetIndex,
+  result: T,
+): T {
+  if (
+    index.storage !== 'snapshot' ||
+    !index.base ||
+    !result ||
+    result.storage !== 'snapshot' ||
+    !('address' in result) ||
+    !result.address
+  ) {
+    return result;
+  }
+  const rank = index.slots.get(result.id)! - index.containerCount;
+  const chunk = index.base.entityChunks[rank]!;
+  const row = index.base.entityRows[rank]!;
+  if (result.address.chunk === chunk && result.address.row === row) {
+    return result;
+  }
+  const address = Object.freeze({ chunk, row, kind: result.address.kind });
+  const mapped = { ...result, address };
+  Object.freeze(mapped);
+  return mapped;
+}
+
 export function validateHit(
   index: TargetIndex,
   hit: unknown,
@@ -895,6 +940,211 @@ function highlightFor(
   });
 }
 
+export type InteractionMove = Pick<PlacementGeometryEdit, 'rank' | 'chunks' | 'addresses'>;
+
+function countBuffer(counts: Map<ArrayBuffer, number>, buffer: ArrayBuffer, delta: number): void {
+  const next = (counts.get(buffer) ?? 0) + delta;
+  if (next === 0) {
+    counts.delete(buffer);
+  } else {
+    counts.set(buffer, next);
+  }
+}
+
+/** Mounted edits need the active descriptors by ID. Full overlay sync reads
+ * the map directly; the ordered snapshot is only materialized for getHighlights(). */
+export class PlacementHighlights {
+  private readonly byId = new Map<string, HighlightTarget>();
+  private readonly references = new Map<ArrayBuffer, number>();
+  private ordered: readonly HighlightTarget[] | undefined;
+
+  constructor(
+    private readonly index: SnapshotTargets,
+    targets: readonly HighlightTarget[],
+  ) {
+    for (const target of targets) {
+      this.byId.set(target.id, target);
+      if (
+        target.storage === 'snapshot' &&
+        target.kind !== 'container' &&
+        target.address &&
+        target.roles.includes('selected')
+      ) {
+        this.count(this.references, target.address.chunk, target.kind === 'landmark', 1);
+      }
+    }
+    this.validate();
+  }
+
+  equals(other: PlacementHighlights): boolean {
+    if (this.byId.size !== other.byId.size) {
+      return false;
+    }
+    for (const [id, left] of this.byId) {
+      const right = other.byId.get(id);
+      if (!right || !sameHighlightTarget(left, right)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  equalsTargets(other: readonly HighlightTarget[]): boolean {
+    if (this.byId.size !== other.length) {
+      return false;
+    }
+    for (const right of other) {
+      const left = this.byId.get(right.id);
+      if (!left || !sameHighlightTarget(left, right)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  get map(): ReadonlyMap<string, HighlightTarget> {
+    return this.byId;
+  }
+
+  get targets(): readonly HighlightTarget[] {
+    if (!this.ordered) {
+      const values = [...this.byId.values()];
+      sortHighlights(this.index, values);
+      this.ordered = Object.freeze(values);
+    }
+    return this.ordered;
+  }
+
+  // Only the borrowed buffers can be detached by the host. A moved chunk
+  // keeps its origin but owns a new private table even for unshifted rows.
+  private count(
+    counts: Map<ArrayBuffer, number>,
+    chunk: number,
+    landmark: boolean,
+    delta: number,
+    replaced = false,
+  ): void {
+    const { index } = this;
+    const base = index.base!;
+    const origin = index.chunkOriginBuffers[chunk]!;
+    if (origin === base.chunkOriginBuffers[chunk]) {
+      countBuffer(counts, origin, delta);
+    }
+    if (replaced) {
+      return;
+    }
+    const key = landmark ? 'chunkLandmarkBuffers' : 'chunkNodeBuffers';
+    const buffers = index[key][chunk]!;
+    if (buffers !== base[key][chunk]) {
+      return;
+    }
+    if (isBufferList(buffers)) {
+      for (const buffer of buffers) {
+        countBuffer(counts, buffer, delta);
+      }
+    } else {
+      countBuffer(counts, buffers, delta);
+    }
+  }
+
+  validate(key = -1, delta = 0): void {
+    // Removing the final reference is legal even if the buffer is detached.
+    const dropped = delta < 0 ? new Map<ArrayBuffer, number>() : undefined;
+    if (dropped) {
+      this.count(dropped, Math.trunc(key / 2), key % 2 === 1, 1);
+    }
+    for (const [buffer, count] of this.references) {
+      if (count > (dropped?.get(buffer) ?? 0)) {
+        check(isBufferAttached(buffer), 'Interaction snapshot has detached geometry');
+      }
+    }
+    if (delta > 0) {
+      assertTableAttached(this.index, Math.trunc(key / 2), key % 2 === 1);
+    }
+  }
+
+  apply({ changes, chunkKey, chunkDelta }: HighlightPatch): void {
+    if (chunkDelta) {
+      this.count(this.references, Math.trunc(chunkKey / 2), chunkKey % 2 === 1, chunkDelta);
+    }
+    for (const change of changes) {
+      if (typeof change === 'string') {
+        this.byId.delete(change);
+      } else {
+        this.byId.set(change.id, change);
+      }
+    }
+    this.ordered = undefined;
+  }
+
+  restore(changes: readonly (HighlightTarget | string)[]): (HighlightTarget | string)[] {
+    const ids = new Set<string>();
+    for (const change of changes) {
+      ids.add(typeof change === 'string' ? change : change.id);
+    }
+    return Array.from(ids, (id) => this.byId.get(id) ?? id);
+  }
+
+  prepareMove(edit: InteractionMove): {
+    readonly bounds: Bounds;
+    readonly changes: readonly HighlightTarget[];
+    commit(): void;
+  } {
+    this.validate();
+    const { index } = this;
+    const moving = index.snapshot.nodes[edit.rank]!.id;
+    const previousPlacement = {
+      rank: edit.rank,
+      bounds: this.byId.get(moving)?.bounds ?? targetFor(index, moving)!.bounds,
+    };
+    const destination = edit.addresses.get(edit.rank)!;
+    const next = edit.chunks.get(destination.chunk)!;
+    const bounds = entityBounds(next.origin, next.nodes, destination.row);
+    const deltas = new Map<ArrayBuffer, number>();
+    const changes: HighlightTarget[] = [];
+    for (const [rank, address] of edit.addresses) {
+      if (rank >= index.nodeCount) {
+        continue;
+      }
+      const target = this.byId.get(index.snapshot.nodes[rank]!.id);
+      if (target?.storage !== 'snapshot' || target.kind !== 'node' || !target.address) {
+        continue;
+      }
+      const previous = target.address;
+      if (target.roles.includes('selected')) {
+        this.count(deltas, previous.chunk, false, -1);
+        this.count(deltas, address.chunk, false, 1, true);
+      }
+      if (rank !== edit.rank && previous.chunk === address.chunk && previous.row === address.row) {
+        continue;
+      }
+      changes.push(
+        Object.freeze({
+          ...target,
+          address: Object.freeze({ ...address }),
+          bounds: rank === edit.rank ? bounds : target.bounds,
+        }),
+      );
+    }
+    return {
+      bounds,
+      changes,
+      commit: () => {
+        index.previousPlacement = previousPlacement;
+        for (const [buffer, delta] of deltas) {
+          countBuffer(this.references, buffer, delta);
+        }
+        for (const change of changes) {
+          this.byId.set(change.id, change);
+        }
+        if (changes.length) {
+          this.ordered = undefined;
+        }
+      },
+    };
+  }
+}
+
 export function buildHighlights(
   index: TargetIndex,
   selection: readonly string[],
@@ -925,7 +1175,7 @@ export function buildHighlights(
       mask |= 4;
       sawFocus = true;
     }
-    if (index.storage === 'pyramid' || isContainerSlot(index, slot) || index.peak) {
+    if (index.storage === 'pyramid' || isContainerSlot(index, slot) || index.peak || index.base) {
       result.push(highlightFor(index, id, slot, mask, false, view));
       continue;
     }
@@ -953,6 +1203,9 @@ export function buildHighlights(
     if (slot !== undefined) {
       result.push(highlightFor(index, focusedId, slot, 4, true, view));
     }
+  }
+  if (index.storage === 'snapshot' && index.base) {
+    return new PlacementHighlights(index, result);
   }
   if (result.length === 0) {
     return { targets: EMPTY_HIGHLIGHTS, selectionChunkCounts: EMPTY_CHUNK_COUNTS };
@@ -1061,7 +1314,10 @@ export function patchHighlights(
     }
   }
 
-  if (current.selectionChunkCounts.size > 0) {
+  const editable = current instanceof PlacementHighlights;
+  if (editable) {
+    current.validate(chunkKey, chunkDelta);
+  } else if (current.selectionChunkCounts.size > 0) {
     const dropKey =
       chunkDelta === -1 && (current.selectionChunkCounts.get(chunkKey) ?? 0) <= 1 ? chunkKey : -1;
     for (const key of current.selectionChunkCounts.keys()) {
@@ -1070,7 +1326,7 @@ export function patchHighlights(
       }
     }
   }
-  if (chunkDelta > 0 && !current.selectionChunkCounts.has(chunkKey)) {
+  if (!editable && chunkDelta > 0 && !current.selectionChunkCounts.has(chunkKey)) {
     assertTableAttached(index, Math.trunc(chunkKey / 2), chunkKey % 2 === 1);
   }
   if (nextHover !== null) {
@@ -1163,26 +1419,26 @@ export function patchHighlights(
     if (oldMask === newMask) {
       continue;
     }
+    const item = newMask ? highlightFor(index, id, slot, newMask, false, view) : id;
+    changes.push(item);
+    if (editable) {
+      continue;
+    }
     merged ??= [...current.targets];
     const pos = lowerBoundHighlight(merged, index, slot);
-    if (newMask === 0) {
+    if (typeof item === 'string') {
       merged.splice(pos, 1);
-      changes.push(id);
+    } else if (oldMask !== 0) {
+      merged[pos] = item;
     } else {
-      const item = highlightFor(index, id, slot, newMask, false, view);
-      changes.push(item);
-      if (oldMask !== 0) {
-        merged[pos] = item;
-      } else {
-        merged.splice(pos, 0, item);
-      }
+      merged.splice(pos, 0, item);
     }
   }
-  if (merged === null) {
+  if (!changes.length) {
     return null;
   }
   return {
-    targets: merged.length === 0 ? EMPTY_HIGHLIGHTS : Object.freeze(merged),
+    targets: merged === null ? null : merged.length ? Object.freeze(merged) : EMPTY_HIGHLIGHTS,
     changes,
     chunkKey,
     chunkDelta,
@@ -1194,6 +1450,10 @@ export function applyHighlightPatch(
   current: HighlightState,
   patch: HighlightPatch,
 ): HighlightState {
+  if (current instanceof PlacementHighlights) {
+    current.apply(patch);
+    return current;
+  }
   let counts = current.selectionChunkCounts;
   if (patch.chunkDelta > 0) {
     if (counts === EMPTY_CHUNK_COUNTS) {
@@ -1212,7 +1472,7 @@ export function applyHighlightPatch(
       }
     }
   }
-  return { targets: patch.targets, selectionChunkCounts: counts };
+  return { targets: patch.targets!, selectionChunkCounts: counts };
 }
 
 function compareSlotToHighlight(index: TargetIndex, slot: number, item: HighlightTarget): number {
@@ -1277,64 +1537,64 @@ export function sameArray<T>(a: readonly T[], b: readonly T[]): boolean {
   return true;
 }
 
-function sameBounds(a: Bounds, b: Bounds): boolean {
+function sameHighlightTarget(left: HighlightTarget, right: HighlightTarget): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (
+    left.kind !== right.kind ||
+    left.id !== right.id ||
+    left.roles !== right.roles ||
+    !sameBounds(left.bounds, right.bounds)
+  ) {
+    return false;
+  }
+  if (left.storage === 'pyramid' || right.storage === 'pyramid') {
+    return (
+      left.storage === 'pyramid' &&
+      right.storage === 'pyramid' &&
+      left.partId === right.partId &&
+      samePyramidVersion(left.version, right.version) &&
+      (left.kind === 'container' ||
+        (right.kind !== 'container' && sameRow(left.address, right.address)))
+    );
+  }
+  if (left.kind === 'container' || right.kind === 'container') {
+    return (
+      left.kind === 'container' &&
+      right.kind === 'container' &&
+      sameArray(left.fragmentIndices, right.fragmentIndices)
+    );
+  }
   return (
-    a.minU === b.minU &&
-    a.minV === b.minV &&
-    a.minZ === b.minZ &&
-    a.maxU === b.maxU &&
-    a.maxV === b.maxV &&
-    a.maxHeightZ === b.maxHeightZ
+    left.fragmentIndex === right.fragmentIndex &&
+    left.address?.chunk === right.address?.chunk &&
+    left.address?.kind === right.address?.kind &&
+    left.address?.row === right.address?.row &&
+    (left.kind === 'node' ||
+      (right.kind === 'landmark' && left.landmarkKind === right.landmarkKind))
   );
 }
 
-export function sameHighlights(
-  a: readonly HighlightTarget[],
-  b: readonly HighlightTarget[],
-): boolean {
+function sameHighlights(a: readonly HighlightTarget[], b: readonly HighlightTarget[]): boolean {
   if (a === b) {
     return true;
   }
-  return (
-    a.length === b.length &&
-    a.every((left, i) => {
-      const right = b[i]!;
-      if (left === right) {
-        return true;
-      }
-      if (
-        left.kind !== right.kind ||
-        left.id !== right.id ||
-        left.roles !== right.roles ||
-        !sameBounds(left.bounds, right.bounds)
-      ) {
-        return false;
-      }
-      if (left.storage === 'pyramid' || right.storage === 'pyramid') {
-        return (
-          left.storage === 'pyramid' &&
-          right.storage === 'pyramid' &&
-          left.partId === right.partId &&
-          samePyramidVersion(left.version, right.version) &&
-          (left.kind === 'container' ||
-            (right.kind !== 'container' && sameRow(left.address, right.address)))
-        );
-      }
-      if (left.kind === 'container' || right.kind === 'container') {
-        return (
-          left.kind === 'container' &&
-          right.kind === 'container' &&
-          sameArray(left.fragmentIndices, right.fragmentIndices)
-        );
-      }
-      return (
-        left.fragmentIndex === right.fragmentIndex &&
-        left.address?.chunk === right.address?.chunk &&
-        left.address?.kind === right.address?.kind &&
-        left.address?.row === right.address?.row &&
-        (left.kind === 'node' ||
-          (right.kind === 'landmark' && left.landmarkKind === right.landmarkKind))
-      );
-    })
-  );
+  return a.length === b.length && a.every((left, i) => sameHighlightTarget(left, b[i]!));
+}
+
+export function sameHighlightState(a: HighlightState, b: HighlightState): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a instanceof PlacementHighlights && b instanceof PlacementHighlights) {
+    return a.equals(b);
+  }
+  if (a instanceof PlacementHighlights) {
+    return a.equalsTargets(b.targets);
+  }
+  if (b instanceof PlacementHighlights) {
+    return b.equalsTargets(a.targets);
+  }
+  return sameHighlights(a.targets, b.targets);
 }

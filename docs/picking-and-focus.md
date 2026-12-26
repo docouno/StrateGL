@@ -64,6 +64,12 @@ On a [nested layout](graph-layout.md#placement-modes) a gap or pocket belongs to
 
 Run a fresh `pick()` after replacing the scene with a new `geometryRevision`. The controller rejects any hit whose `geometryRevision` or structural identity does not match the active snapshot.
 
+### Editable snapshots
+
+When a mounted [engine](engine.md) accepts a move or undo, `engine.interaction.getTarget(id)` immediately reports the updated bounds. Pointer hits resume once the engine presents the new geometry. A stationary pointer can leave the moved node and enter its container. Selection and focus follow IDs, including when a neighboring row changes position in a chunk's object table. A move alone never proposes a new selection.
+
+The `address` on an interaction target, event hit or `engine.pickPresented` result still identifies the row in the snapshot supplied by the host. Read the current bounds from the target and the current slot and pin from `engine.placement.get(id)`. A standalone spatial index and `pick()` built on the supplied snapshot continue to describe the base arrangement. Keep its buffers attached for the lifetime of the installation.
+
 ## Diagram steps
 
 A mounted [plan diagram](plan-diagrams.md) exposes its steps and container through `engine.interaction`. A rectangle includes its boundary. A diamond with center `(cu, cv)` and size `[w, h]` includes points satisfying `abs(2 * (u - cu) / w) + abs(2 * (v - cv) / h) <= 1`. For every [step shape](plan-diagrams.md#step-shapes), the closed polygon includes its edges and vertices. A capsule uses the same chords for drawing and picking. The two pentagon orientations have different empty corners. A crossbar has no effect on picking. Empty corners fall through to the underlying field. A label, stroke or arrow adds no hit target. The same geometry drives the visible outline and the dashed focus contour. Standalone `pick()` takes an ordinary snapshot.
@@ -152,9 +158,17 @@ The same rule applies to `sync({ installation, hover })`. Each `setGraph` starts
 
 Omit `selection` or `hover` to let the controller own that field. Use `defaultSelection` and `defaultHover` to supply initial values. Passing `selection`, `hover` (including `hover: null`), or both makes each supplied field independently controlled. A controlled interaction emits proposed changes through `onSelectionChange` (`event.next` is `readonly string[]`, alongside `previous`, `target`, `hit`, `mode`, `source` and optional `installation`) or `onHoverChange` (`event.next` is `InteractionTarget | null`, alongside `previousId`, `previous`, `hit`, `source` and optional `installation`). For standalone controllers and explicit scenes, apply accepted changes through `interaction.sync({ selection: event.next })` or `interaction.sync({ hover: event.next?.id ?? null })`, which updates state without echoing the proposal callback. Background clicks emit `onBackgroundClick` with `worldPoint`, `previousSelection`, `clearRequested` and `source`. Selection is an ordered set of IDs and supports `replace`, `toggle`, `add` and `remove`. Programmatic selection, hover and focus use `select()`, `clearSelection()`, `setHover()` (for example `setHover(null, 'pointer')` on `pointerleave`) and `setFocus()`. Pointer routing and distinguishing clicks from drags belong to the host.
 
-When a mounted engine owns selection or hover, a subscriber can change the displayed shape after the engine commits a change and before the application receives its event. If the change is still current in the same scene, the callback receives the committed state with `hit: null` and `source: 'scene'`. This prevents a stale hit from reaching the application.
+When a mounted engine owns selection or hover, a subscriber can change the displayed shape after the engine commits a change and before the application receives its event. If the change is still current in the same scene, the callback receives the committed state with `hit: null` and `source: 'scene'`. If the placement editor is replaced or closed before the pointer callback runs, the engine drops that callback even when the new scene reuses the same ID.
 
-Use `subscribe()` to observe committed state, including scene replacement. `getHighlights()` gives ordered, style-independent targets for selection, hover and focus, with row addresses or container fragment indices. `highlightRevision` advances only when those descriptors change within the controller. Pass an `invalidate` callback to schedule rendering when that happens. Entity bounds on `InteractionTarget` and `HighlightTarget` describe the structural height envelope. A host drawing a silhouette-exact Pass 3 highlight can use the address to resolve the current assembly and detail, and should maintain its own `RenderOverlay.revision` that also accounts for `chunk.attributeRevision`, `ViewMode`, `detail` and theme changes instead of passing `highlightRevision` directly.
+Use `subscribe()` to observe committed state, including scene replacement. Synchronous lookups and the placement editor switch to the new coordinates together. If a command changes focus or selection while the renderer uploads a replacement scene, the active ARIA item updates immediately with its built-in name. The renderer releases its WebGL bindings and completes its checks before the engine calls `describeTarget` for the final name. If a formatter is already running on that controller, the call waits until it returns.
+
+If `describeTarget` throws while `setScene` is reopening a cleared surface or leaving a pyramid, the call propagates the error and removes the failed installation. A newer scene opened by the formatter stays active, even if it uses the same snapshot. Once the scene reaches subscribers, a subscriber error leaves it installed.
+
+Subscribers and live announcements wait for the renderer to accept the replacement, including its highlights. During WebGL startup or recovery, this can take until the backend reaches `ready`. A later `setScene` supersedes the pending installation even when it reuses the same snapshot. Changing labels or the WorldPack preserves that installation. A terminal upload failure clears the targets without announcing an intermediate scene.
+
+If a later scene retains selection changes made during a pending replacement, the engine reports the net change with `source: 'scene'`. The mode is `remove` when only IDs disappear and `replace` when IDs are added or reordered. Returning to the original ordered selection produces no change event.
+
+`getHighlights()` gives ordered, style-independent targets for selection, hover and focus, with row addresses or container fragment indices. `highlightRevision` advances only when those descriptors change within the controller. Pass an `invalidate` callback to schedule rendering when that happens. Entity bounds on `InteractionTarget` and `HighlightTarget` describe the structural height envelope. A host drawing a silhouette-exact Pass 3 highlight can use the address to resolve the current assembly and detail, and should maintain its own `RenderOverlay.revision` that also accounts for `chunk.attributeRevision`, `ViewMode`, `detail` and theme changes instead of passing `highlightRevision` directly.
 
 ## Keyboard and accessibility
 
@@ -188,8 +202,10 @@ Use a wrapper such as a `<div>` in the document or inside the graph's shadow roo
 | Home, End | Focus the first or last item |
 | Enter, Space | Select the focused item |
 | Ctrl or Shift + Enter or Space | Toggle the focused item's selection |
-| Escape | Clear graph focus or cancel its pending return. Clear selection if neither applies |
+| Escape | Cancel an active placement gesture, then clear focus or its pending return on the next press. With neither active, clear selection |
 | Tab, Shift + Tab | Move browser focus normally |
+
+Moving a node or undoing its move keeps focus and selection on their IDs. Keyboard focus and selection commands pause until the first frame showing the accepted placement. That frame updates the active item's position, its accessible description and keyboard neighbors, including when a different node passes the focused item in the traversal. Direct scenes build their editable traversal index on installation and update affected sibling order and spatial search branches locally, so sibling order updates stay logarithmic and the first keyboard input after a move avoids a full rebuild (directional spatial search cost still depends on scene geometry; enable adaptive `lod` for very large editable maps). Adaptive scenes use the targets in the displayed frame, with the usual focus fallback when the item becomes hidden.
 
 Tree navigation visits each container, its direct entities and then its child containers. Directional navigation uses the current camera projection and can descend from a container to its entities. The host receives `previous`, `next` and `source` in `onFocusChange`. Clearing focus sets `next` to `null`.
 

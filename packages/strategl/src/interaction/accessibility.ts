@@ -4,7 +4,9 @@ import { acceptsSurfaceKey, type Surface, type SurfaceKeys } from '../viewport/s
 import {
   acceptsKeyboardInput,
   awaitingFocus,
+  awaitingScene,
   dispatchInput,
+  isControllerSelected,
   subscribeAccessibility,
   type BaseController,
   type InteractionController,
@@ -148,6 +150,7 @@ export interface PreparedAccessibilityOptions {
 
 type RuntimeAccessibilityOptions = Omit<AccessibilityOptions, 'controller'> & {
   readonly controller: BaseController;
+  readonly deferDescription?: () => boolean;
 };
 
 export function validateAccessibilityOptions(
@@ -311,15 +314,15 @@ function createTreeId(surface: HTMLElement, view: NonNullable<Document['defaultV
 }
 
 function classifySelection(
-  previous: ReadonlySet<string> | null,
+  prev: ReadonlySet<string>,
   next: ReadonlySet<string>,
   delta: SelectionDelta | undefined,
-  cleared: boolean,
+  selection: readonly string[],
   intent: KeySelection | null,
   info: (id: string, selected: boolean) => FocusTargetInfo | null,
 ): FocusAnnouncementEvent | null {
-  if (next.size === 0) {
-    if (!cleared) {
+  if (selection.length === 0) {
+    if (prev.size === 0) {
       return null;
     }
     if (delta !== undefined) {
@@ -331,7 +334,7 @@ function classifySelection(
     return { type: 'selection-cleared' };
   }
 
-  if (intent?.kind === 'replace' && next.size === 1 && next.has(intent.targetId)) {
+  if (intent?.kind === 'replace' && selection.length === 1 && selection[0] === intent.targetId) {
     const target = info(intent.targetId, true);
     if (target) {
       return { type: 'select', target, selected: true, selectionCount: 1 };
@@ -341,11 +344,10 @@ function classifySelection(
   if (delta !== undefined) {
     const target = info(delta.id, delta.added);
     return target
-      ? { type: 'select', target, selected: delta.added, selectionCount: next.size }
-      : { type: 'selection-updated', selectionCount: next.size };
+      ? { type: 'select', target, selected: delta.added, selectionCount: selection.length }
+      : { type: 'selection-updated', selectionCount: selection.length };
   }
 
-  const prev = previous!;
   if (Math.abs(next.size - prev.size) > 1 && next.size !== 1) {
     return { type: 'selection-updated', selectionCount: next.size };
   }
@@ -395,11 +397,21 @@ function classifySelection(
   return { type: 'selection-updated', selectionCount: next.size };
 }
 
+function placementVersion(index: TargetIndex | null): number | undefined {
+  return index?.storage === 'snapshot' ? index.placementRevision : undefined;
+}
+
+function installedTraversal(index: TargetIndex | null): FocusTraversal | undefined {
+  return index?.storage === 'snapshot' && index.base && index.view === undefined
+    ? buildFocusTraversal(index)
+    : undefined;
+}
+
 export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
 ): AccessibilityHandle {
-  const handle = attachRuntimeAccessibility(surface, options);
+  const handle = createAccessibility(surface, options, false);
   return { dispose: () => handle.dispose() };
 }
 
@@ -410,6 +422,29 @@ export function attachRuntimeAccessibility(
   explicitReceiver?: object,
   onAttach?: (handle: RuntimeAccessibilityHandle) => void,
   nodeName?: (id: string) => string | undefined,
+  cancelPlacement?: () => boolean,
+): RuntimeAccessibilityHandle {
+  return createAccessibility(
+    surface,
+    options,
+    true,
+    keys,
+    explicitReceiver,
+    onAttach,
+    nodeName,
+    cancelPlacement,
+  );
+}
+
+function createAccessibility(
+  surface: Surface,
+  options: RuntimeAccessibilityOptions,
+  runtime: boolean,
+  keys?: SurfaceKeys,
+  explicitReceiver?: object,
+  onAttach?: (handle: RuntimeAccessibilityHandle) => void,
+  nodeName?: (id: string) => string | undefined,
+  cancelPlacement?: () => boolean,
 ): RuntimeAccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
     validateOptions(options, explicitReceiver);
@@ -431,6 +466,7 @@ export function attachRuntimeAccessibility(
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
+  const deferDescription = runtime ? options.deferDescription : undefined;
   const fallbackName = (target: FocusTargetInfo) =>
     (target.kind === 'node' ? nodeName?.(target.id) : undefined) ?? defaultDescription(target);
   const displayName = (target: FocusTargetInfo): string => {
@@ -458,16 +494,11 @@ export function attachRuntimeAccessibility(
   const entries = [createEntry(0), createEntry(1)] as const;
   const lives = [createLiveSlot(), createLiveSlot()] as const;
   let activeSlot: 0 | 1 = 1;
-  let activeSlotVisible = false;
+  let activeId: string | null = null;
+  let activeSelected = false;
   let activeDomDirty = false;
   let activeViewDirty = false;
-  let pendingAnnouncement:
-    | {
-        focus: boolean;
-        selection: FocusAnnouncementEvent | null;
-        passes: number;
-      }
-    | undefined;
+  let pendingFocus = false;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
   let disposed = false;
@@ -479,12 +510,15 @@ export function attachRuntimeAccessibility(
   let index = getControllerTargetIndex(controller);
   let snapshot: TargetSnapshot | null | undefined = index?.snapshot ?? controller.snapshot;
   let revision = 0;
+  let announcementRevision = 0;
   let targets = index?.view;
   let selection: readonly string[] = controller.selection;
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
   let focusedTarget: FocusTargetInfo | null = null;
-  let traversal: FocusTraversal | undefined;
+  let placement = placementVersion(index);
+  let traversal = installedTraversal(index);
+  let cancelledWithEscape = false;
   let fallbackIndex: TargetIndex | undefined;
   let fallbackScanWork = 0;
   let refreshing = false;
@@ -578,6 +612,7 @@ export function attachRuntimeAccessibility(
       !disposed &&
       getControllerTargetIndex(controller) === owner &&
       owner?.view === shown &&
+      (owner !== index || placementVersion(owner) === placement) &&
       (owner?.snapshot ?? controller.snapshot) === source
     );
   }
@@ -585,6 +620,9 @@ export function attachRuntimeAccessibility(
   function table(owner: TargetIndex | null): FocusTraversal | undefined {
     const shown = owner?.view;
     const current = targetIndexFor(owner);
+    if (current === index && placementVersion(current) !== placement) {
+      return undefined;
+    }
     if (traversal && current === (index ?? fallbackIndex) && shown === targets) {
       return traversal;
     }
@@ -611,7 +649,10 @@ export function attachRuntimeAccessibility(
     const currentIndex = getControllerTargetIndex(controller);
     const currentSnapshot = currentIndex?.snapshot ?? controller.snapshot;
     const currentView = currentIndex?.view;
-    if (!isPresented(currentView, targetId)) {
+    if (
+      !isPresented(currentView, targetId) ||
+      (currentIndex === index && placementVersion(currentIndex) !== placement)
+    ) {
       return null;
     }
     if (currentSnapshot === snapshot && currentIndex === index && currentView === targets) {
@@ -714,35 +755,40 @@ export function attachRuntimeAccessibility(
   // is allowed to recurse. Remove both the DOM and its source immediately.
   function resetGraph(): void {
     revision++;
+    announcementRevision++;
     index = getControllerTargetIndex(controller);
     snapshot = index?.snapshot;
     targets = index?.view;
+    placement = placementVersion(index);
     traversal = undefined;
+    cancelledWithEscape = false;
     fallbackIndex = undefined;
     fallbackScanWork = 0;
     focusedId = null;
     focusedTarget = null;
-    pendingAnnouncement = undefined;
+    pendingFocus = false;
     pending = null;
     selection = disposed ? EMPTY_SELECTION : controller.selection;
     selectedIds.clear();
     activeDomDirty = false;
     activeViewDirty = false;
+    activeSelected = false;
     lives[0].textContent = '';
     lives[1].textContent = '';
     renderActive(null, true, '');
   }
 
-  function renderActive(target: FocusTargetInfo | null, changed: boolean, name: string): void {
+  function renderActive(target: FocusTargetInfo | null, newView: boolean, name: string): void {
     if (!target) {
       surface.removeAttribute('aria-activedescendant');
       setAttribute(tree, 'aria-hidden', 'true');
       hideEntry(entries[0]);
       hideEntry(entries[1]);
-      activeSlotVisible = false;
+      activeId = null;
+      activeSelected = false;
       return;
     }
-    const activate = changed || !activeSlotVisible;
+    const activate = newView || target.id !== activeId;
     // Publish the next ID while both slots are available to the browser.
     const slot = activate ? (activeSlot === 0 ? 1 : 0) : activeSlot;
     const entry = entries[slot];
@@ -751,13 +797,14 @@ export function attachRuntimeAccessibility(
     setAttribute(entry, 'aria-level', String(target.level));
     setAttribute(entry, 'aria-posinset', String(target.posInSet));
     setAttribute(entry, 'aria-setsize', String(target.setSize));
+    activeSelected = target.selected;
     if (activate) {
       entry.removeAttribute('aria-hidden');
       tree.removeAttribute('aria-hidden');
       surface.setAttribute('aria-activedescendant', entry.id);
       hideEntry(entries[activeSlot]);
       activeSlot = slot;
-      activeSlotVisible = true;
+      activeId = target.id;
     }
   }
 
@@ -769,6 +816,12 @@ export function attachRuntimeAccessibility(
     // still in progress. Reconcile again after it completes.
     if (refreshing) {
       refreshPending = true;
+      if (awaitingScene(controller)) {
+        // A formatter may be installing another scene. Update its active
+        // item synchronously without entering either host formatter again.
+        revision++;
+        syncDom(notify, true);
+      }
       return;
     }
     let failure: { error: unknown } | undefined;
@@ -812,26 +865,52 @@ export function attachRuntimeAccessibility(
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
-    const selectionChanged = !sameArray(nextSelection, selection);
     const viewChanged = nextTargets !== targets;
     const rebind = viewChanged || nextSnapshot !== snapshot || nextIndex !== index;
-    const presentationChanged = rebind && !samePyramidTargets(index, nextIndex);
+    const nextPlacement = placementVersion(nextIndex);
+    const moved = nextPlacement !== placement;
+    const presentationChanged = moved || (rebind && !samePyramidTargets(index, nextIndex));
     // Even when the ARIA tree is unchanged, traversal must use the new slots.
     if (rebind) {
+      const nextTraversal = installedTraversal(nextIndex);
       snapshot = nextSnapshot;
       index = nextIndex;
       targets = nextTargets;
-      traversal = undefined;
+      traversal = nextTraversal;
       fallbackIndex = undefined;
       fallbackScanWork = 0;
+    } else if (moved && nextIndex?.storage === 'snapshot') {
+      // The visible IDs and owners can stay unchanged even when their
+      // traversal order, directional neighbors and descriptions change.
+      if (traversal?.move) {
+        traversal.move(nextIndex.movedRank!);
+      } else {
+        traversal = undefined;
+      }
     }
+    placement = nextPlacement;
+    const awaitingNow = awaitingScene(controller);
+    let selectionChecked = false;
+    let selectionChanged = false;
+    function isSelectionChanged(): boolean {
+      if (!selectionChecked) {
+        selectionChecked = true;
+        selectionChanged = !sameArray(nextSelection, selection);
+      }
+      return selectionChanged;
+    }
+    const selected =
+      nextFocus !== null &&
+      nextSelection.length > 0 &&
+      (isControllerSelected(controller, nextFocus) ??
+        (!isSelectionChanged() ? selectedIds.has(nextFocus) : nextSelection.includes(nextFocus)));
     if (
       notify &&
       !activeDomDirty &&
-      !pendingAnnouncement &&
       !presentationChanged &&
-      !focusChanged &&
-      !selectionChanged
+      nextFocus === activeId &&
+      (nextFocus === null || selected === activeSelected) &&
+      (awaitingNow || (!activeViewDirty && !pendingFocus && !focusChanged && !isSelectionChanged()))
     ) {
       return;
     }
@@ -839,22 +918,78 @@ export function attachRuntimeAccessibility(
     if (presentationChanged) {
       // The lookup cache switches views before calling the host. A description
       // interrupted by sync() still owes the new view its own active slot.
+      announcementRevision++;
       activeViewDirty ||= viewChanged;
-      pendingAnnouncement = undefined;
+      pendingFocus = false;
       resetIntent();
       lives[0].textContent = '';
       lives[1].textContent = '';
     }
-    if (presentationChanged || focusChanged) {
+    const announceOwner = announcementRevision;
+    if (presentationChanged || activeId !== nextFocus) {
       focusedTarget = null;
     }
-    let previousIds: ReadonlySet<string> | null = null;
+    activeDomDirty = true;
+    const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
+    const focusUpdated = focusChanged || (activeViewDirty && target !== null);
+    let name = '';
+    let provisional = false;
+    let failure: { error: unknown } | undefined;
+    if (target) {
+      if (describeTarget && (owner !== revision || !stillCurrent(nextFocus, nextSelection))) {
+        return;
+      }
+      try {
+        // Commands during an upload still need the new active item. Call the
+        // host after upload so its exception reaches the application.
+        provisional = Boolean(
+          !fallback &&
+          describeTarget &&
+          awaitingScene(controller) &&
+          deferDescription?.() &&
+          awaitingScene(controller),
+        );
+        if (fallback || provisional) {
+          name = fallbackName(target);
+        } else if (owner === revision && stillCurrent(nextFocus, nextSelection)) {
+          name = displayName(target);
+        }
+      } catch (error) {
+        failure = { error };
+      }
+    }
+    if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
+      // The controller can queue the next notification until we return.
+      // Settle the active item before propagating a failed description.
+      refreshPending ||= owner === revision;
+      if (failure) {
+        throw failure.error;
+      }
+      return;
+    }
+    const descriptionFailed = Boolean(failure);
+    if (target && failure) {
+      name = fallbackName(target);
+    }
+    const awaiting = awaitingScene(controller);
+    renderActive(target, !awaiting && activeViewDirty, name);
+    focusedTarget = target;
+    if (awaiting) {
+      // Only the active item is provisional. Compare the eventual catalog
+      // with the last confirmed focus and selection, even across a second
+      // replacement that keeps the same IDs but supplies different names.
+      activeDomDirty = Boolean(fallback || provisional || failure);
+      if (failure) {
+        throw failure.error;
+      }
+      return;
+    }
+    activeViewDirty = false;
+    const changedSelection = isSelectionChanged();
     let nextIds = selectedIds;
     let singleDelta: SelectionDelta | undefined;
-    let cleared = false;
-    if (selectionChanged) {
+    if (changedSelection) {
       if (nextSelection.length === 0) {
-        cleared = selectedIds.size > 0;
         if (
           intent?.kind === 'toggle-off' &&
           selectedIds.size === 1 &&
@@ -870,47 +1005,93 @@ export function attachRuntimeAccessibility(
         if (delta !== undefined && delta.added !== selectedIds.has(delta.id)) {
           singleDelta = delta;
         } else {
-          previousIds = selectedIds;
           nextIds = new Set(nextSelection);
         }
       }
     }
-    activeDomDirty = true;
-    const selected =
-      nextFocus !== null &&
-      nextSelection.length > 0 &&
-      (singleDelta?.id === nextFocus ? singleDelta.added : nextIds.has(nextFocus));
-    const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
-    const focusUpdated = focusChanged || (activeViewDirty && target !== null);
-    let name = '';
-    let descriptionFailure: { error: unknown } | undefined;
-    if (target) {
-      if (describeTarget && (owner !== revision || !stillCurrent(nextFocus, nextSelection))) {
+    const announce =
+      !failure && !fallback && notify && surface.matches(':focus') && nextTargets !== null;
+    if (announce) {
+      const event = changedSelection
+        ? classifySelection(
+            selectedIds,
+            nextIds,
+            singleDelta,
+            nextSelection,
+            intent,
+            resolveAnnouncementInfo,
+          )
+        : null;
+      const messages: string[] = [];
+      const announceFocus = focusUpdated || pendingFocus;
+      try {
+        if (
+          announceFocus &&
+          owner === revision &&
+          !awaitingScene(controller) &&
+          stillCurrent(nextFocus, nextSelection)
+        ) {
+          const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
+          if (msg.length > 0) {
+            messages.push(msg);
+          }
+        }
+        if (
+          event &&
+          owner === revision &&
+          !awaitingScene(controller) &&
+          stillCurrent(nextFocus, nextSelection)
+        ) {
+          const msg = formatEvent(event);
+          if (msg.length > 0) {
+            messages.push(msg);
+          }
+        }
+      } catch (error) {
+        failure = { error };
+      }
+      if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
+        // Retry on the new catalog, resolving the target and its name there.
+        if (announceOwner === announcementRevision) {
+          pendingFocus = announceFocus;
+        }
+        if (owner === revision) {
+          refreshPending = true;
+        }
+        if (failure) {
+          throw failure.error;
+        }
         return;
       }
-      try {
-        name = fallback ? fallbackName(target) : displayName(target);
-      } catch (error) {
-        descriptionFailure = { error };
+      if (awaitingScene(controller)) {
+        // A nested same-snapshot offline bindScene must keep announcements
+        // pending until the new installation publishes. The active DOM item
+        // was already rendered above; controller.ts re-arms dirtySubscribe.
+        pendingFocus = announceFocus;
+        activeDomDirty = false;
+        if (failure) {
+          throw failure.error;
+        }
+        return;
+      }
+      if (!failure && messages.length > 0) {
+        publishLive(messages.join(' '));
       }
     }
-    if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
-      // The controller can queue the next notification until we return.
-      // Settle the active item before propagating a failed description.
-      refreshPending ||= owner === revision;
-      if (descriptionFailure) {
-        throw descriptionFailure.error;
-      }
-      return;
+    if (
+      failure ||
+      fallback ||
+      (!announce && nextIndex?.storage === 'pyramid' && (focusChanged || changedSelection))
+    ) {
+      lives[0].textContent = '';
+      lives[1].textContent = '';
     }
-    if (target && descriptionFailure) {
-      name = fallbackName(target);
-    }
-    renderActive(target, focusUpdated, name);
-    activeViewDirty = false;
-    // Commit the selection delta only after the description is accepted.
-    // A reentrant replacement must resolve pending announcements on its own index.
-    if (selectionChanged) {
+
+    // Only confirm a delta after both formatters have seen the same state.
+    // In particular, keep the previous set intact through a nested setScene.
+    pendingFocus = false;
+    activeDomDirty = descriptionFailed;
+    if (changedSelection) {
       if (nextSelection.length === 0) {
         selectedIds.clear();
       } else if (singleDelta) {
@@ -924,88 +1105,24 @@ export function attachRuntimeAccessibility(
       }
       selection = nextSelection;
     }
-    if (selectionChanged || focusChanged) {
+    if (changedSelection || focusChanged) {
       resetIntent();
     }
-    focusedTarget = target;
     focusedId = nextFocus;
-    const retry = pendingAnnouncement;
-    pendingAnnouncement = undefined;
-    activeDomDirty = !!descriptionFailure;
-    if (descriptionFailure || fallback) {
-      // A stable failure can retry its label on refresh. Stop oscillating
-      // descriptions at the default label until the next real change.
-      lives[0].textContent = '';
-      lives[1].textContent = '';
-      if (descriptionFailure) {
-        throw descriptionFailure.error;
-      }
-      return;
-    }
-    if (!notify || !surface.matches(':focus') || nextTargets === null) {
-      if (nextIndex?.storage === 'pyramid' && (focusChanged || selectionChanged)) {
-        lives[0].textContent = '';
-        lives[1].textContent = '';
-      }
-      return;
-    }
-    const passes = retry?.passes ?? 0;
-    if (passes >= MAX_FORMAT_PASSES) {
-      // An oscillating host formatter must not block input or leave a stale
-      // message behind. The active item already reflects the latest state.
-      lives[0].textContent = '';
-      lives[1].textContent = '';
-      return;
-    }
-    const selectionEvent = selectionChanged
-      ? classifySelection(
-          previousIds,
-          selectedIds,
-          singleDelta,
-          cleared,
-          intent,
-          resolveAnnouncementInfo,
-        )
-      : null;
-    const announceFocus = focusUpdated || retry?.focus === true;
-    const event = selectionEvent ?? retry?.selection ?? null;
-    const messages: string[] = [];
-    if (announceFocus && owner === revision && stillCurrent(nextFocus, nextSelection)) {
-      const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
-      if (msg.length > 0) {
-        messages.push(msg);
-      }
-    }
-    if (owner !== revision) {
-      return;
-    }
-    if (event && stillCurrent(nextFocus, nextSelection)) {
-      const msg = formatEvent(event);
-      if (msg.length > 0) {
-        messages.push(msg);
-      }
-    }
-    if (owner !== revision || disposed) {
-      return;
-    }
-    if (!stillCurrent(nextFocus, nextSelection)) {
-      // Keep the entire message until both formatters see the same state.
-      // Sorting a controlled selection has no membership delta of its own.
-      if (!disposed) {
-        pendingAnnouncement = { focus: announceFocus, selection: event, passes: passes + 1 };
-      }
-    } else if (messages.length > 0) {
-      publishLive(messages.join(' '));
+    if (failure) {
+      throw failure.error;
     }
   }
 
   function resetIntent(): void {
     pending = null;
+    cancelledWithEscape = false;
   }
 
   function resetKeyIntent(event: KeyboardEvent): void {
     if (!event.repeat) {
       pending = null;
+      cancelledWithEscape = false;
     }
   }
 
@@ -1122,6 +1239,21 @@ export function attachRuntimeAccessibility(
         }
         break;
       case 'Escape': {
+        if (unmodified && cancelPlacement) {
+          if (!repeat) {
+            try {
+              cancelledWithEscape = cancelPlacement();
+            } catch (error) {
+              cancelledWithEscape = true;
+              event.preventDefault();
+              throw error;
+            }
+          }
+          if (cancelledWithEscape) {
+            event.preventDefault();
+            return;
+          }
+        }
         const clearFocus = currentFocus !== null || awaitingFocus(controller);
         if (unmodified && (clearFocus || controller.selection.length > 0)) {
           event.preventDefault();

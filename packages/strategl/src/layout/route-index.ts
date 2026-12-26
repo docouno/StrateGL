@@ -325,18 +325,17 @@ function shelves(parent: Box, boxes: Box[]): number {
   return bottom;
 }
 
+/** Geometric address within the complete grid, including its reserve. */
 export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, u: number, v: number): number {
   const x = (u - grid.u) / SLOT_PITCH;
   const y = (v - grid.v) / SLOT_PITCH;
-  const slot = y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x);
   return Number.isInteger(x) &&
     Number.isInteger(y) &&
     x >= 0 &&
     x < grid.columns &&
     y >= 0 &&
-    y < grid.rows &&
-    slot < grid.occupied
-    ? slot
+    y < grid.rows
+    ? y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x)
     : -1;
 }
 
@@ -344,6 +343,7 @@ interface LeafCheck {
   readonly leaf: LayoutLeaf;
   readonly offset: number;
   units: number;
+  seen?: Set<number>;
   sites?: Box[];
   region?: Region;
 }
@@ -530,9 +530,16 @@ export function buildRouteEnds(
     const grid = block.leaf.grid;
     check(grid !== null, 'Missing routing grid');
     const slot = routingSlot(grid, u, v);
-    const index = block.offset + slot;
-    check(slot >= 0 && occupied[index] === 0, 'Invalid routing slot');
-    occupied[index] = 1;
+    check(slot >= 0, 'Invalid routing slot');
+    if (slot < grid.occupied) {
+      const index = block.offset + slot;
+      check(occupied[index] === 0, 'Invalid routing slot');
+      occupied[index] = 1;
+    } else {
+      const seen = (block.seen ??= new Set());
+      check(!seen.has(slot), 'Invalid routing slot');
+      seen.add(slot);
+    }
     block.units++;
   });
 

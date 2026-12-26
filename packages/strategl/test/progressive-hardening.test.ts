@@ -1193,8 +1193,7 @@ it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupl
     hScene,
     hWorld,
     'reentrant-h',
-    { footprint: false, ports: false, origin: false },
-    false,
+    { debug: { footprint: false, ports: false, origin: false } },
   );
   const origAttrs = hScene.nodes[0]!.attributes;
   Object.defineProperty(hScene.nodes[0]!, 'attributes', {

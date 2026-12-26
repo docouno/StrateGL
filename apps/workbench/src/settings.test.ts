@@ -45,6 +45,9 @@ it('scopes placement to one preset independently of the projection', () => {
     ...defaultSettings,
     scene: 'shared-corridors',
   });
+  expect(
+    serializeSettings({ ...parseSettings('?scene=placement&edit=0&lod=0'), scene: 'nested-graph' }),
+  ).toBe('?scene=nested-graph');
 });
 
 it.each(['labels-sparse', 'labels-dense', 'labels-regions', 'precomputed'])(
@@ -95,6 +98,15 @@ it('defaults invalid and repeated fields independently and keeps the explicit em
   const empty = parseSettings('?debug=none');
   expect(empty.debug).toEqual({ footprint: false, ports: false, origin: false });
   expect(serializeSettings(empty)).toBe('?debug=none');
+});
+
+it('uses the placement flags only on the editable fixture', () => {
+  const query = '?scene=placement&mode=plan&edit=0&lod=0';
+  const settings = parseSettings(query);
+  expect(settings).toMatchObject({ scene: 'placement', edit: false, lod: false });
+  expect(serializeSettings(settings)).toBe(query);
+  expect(parseSettings(query + '&edit=0&lod=invalid')).toMatchObject({ edit: true, lod: true });
+  expect(parseSettings('?edit=0&lod=0')).toEqual(defaultSettings);
 });
 
 it.each([

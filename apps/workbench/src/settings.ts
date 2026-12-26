@@ -11,6 +11,7 @@ export const sceneLabels = {
   'nested-graph': 'Nested graph',
   'placement-modes': 'Placement modes',
   'shared-corridors': 'Shared corridors',
+  placement: 'Move a node',
   'mermaid-flowchart': 'Mermaid · Flowchart',
   'routed-plan': 'Routed plan · Decision and merge',
   drakon: 'DRAKON · Review an algorithm',
@@ -48,6 +49,8 @@ export interface Settings {
   readonly night: boolean;
   readonly mono: boolean;
   readonly labels: boolean;
+  readonly edit: boolean;
+  readonly lod: boolean;
   readonly names: 'base' | 'multilingual';
   readonly motion: 'system' | 'reduce' | 'allow';
   readonly preview: 'iso' | 'plan' | 'both';
@@ -65,6 +68,8 @@ export const defaultSettings: Settings = {
   night: true,
   mono: false,
   labels: true,
+  edit: true,
+  lod: true,
   names: 'base',
   motion: 'system',
   preview: 'both',
@@ -99,7 +104,7 @@ export function parseSettings(search: string): Settings {
     const value = single(key);
     return options.find((option) => option === value) ?? fallback;
   }
-  function flag(key: 'night' | 'mono' | 'lit' | 'labels') {
+  function flag(key: 'night' | 'mono' | 'lit' | 'labels' | 'edit' | 'lod') {
     const value = single(key);
     return value === '1' ? true : value === '0' ? false : defaultSettings[key];
   }
@@ -116,6 +121,8 @@ export function parseSettings(search: string): Settings {
     night: flag('night'),
     mono: flag('mono'),
     labels: flag('labels'),
+    edit: scene === 'placement' ? flag('edit') : defaultSettings.edit,
+    lod: scene === 'placement' ? flag('lod') : defaultSettings.lod,
     names: choice('names', ['base', 'multilingual'], defaultSettings.names),
     motion: choice('motion', ['system', 'reduce', 'allow'], defaultSettings.motion),
     preview: choice('preview', ['iso', 'plan', 'both'], defaultSettings.preview),
@@ -143,7 +150,10 @@ function encode(value: Settings[keyof Settings]): string {
 export function serializeSettings(settings: Settings): string {
   const params = new URLSearchParams();
   for (const key of Object.keys(defaultSettings) as (keyof Settings)[]) {
-    if (key === 'placement' && settings.scene !== 'placement-modes') {
+    if (
+      (key === 'placement' && settings.scene !== 'placement-modes') ||
+      ((key === 'edit' || key === 'lod') && settings.scene !== 'placement')
+    ) {
       continue;
     }
     const value = encode(key === 'mode' && isPlan(settings.scene) ? 'plan' : settings[key]);
