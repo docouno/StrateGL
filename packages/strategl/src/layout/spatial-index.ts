@@ -1,7 +1,15 @@
-import { arrayBufferByteLength, check, isPlainObject, isResizableArrayBuffer } from '../guards.js';
+import {
+  arrayBufferByteLength,
+  check,
+  isPlainObject,
+  isResizableArrayBuffer,
+  typedArrayLength,
+} from '../guards.js';
 import type { ObjectColumns } from './columns.js';
 import {
+  createTreeRefit,
   INDEX_BATCH,
+  packTree,
   packTreeSteps,
   RADIX_SORT_THRESHOLD,
   SPATIAL_NODE_SIZE,
@@ -10,7 +18,7 @@ import {
   validatePackedTree,
 } from './packed-tree.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
-import type { SceneSnapshot } from './snapshot.js';
+import type { Chunk, SceneSnapshot } from './snapshot.js';
 import { drain } from './steps.js';
 import {
   validateSceneSnapshot,
@@ -70,7 +78,11 @@ export interface DecodedSpatialIndex extends SectionCounts, IndexViews {
   fragmentTreeValidated: boolean;
   /** Null when all chunk entity trees are already trusted (same-thread build). */
   validatedEntityChunks: Uint8Array | null;
+  /** Private replacements for variable-size entity sections in a placement installation. */
+  entitySections?: readonly (EntitySection | undefined)[];
 }
+
+type EntitySection = Pick<IndexViews, 'entityTreeBoxes' | 'entityTreeLevels' | 'entityTreeIndices'>;
 
 const MAGIC = 0x53474931; // SGI1
 const VERSION = 1;
@@ -475,6 +487,51 @@ function* writeObjectLeaves(
 
 export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   return drain(buildSpatialIndexFromStructure(validateSceneSnapshot(snapshot)));
+}
+
+/** The installation owns this index. A change in one section's size never shifts another. */
+export function createSpatialEditor(index: SpatialIndex): (ci: number, chunk: Chunk) => () => void {
+  const tree = decodeSpatialIndex(index);
+  const sections = new Array<EntitySection | undefined>(tree.chunkCount);
+  tree.entitySections = sections;
+  const refit = createTreeRefit({
+    dimensions: 3,
+    boxes: tree.chunkTreeBoxes,
+    indices: tree.chunkTreeIndices,
+    levels: tree.chunkTreeLevels,
+  });
+  return (ci: number, chunk: Chunk): (() => void) => {
+    const nodes = typedArrayLength(chunk.nodes.entityIndex);
+    const landmarks = tree.chunkLandmarkCounts[ci]!;
+    const count = nodes + landmarks;
+    const size = treeNodeCount(count);
+    const leaves = new Float32Array(count * 6);
+    drain(writeObjectLeaves(chunk.nodes, nodes, 0, leaves));
+    drain(writeObjectLeaves(chunk.landmarks, landmarks, nodes, leaves));
+    const boxes = new Float32Array(size * 6);
+    const indices = new Uint32Array(size);
+    const levels = new Uint32Array(treeLevelCount(count));
+    packTree(
+      { dimensions: 3, boxes, indices, levels },
+      0,
+      0,
+      count,
+      leaves,
+      new Uint32Array(count),
+      new Uint32Array(count >= RADIX_SORT_THRESHOLD ? count : 0),
+      new Uint32Array(count >= RADIX_SORT_THRESHOLD ? 256 : 0),
+    );
+    const section = {
+      entityTreeBoxes: boxes,
+      entityTreeIndices: indices,
+      entityTreeLevels: levels,
+    };
+    return () => {
+      tree.chunkNodeCounts[ci] = nodes;
+      sections[ci] = section;
+      refit(ci, chunk.bounds);
+    };
+  };
 }
 
 /** Build SpatialIndex directly from a freshly packed progressive snapshot without re-validating it. */

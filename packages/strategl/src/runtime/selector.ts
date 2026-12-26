@@ -2,7 +2,7 @@ import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
 import type { Bounds } from '../layout/snapshot.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
-import type { SummaryRegion, SummaryTree } from '../layout/summary.js';
+import type { SummaryModel, SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import type { WallSelection } from './wall-selection.js';
 import type { PyramidView } from './pyramid-view.js';
@@ -137,7 +137,7 @@ function summaryThreshold(retained: number | undefined): number {
   return retained ? CLOSE_PITCH : OPEN_PITCH;
 }
 
-function reaches(pitch: number, threshold: number): boolean {
+export function reaches(pitch: number, threshold: number): boolean {
   return pitch >= threshold - 4 * Number.EPSILON * threshold;
 }
 
@@ -150,7 +150,7 @@ export interface RuntimeSummaryRegion extends SummaryRegion {
   readonly unloaded?: boolean;
 }
 
-export interface RuntimeSummaryTree extends SummaryTree {
+export interface RuntimeSummaryTree extends SummaryTree, Pick<SummaryModel, 'raisedPortZ'> {
   readonly regions: readonly RuntimeSummaryRegion[];
   /** True when terminals only supply Coarse pages (no Full detail pages). */
   readonly coarseOnly?: boolean;
@@ -160,12 +160,13 @@ export interface RuntimeSummaryTree extends SummaryTree {
 // even if only one corner intersects. A set of objects contributes one slot pitch.
 export function visibleExtent(
   index: TargetIndex,
-  regions: readonly RuntimeSummaryRegion[],
+  model: RuntimeSummaryTree,
   root: number,
   camera: CameraView,
   retained?: Uint32Array,
   includeUnloaded = false,
 ): number {
+  const { regions } = model;
   const part = regions[root]!;
   let best = 0;
   for (let i = root; i < part.end && best < part.extent;) {
@@ -205,7 +206,7 @@ export function visibleExtent(
         }
       } else {
         for (const rank of child.rows) {
-          if (visibleContent(index, camera, rank, 0)) {
+          if (visibleContent(index, camera, rank, 0, model.raisedPortZ)) {
             best = SLOT_PITCH;
             break;
           }
@@ -273,7 +274,7 @@ function focusRegion(
     old > primary &&
     old < owner.end &&
     reaches(pitch, CLOSE_PITCH) &&
-    visibleExtent(index, regions, old, camera)
+    visibleExtent(index, model, old, camera)
   ) {
     // The last frontier can now have children. Extend the chosen path
     // through this delivery without requiring another focus command.
@@ -287,7 +288,7 @@ function focusRegion(
     let nearest = Infinity;
     for (const j of regions[i]!.children) {
       const child = regions[j]!;
-      if (!visibleExtent(index, regions, j, camera, retained)) {
+      if (!visibleExtent(index, model, j, camera, retained)) {
         continue;
       }
       if (j <= old && old < child.end) {
@@ -612,7 +613,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         prioritize(i, upper, false, retained);
         return;
       }
-      const pitch = camera.cellPitchCss(full ? 1 : visibleExtent(index, regions, i, camera));
+      const pitch = camera.cellPitchCss(full ? 1 : visibleExtent(index, model, i, camera));
       if (!reaches(pitch, threshold)) {
         if (precomputed && !replay) {
           coverage.missed.push(part.partId!);
@@ -702,7 +703,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         if (!prior || (i !== root && !openOrder[regions[i]!.parent])) {
           continue;
         }
-        const extent = visibleExtent(index, regions, i, camera, undefined, true);
+        const extent = visibleExtent(index, model, i, camera, undefined, true);
         if (reaches(camera.cellPitchCss(extent), CLOSE_PITCH)) {
           held.push(i);
           openOrder[i] = prior;

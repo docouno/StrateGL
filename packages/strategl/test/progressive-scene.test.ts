@@ -39,7 +39,16 @@ import { summaryGraph } from './summary-fixture.js';
 
 vi.mock('../src/render/webgl-renderer.js', () => ({
   WebGLRenderer: class {
-    readonly resources = { check() {} };
+    readonly resources: { check: () => void };
+    constructor(gl?: { NO_ERROR?: number; getError?: () => number }) {
+      this.resources = {
+        check() {
+          if (gl?.getError && gl.getError() !== (gl.NO_ERROR ?? 0)) {
+            throw new Error('Mock GL error');
+          }
+        },
+      };
+    }
     poll() {
       return true;
     }
@@ -50,12 +59,25 @@ vi.mock('../src/render/webgl-renderer.js', () => ({
   },
 }));
 vi.mock('../src/runtime/surface-size.js', () => ({
-  observeRuntimeSurface: () => ({ readSize: () => ({ width: 0, height: 0 }) }),
+  observeRuntimeSurface: () => ({
+    readSize: () => ({ width: 0, height: 0 }),
+    sizeIsCurrent: () => true,
+  }),
 }));
 vi.mock('../src/runtime/input.js', () => ({
   attachRuntimeInput: () => ({
+    placement: {
+      active: false,
+      revision: 0,
+      cancel: () => false,
+      prepare() {},
+      release() {},
+    },
+    detach() {},
     reset() {},
     prepareHover() {},
+    commitHover() {},
+    discardHover() {},
     recordHover() {},
     commit() {},
     flush() {},
@@ -79,6 +101,7 @@ it('keeps frame interruption and resolve tracking on the engine-owned backend', 
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = create(canvas as unknown as HTMLCanvasElement);
     expect(backend).not.toHaveProperty('interruptDraw');
+    expect(backend).not.toHaveProperty('hasBindings');
     expect(backend).not.toHaveProperty('enteredResolve');
     expect(backend).not.toHaveProperty('didEnterResolve');
     backend.dispose();
@@ -137,6 +160,448 @@ it('does not restart shader polling after disposal during a context restore', ()
     expect(backend.state).toBe('disposed');
     expect(vi.getTimerCount()).toBe(0);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('rolls back publishCatalog when commitSceneChunks throws online or nested', () => {
+  vi.useFakeTimers();
+  const gl = {
+    NO_ERROR: 0,
+    RENDERER: 0x1f01,
+    getError: () => 0,
+    getParameter: () => 'MockGL',
+    isContextLost: () => false,
+    getExtension: () => null,
+  };
+  const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+  const backend = webgl.createOwnedWebGL2Backend(canvas as unknown as HTMLCanvasElement, {});
+  try {
+    vi.runAllTimers();
+    expect(backend.state).toBe('ready');
+    const published: string[] = [];
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          throw new Error('online boom');
+        },
+        false,
+        () => published.push('online-failed'),
+      ),
+    ).toThrow('online boom');
+    expect(published).toEqual([]);
+
+    backend.commitSceneChunks(
+      () => {
+        expect(() =>
+          backend.commitSceneChunks(
+            () => {
+              throw new Error('nested boom');
+            },
+            false,
+            () => published.push('nested-failed'),
+          ),
+        ).toThrow('nested boom');
+      },
+      false,
+      (online) => published.push('outer:' + online),
+    );
+    expect(published).toEqual(['outer:true']);
+  } finally {
+    backend.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('routes nested offline commitSceneChunks through publishCatalog without mid-update or stale publishes', () => {
+  const gl = {
+    NO_ERROR: 0,
+    RENDERER: 0x1f01,
+    getError: () => 0,
+    getParameter: () => 'MockGL',
+    isContextLost: () => true,
+    getExtension: () => null,
+  };
+  const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+  const backend = webgl.createOwnedWebGL2Backend(canvas as unknown as HTMLCanvasElement, {});
+  try {
+    expect(backend.state).toBe('lost');
+    const events: string[] = [];
+
+    // 1. Nested offline commit defers inner publish until outer finishes and drops superseded outer publish.
+    backend.commitSceneChunks(
+      () => {
+        events.push('outer:start:' + backend.hasBindings());
+        backend.commitSceneChunks(
+          () => {
+            events.push('inner:body:' + backend.hasBindings());
+          },
+          false,
+          (online) => events.push('inner:publish:' + online),
+        );
+        events.push('outer:after-inner:' + backend.hasBindings());
+      },
+      false,
+      (online) => events.push('outer:publish:' + online),
+    );
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual([
+      'outer:start:true',
+      'inner:body:true',
+      'outer:after-inner:true',
+      'inner:publish:false',
+    ]);
+
+    // 2. Throwing nested offline commit rolls back publishCatalog to outer publish.
+    events.length = 0;
+    backend.commitSceneChunks(
+      () => {
+        expect(() =>
+          backend.commitSceneChunks(
+            () => {
+              throw new Error('offline inner boom');
+            },
+            false,
+            () => events.push('inner:failed'),
+          ),
+        ).toThrow('offline inner boom');
+      },
+      false,
+      (online) => events.push('outer:publish:' + online),
+    );
+    expect(events).toEqual(['outer:publish:false']);
+
+    // 3. Standalone throwing offline commit publishes nothing.
+    events.length = 0;
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          throw new Error('offline standalone boom');
+        },
+        false,
+        () => events.push('standalone:failed'),
+      ),
+    ).toThrow('offline standalone boom');
+    expect(events).toEqual([]);
+
+    // 4. Outer throw after a committed inner offline update still drains inner publish while preserving outer error.
+    events.length = 0;
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          backend.commitSceneChunks(
+            () => {},
+            false,
+            (online) => events.push('committed-inner:' + online),
+          );
+          throw new Error('outer after inner boom');
+        },
+        false,
+        () => events.push('outer:stale'),
+      ),
+    ).toThrow('outer after inner boom');
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual(['committed-inner:false']);
+
+    // 5. Same-function-reference outer throw after a committed inner offline update keeps the inner publish.
+    events.length = 0;
+    const sharedOffline = (online: boolean) => events.push('shared:' + online);
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          backend.commitSceneChunks(() => {}, false, sharedOffline);
+          throw new Error('shared offline outer boom');
+        },
+        false,
+        sharedOffline,
+      ),
+    ).toThrow('shared offline outer boom');
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual(['shared:false']);
+  } finally {
+    backend.dispose();
+  }
+});
+
+it('defers publishCatalog through batchSceneChunks across mid-batch context loss and preserves same-callback inner commits', () => {
+  vi.useFakeTimers();
+  let lost = false;
+  const gl = {
+    NO_ERROR: 0,
+    RENDERER: 0x1f01,
+    getError: () => 0,
+    getParameter: () => 'MockGL',
+    isContextLost: () => lost,
+    getExtension: () => null,
+  };
+  const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+  const backend = webgl.createOwnedWebGL2Backend(canvas as unknown as HTMLCanvasElement, {});
+  try {
+    vi.runAllTimers();
+    expect(backend.state).toBe('ready');
+    const events: string[] = [];
+
+    // 1. Same-function-reference rollback online: outer throw after committed inner still invokes inner publish.
+    const sharedOnline = (online: boolean) => events.push('shared:' + online);
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          backend.commitSceneChunks(() => {}, false, sharedOnline);
+          throw new Error('shared online outer boom');
+        },
+        false,
+        sharedOnline,
+      ),
+    ).toThrow('shared online outer boom');
+    expect(events).toEqual(['shared:true']);
+
+    // 2. Context loss during commitSceneChunks inside batchSceneChunks must not flush mid-batch,
+    // and a follow-up offline commitSceneChunks inside the same batchSceneChunks must keep hasBindings() === true.
+    events.length = 0;
+    backend.batchSceneChunks(() => {
+      backend.commitSceneChunks(
+        () => {
+          lost = true;
+          canvas.dispatchEvent(new Event('webglcontextlost'));
+        },
+        false,
+        (online) => events.push('outer-lost:' + online),
+      );
+      events.push('between-commits:hasBindings=' + backend.hasBindings());
+      backend.commitSceneChunks(
+        () => {
+          events.push('inner-offline:hasBindings=' + backend.hasBindings());
+        },
+        false,
+        (online) => events.push('inner-offline:' + online),
+      );
+      events.push('end-of-batch:hasBindings=' + backend.hasBindings());
+    });
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual([
+      'between-commits:hasBindings=false',
+      'inner-offline:hasBindings=true',
+      'end-of-batch:hasBindings=false',
+      'inner-offline:false',
+    ]);
+
+    // 3. No-op onlyIfMutated batchSceneChunks must not invoke pendingPublish if context.isContextLost()
+    // synchronously disposes the backend during exit flush.
+    const canvas2 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost() {
+          if (disposeOnCheck) {
+            disposeOnCheck = false;
+            backend2.dispose();
+          }
+          return false;
+        },
+      }),
+    });
+    let disposeOnCheck = false;
+    const backend2 = webgl.createOwnedWebGL2Backend(canvas2 as unknown as HTMLCanvasElement, {});
+    const events2: string[] = [];
+    try {
+      vi.runAllTimers();
+      expect(backend2.state).toBe('ready');
+      backend2.batchSceneChunks(() => {
+        backend2.commitSceneChunks(
+          () => {},
+          true,
+          (online) => events2.push('disposed:' + online),
+        );
+        disposeOnCheck = true;
+      }, true);
+      expect(disposeOnCheck).toBe(false);
+      expect(backend2.state).toBe('disposed');
+      expect(events2).toEqual([]);
+    } finally {
+      backend2.dispose();
+    }
+
+    // 4. No-op onlyIfMutated batchSceneChunks must deliver online=false if context.isContextLost()
+    //    synchronously dispatches webglcontextlost + webglcontextrestored (moving state to 'pending').
+    let flipToPending = false;
+    const canvas3 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost() {
+          if (flipToPending) {
+            flipToPending = false;
+            canvas3.dispatchEvent(new Event('webglcontextlost'));
+            canvas3.dispatchEvent(new Event('webglcontextrestored'));
+          }
+          return false;
+        },
+      }),
+    });
+    const backend3 = webgl.createOwnedWebGL2Backend(canvas3 as unknown as HTMLCanvasElement, {});
+    const events3: string[] = [];
+    try {
+      vi.runAllTimers();
+      expect(backend3.state).toBe('ready');
+      backend3.batchSceneChunks(() => {
+        backend3.commitSceneChunks(
+          () => {},
+          true,
+          (online) => events3.push('pending:' + online),
+        );
+        flipToPending = true;
+      }, true);
+      expect(flipToPending).toBe(false);
+      expect(backend3.state).toBe('pending');
+      expect(events3).toEqual(['pending:false']);
+    } finally {
+      backend3.dispose();
+    }
+
+    // 5. Nested online commitSceneChunks(..., false, publish) inside batchSceneChunks(..., true)
+    //    must flush resources.check() on commit so OUT_OF_MEMORY fails the backend immediately
+    //    and suppresses publish.
+    let failNextCheck = false;
+    const canvas4 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost: () => false,
+        getError() {
+          if (failNextCheck) {
+            failNextCheck = false;
+            return 0x0505;
+          }
+          return 0;
+        },
+      }),
+    });
+    const backend4 = webgl.createOwnedWebGL2Backend(canvas4 as unknown as HTMLCanvasElement, {});
+    const events4: string[] = [];
+    let stateDuringBatch = '';
+    try {
+      vi.runAllTimers();
+      expect(backend4.state).toBe('ready');
+      backend4.batchSceneChunks(() => {
+        backend4.commitSceneChunks(
+          () => {
+            failNextCheck = true;
+          },
+          false,
+          (online) => events4.push('oom:' + online),
+        );
+        stateDuringBatch = backend4.state;
+      }, true);
+      expect(failNextCheck).toBe(false);
+      expect(stateDuringBatch).toBe('failed');
+      expect(backend4.state).toBe('failed');
+      expect(events4).toEqual([]);
+    } finally {
+      backend4.dispose();
+    }
+
+    // 6. Reentrant GPU writes queued during flushGpu inside nested batchSceneChunks +
+    //    commitSceneChunks must be drained before resources.check() (failing immediately on
+    //    reentrant OOM and using a single gl.getError() round trip on success).
+    for (const oomOnReentrant of [true, false] as const) {
+      let getErrorCalls5 = 0;
+      let reentrantFailed5 = false;
+      const canvas5 = Object.assign(new EventTarget(), {
+        getContext: () => ({
+          ...gl,
+          isContextLost: () => false,
+          getError() {
+            getErrorCalls5++;
+            return reentrantFailed5 ? 0x0505 : 0;
+          },
+        }),
+      });
+      const backend5 = webgl.createOwnedWebGL2Backend(canvas5 as unknown as HTMLCanvasElement, {});
+      let atlasCalls = 0;
+      const atlasSpy = vi.spyOn(WebGLRenderer.prototype, 'setAtlas').mockImplementation(() => {
+        if (++atlasCalls === 1) {
+          backend5.setMaterialAtlas(null);
+        } else if (atlasCalls === 2 && oomOnReentrant) {
+          reentrantFailed5 = true;
+        }
+      });
+      const events5: string[] = [];
+      let stateDuringBatch5 = '';
+      try {
+        vi.runAllTimers();
+        expect(backend5.state).toBe('ready');
+        getErrorCalls5 = 0;
+        backend5.batchSceneChunks(() => {
+          backend5.commitSceneChunks(
+            () => {
+              backend5.setMaterialAtlas(null);
+            },
+            true,
+            (online) => events5.push('reentrant:' + online),
+          );
+          stateDuringBatch5 = backend5.state;
+        }, true);
+        expect(atlasCalls).toBe(2);
+        expect(getErrorCalls5).toBe(1);
+        if (oomOnReentrant) {
+          expect(stateDuringBatch5).toBe('failed');
+          expect(backend5.state).toBe('failed');
+          expect(events5).toEqual([]);
+        } else {
+          expect(stateDuringBatch5).toBe('ready');
+          expect(events5).toEqual(['reentrant:true']);
+        }
+      } finally {
+        atlasSpy.mockRestore();
+        backend5.dispose();
+      }
+    }
+
+    // 7. A replacement commitSceneChunks installed synchronously during deliverPublish's
+    //    context.isContextLost() probe must supersede the outgoing publish callback so stale
+    //    pub1 is never delivered out of order after pub2.
+    let replaceOnLostCheck = false;
+    let lost6 = false;
+    const events6: string[] = [];
+    const canvas6 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost() {
+          if (replaceOnLostCheck) {
+            replaceOnLostCheck = false;
+            lost6 = true;
+            canvas6.dispatchEvent(new Event('webglcontextlost'));
+          }
+          return lost6;
+        },
+      }),
+    });
+    const backend6 = webgl.createOwnedWebGL2Backend(canvas6 as unknown as HTMLCanvasElement, {
+      onStateChange(nextState) {
+        if (nextState === 'lost') {
+          backend6.commitSceneChunks(
+            () => {},
+            false,
+            (online) => events6.push('pub2:' + online),
+          );
+        }
+      },
+    });
+    try {
+      vi.runAllTimers();
+      expect(backend6.state).toBe('ready');
+      backend6.batchSceneChunks(() => {
+        backend6.commitSceneChunks(
+          () => {},
+          true,
+          (online) => events6.push('pub1:' + online),
+        );
+        replaceOnLostCheck = true;
+      }, true);
+      expect(replaceOnLostCheck).toBe(false);
+      expect(events6).toEqual(['pub2:false']);
+    } finally {
+      backend6.dispose();
+    }
+  } finally {
+    backend.dispose();
     vi.useRealTimers();
   }
 });
@@ -479,11 +944,14 @@ function graphSurface() {
     };
   });
   const base = renderer();
-  const batch = vi.fn((apply: () => void) => {
-    const before = base.pages.size;
-    apply();
-    return before - base.pages.size;
-  });
+  const batch = vi.fn(
+    (apply: () => void, _onlyIfMutated?: boolean, publish?: (online: boolean) => void) => {
+      const before = base.pages.size;
+      apply();
+      publish?.(true);
+      return before - base.pages.size;
+    },
+  );
   const install = vi.spyOn(base, 'installSceneChunk');
   const count = (ids: readonly string[]) =>
     ids.reduce((sum, id) => sum + base.instanceCount(id), 0);
@@ -516,6 +984,7 @@ function graphSurface() {
     resizeDrawingBuffer() {
       return false;
     },
+    hasBindings: () => false,
     didEnterResolve: () => false,
     interruptDraw() {},
     dispose() {},
@@ -1029,7 +1498,7 @@ function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
     delivery.phase === 'complete'
       ? buildTargetIndex(delivery.snapshot)
       : buildOverviewTargets(delivery);
-  const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+  const highlights = createHighlights(backend, index.snapshot, world, 'lines', { lod: true });
   function draw(budget: number) {
     const chunks: string[] = [];
     const paint = worldPalette(world, camera.mode, 'dark', false, camera.cellPitchCss(1));
@@ -1393,7 +1862,7 @@ it.each(['plan', 'isometric'] as const)(
         delivery.phase === 'overview'
           ? buildOverviewTargets(delivery)
           : buildTargetIndex(delivery.snapshot);
-      const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+      const highlights = createHighlights(backend, index.snapshot, world, 'lines', { lod: true });
       highlights.sync(buildHighlights(index, [], 'R', 'tower').targets);
       function draw(budget: number) {
         const chunks: string[] = [];
@@ -1449,7 +1918,7 @@ function frame(
   backend: ReturnType<typeof renderer>,
   fromOverview = false,
 ) {
-  const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+  const highlights = createHighlights(backend, index.snapshot, world, 'lines', { lod: true });
   const targets = ['R', 'tower'];
   highlights.sync(buildHighlights(index, targets, null, 'tower').targets);
   return createLodFrame(
@@ -1613,7 +2082,7 @@ it('keeps the hovered peak coarse through handoff without resolving a full conto
     const view = frame(binding, index, camera, backend, delivery === second).prepare(0, 0, false);
     expect(view.detailAt(first.root.peak!.rank)).toBe('coarse');
     const resolved = vi.spyOn(assemblies, 'resolveAssemblyOutline');
-    const highlights = createHighlights(backend, index.snapshot, world, 'hover:', {}, true);
+    const highlights = createHighlights(backend, index.snapshot, world, 'hover:', { lod: true });
     highlights.sync(buildHighlights(index, [], 'tower', null).targets);
     const used = new Set<string>();
     for (const mode of ['plan', 'isometric'] as const) {
@@ -1899,4 +2368,66 @@ it('renders valid heightEnvelope at MAX_VOLUME_EXTENT (2^32) in isometric and ac
   const rows = lodFrame.append(view, ids);
   expect(rows).not.toBeNull();
   expect(rows!).toBeGreaterThan(0);
+});
+
+it('invokes PlacementOptions.onInstall unbound with frozen policy and guards setScene(null) disposal', () => {
+  const snapA = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const snapB = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const prepared = prepareScene(snapA, world, 'frozen-policy', {
+    placement: { baseKey: 'frozen', canMove: () => true },
+  });
+  expect(Object.isFrozen(prepared.placementOptions)).toBe(true);
+
+  const receivers: unknown[] = [];
+  const makePlacement = (baseKey: string) => ({
+    baseKey,
+    canMove: () => true,
+    onInstall(this: unknown) {
+      receivers.push(this);
+    },
+  });
+  const engine = mount(container(), {
+    scene: snapA,
+    worldPack: Prisms,
+    placement: makePlacement('mount-key'),
+  });
+  try {
+    engine.setScene(snapB, { placement: makePlacement('set-scene-key') });
+    expect(receivers).toEqual([undefined, undefined]);
+
+    // Untyped getter on setScene(null, options) disposing the engine must throw alive(), not crash.
+    const hostile = {
+      get placement() {
+        engine.dispose();
+        return undefined;
+      },
+    };
+    expect(() =>
+      (engine.setScene as (scene: null, options?: unknown) => void)(null, hostile),
+    ).toThrow('Engine is disposed');
+  } finally {
+    if (engine.getStats().state !== 'disposed') {
+      engine.dispose();
+    }
+  }
 });

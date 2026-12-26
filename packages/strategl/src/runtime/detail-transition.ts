@@ -59,7 +59,7 @@ function refresh(
       continue;
     }
     // Both a field and a summary block can outlive the last visible child.
-    if (state !== SUMMARY && desired <= SUMMARY && !visibleExtent(index, regions, i, camera)) {
+    if (state !== SUMMARY && desired <= SUMMARY && !visibleExtent(index, model, i, camera)) {
       state = SUMMARY;
     }
     level[i] = state;

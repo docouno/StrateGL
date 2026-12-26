@@ -74,11 +74,7 @@ test('direct mode draws target layer before interaction, restores on unselect, p
     snapshot,
     world,
     'dir/',
-    {},
-    false,
-    undefined,
-    undefined,
-    index,
+    { index },
   );
   const unsub = subscribeHighlightChanges(controller, (changes) => {
     if (changes) {
@@ -152,11 +148,7 @@ test('LOD target highlights skip promoted SUMMARY peaks (including OverviewBindi
     binding.snapshot,
     world,
     'lod/',
-    {},
-    true,
-    undefined,
-    undefined,
-    index,
+    { lod: true, index },
   );
   const camera = createViewportCamera({ mode: 'isometric', widthCss: 800, heightCss: 600 });
   camera.fitBounds(binding.bounds!, { durationMs: 0 });
@@ -237,11 +229,7 @@ test('LOD target highlights skip promoted SUMMARY peaks (including OverviewBindi
     ovIndex.snapshot,
     world,
     'ov/',
-    {},
-    true,
-    undefined,
-    undefined,
-    ovIndex,
+    { lod: true, index: ovIndex },
   );
   ovHighlights.syncTargetHighlights([ovDelivery.root.peak!.id]);
   const ovOut: string[] = [];
@@ -320,17 +308,11 @@ test('LOD frame respects budget priority (mandatory > hover > target > debug) an
     () => true,
   );
   const index = getControllerTargetIndex(controller)!;
-  const highlights = createHighlights(
-    backend,
-    binding.snapshot,
-    world,
-    'hl/',
-    { footprint: true },
-    true,
-    undefined,
-    undefined,
+  const highlights = createHighlights(backend, binding.snapshot, world, 'hl/', {
+    debug: { footprint: true },
+    lod: true,
     index,
-  );
+  });
   controller.select('n0');
   controller.setHover('n1');
   highlights.sync(controller.getHighlights());
@@ -513,17 +495,10 @@ test('LOD frame respects budget priority (mandatory > hover > target > debug) an
     () => true,
   );
   const tightIndex = getControllerTargetIndex(tightCtrl.controller)!;
-  const tightHighlights = createHighlights(
-    tightBackend,
-    tightBinding.snapshot,
-    world,
-    'thl/',
-    {},
-    true,
-    undefined,
-    undefined,
-    tightIndex,
-  );
+  const tightHighlights = createHighlights(tightBackend, tightBinding.snapshot, world, 'thl/', {
+    lod: true,
+    index: tightIndex,
+  });
   tightCtrl.controller.select('n0');
   tightCtrl.controller.setHover('n1');
   tightHighlights.sync(tightCtrl.controller.getHighlights());
@@ -606,17 +581,11 @@ test('PyramidContours inherits targetEntries independently of entries and drops 
     cam.fitBounds(binding.bounds, { durationMs: 0 });
     const { regions, regionByFragment } = binding.snapshot.model;
     const views = createRegionView(idx, binding.overview);
-    const hl = createHighlights(
-      backend,
-      binding.snapshot,
-      world,
-      't/',
-      {},
-      true,
-      prev?.retained,
-      undefined,
-      idx,
-    );
+    const hl = createHighlights(backend, binding.snapshot, world, 't/', {
+      lod: true,
+      previous: prev?.retained,
+      index: idx,
+    });
     hl.sync(buildHighlights(idx, ['R'], null, null).targets);
     hl.syncTargetHighlights(['B', 'A2']);
     const level = Uint8Array.from(regions, (r) =>
@@ -681,11 +650,7 @@ test('reentrant syncTargetHighlights([]) from entity.attributes getter rolls bac
     binding.snapshot,
     world,
     're/',
-    {},
-    true,
-    undefined,
-    undefined,
-    index,
+    { lod: true, index },
   );
   highlights.syncTargetHighlights(['n0', 'n1']);
   const attrs = binding.snapshot.nodes[1]!.attributes;
@@ -748,11 +713,7 @@ test('direct mode appendChunks orders target layer globally before interaction l
     snapshot,
     world,
     'mc/',
-    {},
-    false,
-    undefined,
-    undefined,
-    index,
+    { index },
   );
   const controller = createInteractionController({ snapshot });
   const unsub = subscribeHighlightChanges(controller, (changes) => {
@@ -812,11 +773,7 @@ test('LOD tight budget skips an oversized container target without starving smal
     binding.snapshot,
     world,
     'sk/',
-    {},
-    true,
-    undefined,
-    undefined,
-    index,
+    { lod: true, index },
   );
   // Make targetIds larger than slots.length so visitLod takes the preorder slots branch where slots[0] === 'root'.
   highlights.syncTargetHighlights(['root', 'n0', 'n1', 'ghost-1', 'ghost-2', 'ghost-3', 'ghost-4']);
@@ -882,11 +839,7 @@ test('LOD targetEntries evicts off-screen target chunks to stay bounded across r
     binding.snapshot,
     world,
     'cap/',
-    {},
-    true,
-    undefined,
-    undefined,
-    index,
+    { lod: true, index },
   );
   highlights.syncTargetHighlights(nodes.map((n) => n.id));
   const { regions } = binding.overview!.model;
@@ -981,11 +934,7 @@ test('docked unary wrapper chains coalesce target highlights and yield when a si
     binding.snapshot,
     world,
     'dk/',
-    {},
-    false,
-    undefined,
-    binding,
-    index,
+    { docked: binding.docked, stepContours: binding.drawing?.contours, index },
   );
   const controller = createInteractionController({ snapshot: binding.snapshot });
   const unsub = subscribeHighlightChanges(controller, (changes) => {
@@ -1053,11 +1002,12 @@ test('docked unary wrapper chains coalesce target highlights and yield when a si
     lodBinding.snapshot,
     world,
     'dkl/',
-    {},
-    true,
-    undefined,
-    lodBinding,
-    lodIndex,
+    {
+      lod: true,
+      docked: lodBinding.docked,
+      stepContours: lodBinding.drawing?.contours,
+      index: lodIndex,
+    },
   );
   const lodController = createInteractionController({ snapshot: lodBinding.snapshot });
   const lodViews = createRegionView(lodIndex, lodBinding.overview!);
@@ -1132,11 +1082,7 @@ test('LOD isometric target highlights allocate only isometric pages (zero unused
     binding.snapshot,
     world,
     'iso/',
-    {},
-    true,
-    undefined,
-    binding,
-    index,
+    { lod: true, docked: binding.docked, stepContours: binding.drawing?.contours, index },
   );
   const views = createRegionView(index, binding.overview!);
   const camera = createViewportCamera({ mode: 'isometric', widthCss: 800, heightCss: 600 });
@@ -1205,11 +1151,7 @@ test('LOD isometric tight budget caps cold silhouette probes and reuses warm pie
     binding.snapshot,
     world,
     'cap/',
-    {},
-    true,
-    undefined,
-    binding,
-    index,
+    { lod: true, docked: binding.docked, stepContours: binding.drawing?.contours, index },
   );
   const views = createRegionView(index, binding.overview!);
   const camera = createViewportCamera({ mode: 'isometric', widthCss: 800, heightCss: 600 });
@@ -1277,11 +1219,7 @@ test('resolves a coincident wrapper chain once per target pass', () => {
     binding.snapshot,
     world,
     'chain/',
-    {},
-    true,
-    undefined,
-    binding,
-    index,
+    { lod: true, docked: binding.docked, stepContours: binding.drawing?.contours, index },
   );
   const ids = wrappers.map((w) => w.id);
   expect(binding.docked?.get(ids[0]!)).toEqual(ids);
@@ -1352,17 +1290,11 @@ test('ages offscreen contours across consecutive pyramid installations of new le
     parts.set(id, openPyramidPart(buffers.get(id)!, { kind: 'child', entry }, limits));
     binding = binding.stage(parts);
     const index = buildPyramidTargetIndex(binding.snapshot);
-    const highlights = createHighlights(
-      backend,
-      binding.snapshot,
-      world,
-      'age/',
-      {},
-      true,
-      previous?.retained,
-      undefined,
+    const highlights = createHighlights(backend, binding.snapshot, world, 'age/', {
+      lod: true,
+      previous: previous?.retained,
       index,
-    );
+    });
     highlights.syncTargetHighlights(ids);
     camera.fitBounds(entry.summary.bounds, { durationMs: 0 });
     const regions = binding.snapshot.model.regions;

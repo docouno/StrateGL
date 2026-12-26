@@ -49,6 +49,12 @@ export interface InstancePage {
   visible: number;
 }
 
+export interface ChunkInstances {
+  readonly pages: InstancePage[];
+  readonly portTops: Float64Array;
+  readonly ordinals: Uint32Array | undefined;
+}
+
 export interface ObjectEntry {
   readonly region: number;
   readonly rank: number;
@@ -223,16 +229,16 @@ export function prepareRows(
 // For direct scenes only reorder already rank-sorted rows by their plan layer.
 export function groupRegionRows(
   rows: PreparedRow[],
-  regions: Int32Array | undefined,
+  regionFor: ((rank: number) => number) | undefined,
   plan: Uint32Array | undefined,
 ): Uint32Array | undefined {
-  if (!regions && !plan?.length) {
+  if (!regionFor && !plan?.length) {
     return;
   }
-  const key = (i: number) => (regions ? regions[rows[i]!.rank]! : plan![i]!);
+  const key = (i: number) => (regionFor ? regionFor(rows[i]!.rank) : plan![i]!);
   let grouped = true;
   for (let i = 1; i < rows.length; i++) {
-    if (!regions && rows[i - 1]!.rank > rows[i]!.rank) {
+    if (!regionFor && rows[i - 1]!.rank > rows[i]!.rank) {
       return;
     }
     grouped &&= key(i - 1) <= key(i);
@@ -246,17 +252,24 @@ export function groupRegionRows(
   }
 }
 
+interface InstancePacking {
+  readonly editable: boolean;
+  readonly regionFor: ((rank: number) => number) | undefined;
+  readonly order: Uint32Array | undefined;
+  readonly ordered: PlanRun[];
+  readonly put: (entry: ObjectEntry) => void;
+  readonly register: (id: string, descriptor: RenderChunk) => void;
+  readonly retain:
+    ((first: number, end: number, region: number) => InstancePage | undefined) | undefined;
+}
+
 export function prepareInstances(
   rows: PreparedRow[],
   origin: Float64Array,
   chunkBounds: Bounds,
   fallback: string,
   prefix: string,
-  objects: ObjectEntry[],
-  register: (id: string, descriptor: RenderChunk) => void,
-  regionByRank: Int32Array | undefined,
-  order: Uint32Array | undefined,
-  ordered: PlanRun[],
+  { editable, put, register, regionFor, order, ordered, retain }: InstancePacking,
 ): InstancePage[] {
   const u0 = origin[0];
   const v0 = origin[1];
@@ -264,6 +277,7 @@ export function prepareInstances(
   const originU = u0;
   const originV = v0;
   const pages: InstancePage[] = [];
+  const grid = editable || !!regionFor;
 
   function install(page: Page, plan: boolean, bounds: Bounds) {
     register(page.id, {
@@ -287,7 +301,7 @@ export function prepareInstances(
     return i;
   }
   for (let start = 0; start < rows.length;) {
-    const region = regionByRank?.[rows[start]!.rank] ?? -1;
+    const region = regionFor?.(rows[start]!.rank) ?? -1;
     let portCount = 0;
     let fullRows = 0;
     let maxHeightZ = 0;
@@ -295,7 +309,7 @@ export function prepareInstances(
     while (
       end < rows.length &&
       end - start < INSTANCE_PAGE_SIZE &&
-      (regionByRank?.[rows[end]!.rank] ?? -1) === region
+      (regionFor?.(rows[end]!.rank) ?? -1) === region
     ) {
       const row = rows[end]!;
       const count = row.record.ports.length;
@@ -306,21 +320,29 @@ export function prepareInstances(
       }
       portCount += count;
       fullRows += capacity;
-      if (regionByRank) {
+      if (grid) {
         maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
       }
       end++;
     }
+    const previous = retain?.(start, end, region);
+    if (previous) {
+      pages.push({ ...previous, first: start, end, visible: 0 });
+      start = end;
+      continue;
+    }
     // Grid objects are grounded. Ports and unrelated pages sharing this
     // chunk may extend much higher and must not consume depth precision.
-    const bounds = regionByRank ? { ...chunkBounds, minZ: 0, maxHeightZ } : chunkBounds;
-    const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
-    const coarsePage = makePage(prefix + ':coarse:' + start, end - start, fallback);
+    const bounds = grid ? { ...chunkBounds, minZ: 0, maxHeightZ } : chunkBounds;
+    // Inserting an earlier rank must not claim an unchanged page's IDs.
+    const key = editable ? rows[start]!.rank : start;
+    const fullPage = makePage(prefix + ':full:' + key, fullRows, fallback);
+    const coarsePage = makePage(prefix + ':coarse:' + key, end - start, fallback);
     let plan: string | PlanRun[] = order ? [] : '';
     let offset = 0;
     for (let first = start; first < end;) {
       const next = runEnd(first, end);
-      const planPage = makePage(prefix + ':plan:' + first, next - first, fallback);
+      const planPage = makePage(prefix + ':plan:' + (order ? first : key), next - first, fallback);
       for (let i = first; i < next; i++) {
         const entry = rows[i]!;
         const { request, u, v, z, recipe } = entry;
@@ -328,7 +350,7 @@ export function prepareInstances(
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        objects[entry.rank] = {
+        put({
           region,
           rank: entry.rank,
           request,
@@ -341,7 +363,7 @@ export function prepareInstances(
             { page: planPage, offset: i - first, capacity: 1 },
           ],
           mappedAttributes: recipe.mappedAttributes,
-        };
+        });
         offset += capacity;
       }
       install(planPage, true, bounds);
@@ -360,7 +382,7 @@ export function prepareInstances(
     install(fullPage, false, bounds);
     install(coarsePage, false, bounds);
     // Separate uploads still share one culling decision and one LOD price.
-    const decor = prefix + ':decor:' + pages.length;
+    const decor = prefix + ':decor:' + (editable ? key : pages.length);
     pages.push({
       first: start,
       end,

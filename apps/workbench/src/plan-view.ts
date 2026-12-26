@@ -38,7 +38,12 @@ export function planStatus(
 export function hasPlan(engine: Engine, { diagram }: Plan) {
   const { interaction } = engine;
   const target = interaction.getTarget(diagram.containerId);
-  return !interaction.installation && target?.storage === 'snapshot' && target.kind === 'container';
+  return (
+    !interaction.installation &&
+    !engine.placement &&
+    target?.storage === 'snapshot' &&
+    target.kind === 'container'
+  );
 }
 
 // Try the space below the shortcuts and the space alongside them.

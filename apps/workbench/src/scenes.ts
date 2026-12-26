@@ -72,10 +72,11 @@ export function prepareSource(
   {
     scene,
     placement,
+    lod,
     edition,
     access,
     cache,
-  }: Pick<Settings, 'scene' | 'placement' | 'edition' | 'access' | 'cache'>,
+  }: Pick<Settings, 'scene' | 'placement' | 'lod' | 'edition' | 'access' | 'cache'>,
   revision: number,
   onMapAbort: () => void,
 ) {
@@ -95,7 +96,10 @@ export function prepareSource(
     return overlayRegionsScene(edition, access, cache, onMapAbort);
   }
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
-    return { kind: 'placed' as const, ...preparePreset(scene, placement, revision) };
+    return {
+      kind: 'placed' as const,
+      ...preparePreset(scene, { placement, lod, geometryRevision: revision }),
+    };
   }
   const large = scene === 'progressive-100k';
   const graph: GraphSource = {
@@ -206,9 +210,44 @@ function sharedCorridors(): GraphLayout {
   );
 }
 
+function placementGrid(): GraphLayout {
+  // The open rows straddle the chunk boundary at v = 16. The two fixed
+  // reference points flank a free destination on the penultimate row.
+  const names = new Map([
+    [0, 'A'],
+    [1, 'B'],
+    [45, 'Gate'],
+    [47, 'Pier'],
+  ]);
+  return layoutGraph(
+    {
+      containers: [{ id: 'Harbor', parentId: null }],
+      nodes: Array.from({ length: 65 }, (_, i) => ({
+        id: names.get(i) ?? 'N' + i,
+        containerId: 'Harbor',
+        heightEnvelope: i === 0 ? 1.5 : 1,
+        attributes: { metric: names.has(i) ? 1 : (i % 4) / 8 },
+        ...(i === 0 && {
+          ports: [{ id: 'out', side: 'vMax' as const, u: 0.5, v: 1, z: 0 }],
+        }),
+      })),
+      landmarks: [],
+      edges: [
+        {
+          id: 'Link',
+          source: { entityId: 'A', portId: 'out' },
+          target: { entityId: 'B' },
+          directed: true,
+        },
+      ],
+    },
+    { minFreeSlots: 16 },
+  );
+}
+
 export function buildPreset(
   scene: PlacedPreset,
-  placement = defaultSettings.placement,
+  { placement = defaultSettings.placement, lod = true } = {},
 ): {
   readonly input: PlacedScene | GraphLayout;
   readonly placed: PlacedScene;
@@ -228,6 +267,23 @@ export function buildPreset(
       input: layout,
       placed: layout.scene,
       options: { routing: true, lod: { maxInstances: 512 } },
+    };
+  }
+  if (scene === 'placement') {
+    const layout = placementGrid();
+    return {
+      input: layout,
+      placed: layout.scene,
+      options: {
+        routing: true,
+        ...(lod && { lod: { maxInstances: 2_048 } }),
+        labels: ['A', 'B', 'Gate', 'Pier'].map((id, i) => ({
+          id,
+          text: id,
+          kind: 'node',
+          priority: 4 - i,
+        })),
+      },
     };
   }
   const preset = lodPresets[scene];
@@ -284,8 +340,7 @@ export function buildPreset(
 
 export function preparePreset(
   scene: PlacedPreset,
-  placement = defaultSettings.placement,
-  geometryRevision = 0,
+  { placement = defaultSettings.placement, lod = true, geometryRevision = 0 } = {},
 ): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
@@ -293,7 +348,7 @@ export function preparePreset(
   labels?: typeof regionNames;
   specimenSource: SpecimenSource;
 } {
-  const { input, ...preset } = buildPreset(scene, placement);
+  const { input, ...preset } = buildPreset(scene, { placement, lod });
   const { placed } = preset;
   const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
   const snapshot = packScene(input, { geometryRevision });

@@ -204,7 +204,7 @@ export function readAttachedArrayBuffer(buffer: unknown): ArrayBuffer {
   return buffer;
 }
 
-function isBufferList(
+export function isBufferList(
   entry: ArrayBuffer | readonly ArrayBuffer[],
 ): entry is readonly ArrayBuffer[] {
   return Array.isArray(entry);

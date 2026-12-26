@@ -132,7 +132,7 @@ export function createSnapshotEditor(
   );
 }
 
-function defineAttribute(attrs: object, key: string, value: Scalar): void {
+export function defineAttribute(attrs: object, key: string, value: Scalar): void {
   // Define an own data property even for keys such as "__proto__" after structured clone.
   Object.defineProperty(attrs, key, {
     value,

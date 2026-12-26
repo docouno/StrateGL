@@ -48,7 +48,6 @@ function editHighlightedEntity(count: number) {
     snapshot,
     compileWorldPack(Prisms),
     'scene/',
-    {},
   );
   highlights.sync(controller.getHighlights());
   const indices = [
@@ -133,7 +132,6 @@ test('stops flushing when a chunk removal synchronously disposes highlights', ()
     snapshot,
     compileWorldPack(Prisms),
     'scene/',
-    {},
   );
   highlights.sync(controller.getHighlights());
   controller.clearSelection();
@@ -181,8 +179,7 @@ test.each([
     snapshot,
     compileWorldPack(Prisms),
     'scene/',
-    {},
-    lod,
+    { lod },
   );
   highlights.sync(controller.getHighlights());
   if (lod) {
@@ -234,8 +231,7 @@ function highlightFixture(snapshot: SceneSnapshot, lod = true) {
     snapshot,
     compileWorldPack(Prisms),
     'lod/',
-    {},
-    lod,
+    { lod },
   );
   const camera = {
     mode: 'isometric' as ViewMode,

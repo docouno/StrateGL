@@ -44,6 +44,7 @@ export interface LabelPlacer {
     budget: number,
     dynamic?: DynamicText,
     canSubmit?: () => boolean,
+    markers?: Masks,
   ): LabelBatches;
   commit(): void;
   clearShown(): void;
@@ -69,6 +70,12 @@ export function createLabelPlacer(): LabelPlacer {
   const box = { left: 0, top: 0, right: 0, bottom: 0 };
   const axes = { ux: 0, uy: 0, vx: 0, vy: 0 };
   const viewport = { width: 0, height: 0, iso: false, scale: 0 };
+
+  function reserveMasks({ masks, maskCount }: Masks): void {
+    for (let i = 0; i < maskCount; i++) {
+      grid.add(masks[i]!, -1);
+    }
+  }
 
   function fits(gap: number): boolean {
     return (
@@ -272,7 +279,19 @@ export function createLabelPlacer(): LabelPlacer {
         }
       }
     },
-    prepare(binding, renderer, frame, previews, chunks, detail, view, budget, dynamic, canSubmit) {
+    prepare(
+      binding,
+      renderer,
+      frame,
+      previews,
+      chunks,
+      detail,
+      view,
+      budget,
+      dynamic,
+      canSubmit,
+      markers,
+    ) {
       discard();
       batches.msdf = false;
       batches.sdf = batches.runs = undefined;
@@ -293,8 +312,9 @@ export function createLabelPlacer(): LabelPlacer {
         viewport.scale = viewport.iso ? camera.zoom / 2 : camera.zoom;
       }
       grid.reset(viewport.width, viewport.height);
-      for (let i = 0; i < previews.maskCount; i++) {
-        grid.add(previews.masks[i]!, -1);
+      reserveMasks(previews);
+      if (markers) {
+        reserveMasks(markers);
       }
       const visibleCount = binding.collect(camera, chunks, detail, view);
       const quota = viewport.width * viewport.height * AREA_SHARE;

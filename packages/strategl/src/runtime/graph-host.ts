@@ -163,7 +163,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
           const { state } = renderer;
           return state === 'pending' ||
             state === 'lost' ||
-            (state === 'ready' && renderer.contextLost)
+            (state === 'ready' && (renderer.contextLost || renderer.state !== 'ready'))
             ? wait
             : undefined;
         },
@@ -191,11 +191,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
             targets.snapshot,
             binding.world,
             'highlight:' + id,
-            host.getDebug(),
-            true,
-            undefined,
-            undefined,
-            targets,
+            { debug: host.getDebug(), lod: true, index: targets },
           );
           overlay.syncTargetHighlights(host.getHighlightedTargetIds());
           dropPending();
@@ -246,6 +242,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       const { pack, world } = host.getWorld();
       // A pre-aborted graph skips input preparation but still replaces the scene.
       check(options?.routing === undefined, 'Routing requires a packed layout snapshot');
+      check(options?.placement === undefined, 'Placement requires a packed grid snapshot');
       const job = new Opening(source, {
         pack,
         heightSpec: getHeightSpec(world),

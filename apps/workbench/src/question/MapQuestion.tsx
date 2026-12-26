@@ -35,6 +35,7 @@ interface Props {
   metricsOpen: boolean;
   mapError: boolean;
   revealMap: (point?: ScreenPoint) => void;
+  onLayout?: (run: () => void) => void;
 }
 
 const EXACT_LINE_THRESHOLD = 6;
@@ -131,6 +132,7 @@ function QuestionView({
   metricsOpen,
   mapError,
   revealMap,
+  onLayout,
   lines,
   setLines,
 }: ViewProps) {
@@ -398,16 +400,22 @@ function QuestionView({
   }, [enabled, revealMap, save, session, store, visit]);
 
   useLayoutEffect(() => {
-    commands.current?.display({
-      question,
-      showLines: lines,
-      authorizedIds,
-      focusedMatchId: validFocusedMatch,
-      containerCounts,
-      containerLabels,
-      overviewMode,
-      assetsOpen: drawer === 'assets',
-    });
+    const run = () =>
+      commands.current?.display({
+        question,
+        showLines: lines,
+        authorizedIds,
+        focusedMatchId: validFocusedMatch,
+        containerCounts,
+        containerLabels,
+        overviewMode,
+        assetsOpen: drawer === 'assets',
+      });
+    if (onLayout) {
+      onLayout(run);
+    } else {
+      run();
+    }
   }, [
     question,
     lines,
@@ -425,6 +433,7 @@ function QuestionView({
     session,
     store,
     visit,
+    onLayout,
   ]);
 
   useLayoutEffect(() => {

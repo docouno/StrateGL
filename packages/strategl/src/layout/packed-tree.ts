@@ -1,4 +1,5 @@
 import { check } from '../guards.js';
+import type { Bounds } from './snapshot.js';
 import { drain } from './steps.js';
 
 export const SPATIAL_NODE_SIZE = 16;
@@ -153,6 +154,73 @@ function packSmallTree(
   levels[levelOffset] = leafCount;
 }
 
+function coverChildren(
+  boxes: PackedTree['boxes'],
+  dimensions: number,
+  parent: number,
+  first: number,
+  end: number,
+): void {
+  const stride = 2 * dimensions;
+  const target = parent * stride;
+  const source = first * stride;
+  for (let axis = 0; axis < dimensions; axis++) {
+    const hi = axis + dimensions;
+    let min = boxes[source + axis]!;
+    let max = boxes[source + hi]!;
+    for (let child = first + 1; child < end; child++) {
+      const offset = child * stride;
+      min = Math.min(min, boxes[offset + axis]!);
+      max = Math.max(max, boxes[offset + hi]!);
+    }
+    boxes[target + axis] = min;
+    boxes[target + hi] = max;
+  }
+}
+
+/** Refit one leaf of a fixed partition by its original, pre-sort index. */
+export function createTreeRefit({
+  boxes,
+  levels,
+  indices,
+}: PackedTree & { readonly dimensions: 3; readonly boxes: Float64Array }): (
+  index: number,
+  bounds: Bounds,
+) => void {
+  const positions = new Uint32Array(levels[0] ?? 0);
+  for (let i = 0; i < positions.length; i++) {
+    positions[indices[i]!] = i;
+  }
+  return (index: number, bounds: Bounds): void => {
+    let node = positions[index]!;
+    const offset = node * 6;
+    if (
+      boxes[offset] === bounds.minU &&
+      boxes[offset + 1] === bounds.minV &&
+      boxes[offset + 2] === bounds.minZ &&
+      boxes[offset + 3] === bounds.maxU &&
+      boxes[offset + 4] === bounds.maxV &&
+      boxes[offset + 5] === bounds.maxHeightZ
+    ) {
+      return;
+    }
+    boxes[offset] = bounds.minU;
+    boxes[offset + 1] = bounds.minV;
+    boxes[offset + 2] = bounds.minZ;
+    boxes[offset + 3] = bounds.maxU;
+    boxes[offset + 4] = bounds.maxV;
+    boxes[offset + 5] = bounds.maxHeightZ;
+    let start = 0;
+    for (let level = 0; level + 1 < levels.length; level++) {
+      const end = levels[level]!;
+      node = end + Math.floor((node - start) / SPATIAL_NODE_SIZE);
+      const first = indices[node]!;
+      coverChildren(boxes, 3, node, first, Math.min(end, first + SPATIAL_NODE_SIZE));
+      start = end;
+    }
+  };
+}
+
 export function packTree(
   tree: PackedTree,
   nodeOffset: number,
@@ -255,20 +323,14 @@ export function* packTreeSteps(
         yield;
       }
       indices[nodeOffset + parent] = child;
-      const target = (nodeOffset + parent) * stride;
-      const source = (nodeOffset + child) * stride;
-      for (let field = 0; field < stride; field++) {
-        boxes[target + field] = boxes[source + field]!;
-      }
       const childEnd = Math.min(end, child + SPATIAL_NODE_SIZE);
-      for (let sibling = child + 1; sibling < childEnd; sibling++) {
-        const offset = (nodeOffset + sibling) * stride;
-        for (let axis = 0; axis < dimensions; axis++) {
-          boxes[target + axis] = Math.min(boxes[target + axis]!, boxes[offset + axis]!);
-          const hi = axis + dimensions;
-          boxes[target + hi] = Math.max(boxes[target + hi]!, boxes[offset + hi]!);
-        }
-      }
+      coverChildren(
+        boxes,
+        dimensions,
+        nodeOffset + parent,
+        nodeOffset + child,
+        nodeOffset + childEnd,
+      );
     }
     first = end;
     end = parent;

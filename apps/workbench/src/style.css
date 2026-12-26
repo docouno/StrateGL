@@ -48,6 +48,10 @@ main {
   font-weight: 680;
   letter-spacing: -0.025em;
 }
+.brand.editing {
+  pointer-events: auto;
+  user-select: none;
+}
 .brand-symbol {
   font-size: 24px;
   color: var(--accent);
@@ -312,6 +316,109 @@ a:focus-visible,
 .graph-actions {
   margin-top: 12px;
 }
+/* Share the available height when actions and metrics occupy the same side. */
+main:has(> .placement-panel) {
+  --hud-gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--hud-gap);
+  padding: 66px 16px max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+.placement-panel {
+  position: relative;
+  align-self: flex-end;
+  flex: none;
+  /* Reserve the 34px HUD toggle, 30px of metrics and their 6px gap. */
+  max-height: calc(100% - var(--hud-gap) - 70px);
+  overflow: auto;
+  width: min(300px, calc(100vw - 32px));
+  padding: 12px;
+  font-size: 13px;
+  background: var(--panel);
+  border: 1px solid var(--stroke);
+  border-radius: 9px;
+}
+.placement-panel:has(+ .panel.open) {
+  align-self: flex-start;
+}
+.placement-panel ~ .perf-hud {
+  position: static;
+  align-self: flex-start;
+  min-height: 0;
+  margin-top: auto;
+}
+@media (min-width: 640px) {
+  .placement-panel:has(+ .panel.closed) ~ .perf-hud {
+    position: absolute;
+  }
+}
+.placement-panel .placement-actions,
+.controls .placement-actions {
+  display: grid;
+  gap: 10px;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  border: 0;
+}
+.controls .placement-actions {
+  margin: 12px 0 16px;
+}
+/* Keep the focus ring and the surrounding row clear of the scroll edge. */
+.placement-actions :focus-visible {
+  scroll-margin-block: 4px;
+}
+/* A press outside the map can enable a disabled action before release.
+   Start it on the row, while letting Cancel keep its own press. */
+.placement-actions[data-placing='true'] button:disabled {
+  pointer-events: none;
+}
+.placement-options,
+.placement-options label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 13px;
+}
+.placement-options input {
+  accent-color: var(--accent);
+}
+.placement-options button {
+  margin-left: auto;
+  background: transparent;
+  border: 0;
+  padding: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  text-decoration: underline;
+}
+.placement-feedback {
+  display: grid;
+  gap: inherit;
+}
+.panel > .placement-feedback {
+  display: none;
+}
+.placement-feedback [role='status'] {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.placement-actions strong {
+  color: var(--text);
+}
+.placement-feedback [role='alert'] {
+  color: #ffce99;
+}
+.placement-actions .choices button {
+  flex: auto;
+}
+.placement-actions .choices button:enabled {
+  background: var(--active);
+  color: var(--accent);
+}
 .panel nav button:disabled,
 .controls button:disabled,
 .controls button[aria-disabled='true'] {
@@ -372,6 +479,111 @@ main > .workbench-error {
   flex-direction: row;
   align-items: center;
   gap: 12px;
+}
+/* Allow 300px for actions, 350px for Assets and three 16px gaps. */
+@media (max-width: 697px) {
+  .placement-panel:has(+ .panel.open) {
+    display: none;
+  }
+  /* The exposed map still accepts a drag beside Assets. */
+  .panel > .placement-feedback {
+    display: grid;
+    gap: 4px;
+    padding: 6px 12px;
+    background: var(--panel-raised);
+    border-bottom: 1px solid var(--stroke);
+  }
+  @media (max-height: 480px) {
+    /* A multiline warning must leave room to scroll the catalog. */
+    .placement-feedback + .specimens .specimen-options {
+      max-height: 60%;
+      overflow: auto;
+      scroll-padding-block: 4px;
+      padding-block: 4px;
+      row-gap: 4px;
+    }
+  }
+}
+@media (max-height: 480px) {
+  .brand.editing .brand-product {
+    display: none;
+  }
+  main:has(> .placement-panel) {
+    --hud-gap: 4px;
+    padding-block: 52px max(8px, env(safe-area-inset-bottom));
+  }
+  main:has(> .placement-panel) > :is(.brand, .panel.closed) {
+    top: 8px;
+  }
+  /* Keep a focused command, its result and a two-line warning together. */
+  .placement-panel {
+    padding-block: 6px;
+    font-size: 12px;
+    line-height: 1.25;
+  }
+  .placement-panel .placement-actions,
+  .placement-panel .placement-feedback [role='status'] {
+    gap: 2px;
+  }
+  .placement-panel ~ .perf-hud .perf-hud-metrics {
+    padding-block: 4px;
+  }
+}
+@media (max-height: 239px) {
+  /* Use the heading's space for the HUD toggle. Keep its popover behind
+     the placement panel unless the user focuses the HUD itself. */
+  main:has(> .placement-panel) {
+    padding-block: 44px max(4px, env(safe-area-inset-bottom));
+  }
+  main:has(> .placement-panel) .brand {
+    display: none;
+  }
+  .placement-panel ~ .perf-hud {
+    position: absolute;
+    top: 10px;
+    bottom: auto;
+  }
+  .placement-panel ~ .perf-hud .perf-hud-toggle {
+    grid-row: 1;
+  }
+  .placement-panel {
+    z-index: 3;
+    max-height: 100%;
+    padding-block: 4px;
+  }
+  .panel.open {
+    top: 4px;
+    bottom: 4px;
+  }
+  .panel nav {
+    padding: 2px;
+  }
+  .panel nav button {
+    padding: 2px 8px;
+    font-size: 12px;
+    line-height: 1.2;
+  }
+  .panel nav .close {
+    padding: 0 8px;
+    font-size: 15px;
+    line-height: 1.2;
+  }
+  .controls section {
+    padding: 6px 12px;
+  }
+  .placement-panel .choices button,
+  .controls .placement-actions .choices button {
+    padding-block: 2px;
+  }
+  .placement-panel ~ .perf-hud:focus-within {
+    z-index: 4;
+  }
+  .controls .placement-actions,
+  .placement-actions .placement-feedback [role='status'] {
+    gap: 2px;
+    font-size: 12px;
+    line-height: 1.25;
+  }
 }
 @media (max-width: 560px) {
   .brand-product {

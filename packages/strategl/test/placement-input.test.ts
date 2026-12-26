@@ -1,0 +1,3422 @@
+import { expect, it, vi } from 'vitest';
+import {
+  createInteractionControllerWithLifetime,
+  getNativeInput,
+} from '../src/interaction/controller.js';
+import { pickScene } from '../src/interaction/pick.js';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
+import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '../src/layout.js';
+import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { placementRegion } from '../src/layout/summary.js';
+import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
+import { INSTANCE_STRIDE, SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import { attachRuntimeInput } from '../src/runtime/input.js';
+import { createPlacementRuntime, type PlacementPreview } from '../src/runtime/placement.js';
+import { createPlacementInput } from '../src/runtime/placement-input.js';
+import { visibleMarker } from '../src/runtime/placement-overlay.js';
+import { createPreviews } from '../src/runtime/previews.js';
+import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
+import { prepareScene } from '../src/runtime/scene.js';
+import { createSelector, visibleExtent } from '../src/runtime/selector.js';
+import { visibleNode, visibleSummaryBlocks } from '../src/runtime/visibility.js';
+import { createViewportCamera } from '../src/viewport/camera.js';
+import { createSurfaceKeys } from '../src/viewport/surface-events.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+
+const world = compileWorldPack(Prisms);
+const first = { explicitContainerId: 'root', localU: 1, localV: 3 };
+const second = { ...first, localU: 3 };
+
+function mountInput(
+  origin = 0,
+  adaptive = false,
+  reserve = 1,
+  layout?: GraphLayout,
+  withPreview = true,
+  initial?: PlacementState,
+) {
+  const events: (PlacementPreview | 'change' | null)[] = [];
+  const host = {
+    visible: true,
+    allowed: true,
+    canMove: undefined as ((id: string) => boolean) | undefined,
+    onView: undefined as (() => void) | undefined,
+    onSample: undefined as (() => void) | undefined,
+    canPick: () => true,
+    focus: () => true,
+    onPreview: (p: PlacementPreview | null) => {
+      events.push(p);
+    },
+  };
+  const graph =
+    layout ??
+    layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: Array.from({ length: 4 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { origin: { u: origin, v: origin }, minFreeSlots: reserve },
+    );
+  const scene = prepareScene(packScene(graph), world, 'test', {
+    ...(adaptive && { lod: { maxInstances: 500 } }),
+    placement: {
+      baseKey: 'fixture',
+      ...(initial && { initial }),
+      canMove: (id) => (host.canMove ? host.canMove(id) : host.allowed),
+      ...(withPreview && { onPreview: (p: PlacementPreview | null) => host.onPreview(p) }),
+      onChange: () => events.push('change'),
+    },
+  });
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: origin + 3,
+    centerV: origin + 3,
+    widthCss: 600,
+    heightCss: 600,
+    zoom: 60,
+  });
+  const overlays = new Map<string, RenderOverlay>();
+  const chunks = new Map<string, RenderChunk>();
+  const renderer = {
+    setChunk(id: string, value: RenderChunk | null) {
+      if (value) {
+        chunks.set(id, value);
+      } else {
+        chunks.delete(id);
+        overlays.delete(id);
+      }
+    },
+    setOverlay: vi.fn((id: string, value: RenderOverlay | null) => {
+      if (value) {
+        overlays.set(id, value);
+      }
+    }),
+  };
+  let regions: RegionView | undefined;
+  const runtime = createPlacementRuntime({
+    scene: () => scene,
+    ready: () => true,
+    active: () => input.active,
+    begin: (id) => input.begin(id),
+    cancel: () => input.cancel(),
+    publish(_binding, draft, accepted) {
+      draft.commit();
+      accepted();
+    },
+  });
+  const invalidate = vi.fn();
+  const abandon = vi.fn();
+  function sample(x: number, y: number) {
+    return { x, y, hit: pickScene(scene, camera, x, y, 'full', undefined, regions)! };
+  }
+  const pick = vi.fn((x: number, y: number) => {
+    host.onSample?.();
+    return host.visible ? sample(x, y) : null;
+  });
+  const input: ReturnType<typeof createPlacementInput> = createPlacementInput(
+    {
+      scene: () => scene,
+      regions: () => regions,
+      directDetail: () => 'full',
+      previewsReady: () => true,
+      allow: runtime.allow,
+      move: runtime.move,
+      invalidate,
+    },
+    {
+      view: () => {
+        host.onView?.();
+        return camera;
+      },
+      canPick: () => host.canPick(),
+      shapeRevision: () => 1,
+      exposed: (view, x, y) =>
+        x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
+          ? { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, marginX: 1 / 16, marginY: 1 / 16 }
+          : null,
+      sample: pick,
+      owns: () => host.visible,
+      remember: () => 0,
+      preview(deliver) {
+        deliver();
+      },
+      needsHover: () => false,
+      focus: () => host.focus(),
+      abandon,
+    },
+  );
+  runtime.install();
+  const editor = runtime.editor!;
+
+  function frame(budget = Infinity, summary: boolean | number = false) {
+    if (scene.overview) {
+      const index = buildTargetIndex(scene.snapshot, scene.targets);
+      const { regions: parts } = scene.overview.model;
+      const level = Uint8Array.from(parts, (part) =>
+        part.children.length ? OPEN : part.count ? FULL : SUMMARY,
+      );
+      let active: number[];
+      if (summary === true) {
+        level.fill(0);
+        level[0] = SUMMARY;
+        active = [0];
+      } else {
+        if (typeof summary === 'number') {
+          level[summary] = SUMMARY;
+        }
+        active = Array.from(level.keys());
+      }
+      regions = createRegionView(index, scene.overview).prepare(camera, {
+        level,
+        active,
+        requiredInstances: null,
+      });
+    }
+    const overlay = input.prepare(renderer, camera, regions, budget, 'full');
+    const ids: string[] = [];
+    overlay?.append(ids);
+    expect(overlay?.maskCount ?? 0).toBe(ids.length);
+    const lines = ids.flatMap((id) => overlays.get(id)!.polylines);
+    const count = lines.reduce((price, p) => price + p.segments.length / SEGMENT_STRIDE, 0);
+    expect(overlay?.cost ?? 0).toBe(count);
+    input.commit();
+    input.flush();
+    return count;
+  }
+
+  function press(x: number, y: number) {
+    return input.press(
+      {
+        pointerId: 7,
+        isPrimary: true,
+        pointerType: 'mouse',
+        shiftKey: false,
+        clientX: x,
+        clientY: y,
+      },
+      sample(x, y).hit,
+      x,
+      y,
+    );
+  }
+  frame();
+  return {
+    scene,
+    editor,
+    host,
+    input,
+    camera,
+    events,
+    pick,
+    press,
+    frame,
+    invalidate,
+    abandon,
+    renderer,
+    chunks,
+  };
+}
+
+// Plan centers are (210,210) for n0, (210,330) and (330,330) for the two holes.
+it('requires a frame of the final drop target and leaves no stale overlay', () => {
+  const { press, input, editor, events, invalidate, renderer, frame, chunks } = mountInput();
+  const drag = press(210, 210)!;
+  drag.move(210, 330, true);
+  expect(frame()).toBe(8);
+  expect(events).toHaveLength(1);
+  drag.move(215, 330, true);
+  expect(invalidate).toHaveBeenCalledTimes(1);
+  drag.move(270, 330, true);
+  expect(frame()).toBe(4);
+  drag.release(330, 330, true);
+  expect(editor.revision).toBe(0);
+  expect(editor.move('n0', first)).toEqual({ ok: false, reason: 'unavailable' });
+  expect(frame()).toBe(8);
+  expect(events).toEqual([
+    expect.objectContaining({ reason: null, target: first }),
+    expect.objectContaining({ reason: 'outside', target: null }),
+    expect.objectContaining({ reason: null, target: second }),
+    'change',
+    null,
+  ]);
+  expect(renderer.setOverlay).toHaveBeenCalledTimes(2);
+  expect(editor.get('n0')).toEqual({ slot: second, pinned: true });
+  expect(input.active).toBe(false);
+  expect(frame()).toBe(0);
+  expect(chunks.size).toBe(0);
+});
+
+it('distinguishes a tangent hit from an exposed part of the node for both gestures', () => {
+  const { editor, camera, frame, press } = mountInput();
+  camera.flyTo({ centerU: 7, centerV: 3, zoom: 60 }, 0);
+  frame();
+  // Picking includes a boundary, but a node ending at x=0 is not visible.
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+  expect(press(0, 210)).toBeUndefined();
+  camera.panBy(1, 0);
+  frame();
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  editor.cancel();
+  press(0, 210)!.release(91, 330, true);
+  frame();
+  expect(editor.get('n0')?.slot).toEqual(second);
+});
+
+it('gives both indicators their full price or refuses the whole hint', () => {
+  const { press, editor, frame, events, chunks } = mountInput();
+  const drag = press(210, 210)!;
+  drag.move(330, 210, true);
+  expect(events.at(-1)).toMatchObject({ reason: 'occupied' });
+  expect(frame(10)).toBe(10);
+  drag.move(210, 330, true);
+  expect(frame(7)).toBe(0);
+  expect(chunks.size).toBe(0);
+  expect(events.at(-1)).toMatchObject({ reason: 'unavailable' });
+  drag.release(210, 330, true);
+  expect(events.at(-1)).toBeNull();
+  expect(editor.revision).toBe(0);
+});
+
+it('reuses the same-slot hover hit and samples a displayed destination once on release', () => {
+  const { editor, input, pick, frame, press } = mountInput();
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(210, 330, true);
+  frame();
+  pick.mockClear();
+  const hit = input.hover(211, 330, true);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(hit).toMatchObject({ kind: 'container', id: 'root' });
+  expect(pick).toHaveReturnedWith({ x: 211, y: 330, hit });
+  const choice = press(211, 330)!;
+  pick.mockClear();
+  choice.release(211, 330, false);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
+});
+
+it('reuses cross-slot hover hits without onPreview and defers to refreshHover when sample is null', () => {
+  const { host, editor, input, pick } = mountInput(0, false, 1, undefined, false);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  const firstHit = input.hover(210, 330, true);
+  expect(firstHit).toMatchObject({ kind: 'container', id: 'root' });
+  pick.mockClear();
+  const secondHit = input.hover(330, 330, true);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(secondHit).toMatchObject({ kind: 'container', id: 'root' });
+  host.visible = false;
+  expect(input.hover(330, 330, true)).toBeUndefined();
+});
+
+it('cancels an armed press if synchronous canMove shifts the sampled destination', () => {
+  const { host, editor, input, pick, press, events } = mountInput();
+  let shifted = false;
+  const originalPick = pick.getMockImplementation()!;
+  pick.mockImplementation((x, y) => (shifted ? originalPick(210, 330) : originalPick(x, y)));
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  let allowCalls = 0;
+  host.canMove = () => {
+    if (++allowCalls === 1) {
+      shifted = true;
+    }
+    return true;
+  };
+  // Press on occupied n1 at (330, 210); canMove shifts sampling to free slot (210, 330).
+  const action = press(330, 210);
+  expect(action).toBeUndefined();
+  expect(input.active).toBe(false);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(events.at(-1)).toBeNull();
+  expect(editor.revision).toBe(0);
+});
+
+it('cancels a direct drag release without move if canMove shifts the sampled destination', () => {
+  const { host, editor, input, pick, press, frame, events } = mountInput();
+  let shifted = false;
+  const originalPick = pick.getMockImplementation()!;
+  pick.mockImplementation((x, y) => (shifted ? originalPick(330, 330) : originalPick(x, y)));
+  let allowCalls = 0;
+  host.canMove = () => {
+    if (++allowCalls === 2) {
+      shifted = true;
+    }
+    return true;
+  };
+  // Press on n0 at (210, 210), then release directly over occupied n1 at (330, 210) with dragging=true.
+  const action = press(210, 210)!;
+  action.release(330, 210, true);
+  expect(input.active).toBe(false);
+  expect(events).toEqual([]);
+  expect(editor.revision).toBe(0);
+
+  // Positive control: without a shift, releasing directly over the free slot commits on the next frame.
+  shifted = false;
+  host.canMove = () => true;
+  const direct = press(210, 210)!;
+  direct.release(330, 330, true);
+  frame();
+  expect(input.active).toBe(false);
+  expect(editor.revision).toBe(1);
+});
+
+it('preserves the primary onPreview error when cancel cleanup also throws', () => {
+  const { host, editor, input, events } = mountInput();
+  const report = host.onPreview;
+  const primary = new Error('cancelled failed');
+  const cleanup = new Error('clear failed');
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  host.onPreview = (value) => {
+    report(value);
+    throw value ? primary : cleanup;
+  };
+  expect(() => editor.cancel()).toThrow(primary);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(events.at(-1)).toBeNull();
+  expect(input.active).toBe(false);
+});
+
+it('refuses a sibling roof as unavailable only over a slot of the source grid', () => {
+  const ids = ['a', 'b', 'c', 'd'];
+  const layout = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }, ...ids.map((id) => ({ id, parentId: 'root' }))],
+      nodes: ids.map((containerId, i) => ({
+        id: 'n' + i,
+        containerId,
+        heightEnvelope: i === 3 ? 3.3 : 1,
+        attributes: { metric: 1 },
+      })),
+      landmarks: [],
+      edges: [],
+    },
+    { gap: 1, padding: 1 },
+  );
+  const { editor, input, camera, events, pick } = mountInput(0, false, 1, layout);
+  camera.flyTo({ centerU: 5.5, centerV: 4.5, zoom: 40 }, 0);
+  for (const mode of ['plan', 'isometric'] as const) {
+    camera.setViewMode(mode);
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    // The roof of n3 projects onto the free slot at (4, 2) in container a.
+    const { x, y } = camera.project(8.5, 6.5, 3.3 * 0.995, { x: 0, y: 0 });
+    input.hover(x, y, true);
+    expect(pick.mock.results.at(-1)).toMatchObject({
+      value: { hit: { kind: 'node', id: 'n3', ...(mode === 'isometric' && { face: 'top' }) } },
+    });
+    expect(events.at(-1)).toMatchObject({
+      target: null,
+      reason: mode === 'plan' ? 'outside' : 'unavailable',
+    });
+    editor.cancel();
+  }
+});
+
+it('binds a destination click to the same revealed slot throughout the contact', () => {
+  const { press, editor, input, events, frame, abandon } = mountInput(0, true);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(210, 330, true);
+  expect(frame()).toBe(8);
+  const choice = press(210, 330)!;
+  expect(choice.blocksTap).toBe(true);
+  choice.move(239, 330, false);
+  choice.move(240, 330, false);
+  choice.release(239, 330, false);
+  expect(abandon).toHaveBeenCalledWith(7);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(editor.revision).toBe(0);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  press(210, 330)!.release(210, 330, false);
+  expect(frame()).toBe(8);
+  expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
+});
+
+it('cancels a release when a later frame promotes the source as a summary peak', () => {
+  const { editor, press, input, frame } = mountInput(0, true);
+  press(210, 210)!.release(210, 330, true);
+  expect(frame(Infinity, true)).toBe(0);
+  expect(input.active).toBe(false);
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+  frame();
+  expect(editor.revision).toBe(0);
+});
+
+it('allows a free slot in an empty terminal with no visible summary blocks', () => {
+  // A 17 × 16 grid splits after column eight. All four nodes are on the left.
+  const { camera, press, editor, frame } = mountInput(0, true, 256);
+  camera.flyTo({ centerU: 10, centerV: 3, zoom: 20 }, 0);
+  frame();
+  press(130, 270)!.release(450, 270, true);
+  expect(frame()).toBe(8);
+  expect(editor.get('n0')?.slot).toEqual({ ...first, localU: 17, localV: 1 });
+});
+
+it('retires the candidate if it disappears before crossing the threshold', () => {
+  const { press, editor, input, frame } = mountInput(0, true);
+  const drag = press(210, 210)!;
+  frame(Infinity, true);
+  expect(input.active).toBe(false);
+  frame();
+  drag.release(210, 330, true);
+  frame();
+  expect(editor.revision).toBe(0);
+});
+
+it('cannot recover a destination that vanished for a frame while held', () => {
+  const { host, press, editor, events, frame } = mountInput();
+  const drag = press(210, 210)!;
+  drag.move(210, 330, true);
+  frame();
+  host.visible = false;
+  frame();
+  host.visible = true;
+  drag.release(210, 330, true);
+  frame();
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(editor.revision).toBe(0);
+});
+
+it.each(['revoked', 'covered', 'cancelled', 'camera'])(
+  'checks the deferred release again when %s',
+  (kind) => {
+    const { host, press, editor, frame, camera, input, events } = mountInput();
+    press(210, 210)!.release(210, 330, true);
+    if (kind === 'revoked') {
+      host.allowed = false;
+    }
+    if (kind === 'covered') {
+      host.visible = false;
+    }
+    if (kind === 'cancelled') {
+      expect(editor.cancel()).toBe(true);
+    }
+    if (kind === 'camera') {
+      camera.panBy(1, 0);
+    }
+    frame();
+    expect(events.at(-2)).toMatchObject({
+      reason: kind === 'revoked' ? 'denied' : kind === 'covered' ? 'unavailable' : 'cancelled',
+    });
+    expect(events.at(-1)).toBeNull();
+    expect(editor.revision).toBe(0);
+    expect(input.active).toBe(false);
+    expect(editor.cancel()).toBe(false);
+  },
+);
+
+it('keeps focus and notification reentry from reviving an old gesture', () => {
+  const { host, input, editor, press, frame } = mountInput();
+  host.focus = () => editor.cancel();
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+  host.focus = () => true;
+  host.onPreview = (value) => {
+    if (value?.reason === null) {
+      expect(editor.cancel()).toBe(true);
+      expect(editor.begin('n1')).toEqual({ ok: true });
+    }
+  };
+  press(210, 210)!.release(210, 330, true);
+  expect(frame()).toBe(4);
+  expect(input.active).toBe(true);
+  expect(editor.revision).toBe(0);
+  expect(editor.cancel()).toBe(true);
+});
+
+it('clears capture and leaves input reusable when onPreview throws', () => {
+  const { host, editor, press, input, abandon, events } = mountInput();
+  const report = host.onPreview;
+  host.onPreview = (value) => {
+    report(value);
+    throw new Error(value ? 'preview failed' : 'cleanup failed');
+  };
+  const drag = press(210, 210)!;
+  expect(() => drag.move(210, 330, true)).toThrow('preview failed');
+  expect(events.at(-1)).toBeNull();
+  expect(input.active).toBe(false);
+  expect(abandon).toHaveBeenCalledWith(7);
+  host.onPreview = report;
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  expect(editor.cancel()).toBe(true);
+});
+
+it('preserves local fractions at a large origin and does not snap across a lane', () => {
+  const { editor, input, events, frame, chunks } = mountInput(2 ** 52);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(239, 330, true);
+  expect(events.at(-1)).toMatchObject({ target: first, reason: null });
+  expect(frame()).toBe(8);
+  expect([...chunks.values()]).toContainEqual(
+    expect.objectContaining({ originU: 2 ** 52 + 1, originV: 2 ** 52 + 3 }),
+  );
+  input.hover(240, 330, true);
+  expect(events.at(-1)).toMatchObject({ target: null, reason: 'outside' });
+});
+
+it('reserves both projected footprints for labels at a distant isometric origin', () => {
+  const { editor, input, camera, renderer } = mountInput(2 ** 52);
+  camera.setViewMode('isometric');
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(180, 270, true);
+  const hint = input.prepare(renderer, camera, undefined, Infinity, 'full')!;
+  // One tile covers 120 by 60 CSS pixels at this zoom, plus the stroke on each side.
+  expect(hint.maskCount).toBe(2);
+  expect(hint.masks).toEqual([
+    { left: 237.5, top: 177.5, right: 362.5, bottom: 242.5 },
+    { left: 117.5, top: 237.5, right: 242.5, bottom: 302.5 },
+  ]);
+});
+
+it('keeps gesture unpublished during canMove and focus, and retires denied drags before onPreview', () => {
+  const { host, editor, input, press, frame, events, abandon } = mountInput();
+
+  // 1. Synchronous hover during a denied begin()'s canMove emits no preview and leaves no active gesture.
+  host.canMove = () => {
+    input.hover(210, 330, true);
+    return false;
+  };
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'denied' });
+  expect(input.active).toBe(false);
+  expect(events).toEqual([]);
+
+  // 2. Synchronous drag press+release inside begin()'s focus() cannot turn begin into a zombie released gesture.
+  host.canMove = () => true;
+  host.focus = () => {
+    press(210, 210)?.release(210, 330, true);
+    return true;
+  };
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+  expect(frame()).toBe(8);
+  expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
+  expect(input.active).toBe(false);
+
+  // 3. Denied drag retires capture and gesture before onPreview(denied), so reentrant release cannot revive it
+  //    and the callback can immediately start another gesture.
+  host.focus = () => true;
+  events.length = 0;
+  let allowCalls = 0;
+  host.canMove = () => {
+    allowCalls++;
+    return allowCalls !== 2;
+  };
+  const drag = press(330, 210)!;
+  let nestedBegin: unknown = null;
+  const report = host.onPreview;
+  host.onPreview = (value) => {
+    report(value);
+    if (value?.reason === 'denied') {
+      drag.release(210, 210, true);
+      nestedBegin = editor.begin('n0');
+    }
+  };
+  drag.move(210, 210, true);
+  expect(abandon).toHaveBeenCalledWith(7);
+  expect(nestedBegin).toEqual({ ok: true });
+  expect(input.active).toBe(true);
+  expect(events.map((e) => (e && e !== 'change' ? `${e.nodeId}:${e.reason}` : e))).toEqual([
+    'n1:denied',
+    'n0:outside',
+  ]);
+  expect(editor.cancel()).toBe(true);
+});
+
+it('retires denied or throwing drag when release nests inside canMove, and rechecks canStart after final canPick', () => {
+  for (const mode of ['deny', 'throw'] as const) {
+    const { host, editor, input, press, frame } = mountInput();
+    let calls = 0;
+    const ref: { drag?: NonNullable<ReturnType<typeof press>> } = {};
+    host.canMove = () => {
+      if (++calls === 2) {
+        ref.drag!.release(330, 330, true);
+        if (mode === 'throw') {
+          throw new Error('denied');
+        }
+        return false;
+      }
+      return true;
+    };
+    ref.drag = press(210, 210)!;
+    ref.drag.move(210, 330, true);
+    frame();
+    frame();
+    expect(calls).toBe(2);
+    expect(editor.revision).toBe(0);
+    expect(input.active).toBe(false);
+  }
+
+  const { host, editor, input } = mountInput();
+  let pickCalls = 0;
+  let inner: unknown = null;
+  host.canPick = () => {
+    // 1st: initial check, 2nd: after sourceVisible, 3rd: final check after focus()
+    if (++pickCalls === 3) {
+      inner = editor.begin('n1');
+    }
+    return true;
+  };
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+  expect(inner).toEqual({ ok: true });
+  expect(input.active).toBe(true);
+  expect(editor.cancel()).toBe(true);
+
+  // Early cancellation during initial view() or first canPick() aborts start before canMove().
+  for (const stage of ['view', 'first-pick'] as const) {
+    const early = mountInput();
+    let allowCalls = 0;
+    early.host.canMove = () => {
+      allowCalls++;
+      return true;
+    };
+    if (stage === 'view') {
+      let fired = false;
+      early.host.onView = () => {
+        if (!fired) {
+          fired = true;
+          early.input.cancel();
+        }
+      };
+    } else {
+      let fired = false;
+      early.host.canPick = () => {
+        if (!fired) {
+          fired = true;
+          early.input.cancel();
+        }
+        return true;
+      };
+    }
+    expect(early.editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+    expect(allowCalls).toBe(0);
+    expect(early.input.active).toBe(false);
+  }
+
+  // Throwing sample() inside release() retires the active drag without wedging the editor.
+  const broken = mountInput();
+  const drag = broken.press(210, 210)!;
+  drag.move(210, 330, true);
+  broken.frame();
+  let threw = false;
+  broken.host.onSample = () => {
+    if (!threw) {
+      threw = true;
+      throw new Error('release sample boom');
+    }
+  };
+  expect(() => drag.release(210, 330, true)).toThrow('release sample boom');
+  expect(broken.input.active).toBe(false);
+  expect(broken.editor.revision).toBe(0);
+  expect(broken.editor.begin('n1')).toEqual({ ok: true });
+  expect(broken.editor.cancel()).toBe(true);
+});
+
+it('abandons armed press on Shift or non-primary mouse and resyncs blocked previews on cover or summary collapse', () => {
+  for (const mod of [{ shiftKey: true }, { isPrimary: false }] as const) {
+    const { editor, input, pick, abandon } = mountInput();
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    const action = input.press(
+      {
+        pointerId: 11,
+        isPrimary: true,
+        pointerType: 'mouse',
+        shiftKey: false,
+        clientX: 330,
+        clientY: 210,
+        ...mod,
+      },
+      pick(330, 210)!.hit,
+      330,
+      210,
+    );
+    expect(action).toBeUndefined();
+    expect(abandon).toHaveBeenCalledWith(11);
+    expect(input.active).toBe(false);
+  }
+
+  // Stationary blocked target resyncs to unavailable when covered, and stays quiet after hover exit.
+  const { host, editor, input, events, frame, invalidate } = mountInput(0, true);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(330, 210, true);
+  expect(frame()).toBe(10);
+  expect(events.at(-1)).toMatchObject({ reason: 'occupied' });
+  host.visible = false;
+  frame();
+  expect(events.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
+  expect(frame()).toBe(4);
+  invalidate.mockClear();
+  expect(frame()).toBe(4);
+  expect(invalidate).not.toHaveBeenCalled();
+
+  // Leaving surface with host visible clears stale coordinates so even the first post-exit frame stays quiet.
+  host.visible = true;
+  input.hover(330, 210, false);
+  invalidate.mockClear();
+  expect(frame()).toBe(4);
+  expect(events.at(-1)).toMatchObject({ target: null, reason: 'outside' });
+  expect(invalidate).not.toHaveBeenCalled();
+  expect(frame()).toBe(4);
+  expect(invalidate).not.toHaveBeenCalled();
+  expect(editor.cancel()).toBe(true);
+
+  // Split adaptive grid: collapsing only the target's terminal to SUMMARY drops the blocked X on that frame.
+  const split = mountInput(0, true, 256, undefined, true, {
+    baseKey: 'fixture',
+    revision: 1,
+    patch: { nodePins: [{ nodeId: 'n1', ...first, localU: 17, localV: 1 }] },
+    undoOf: null,
+  });
+  split.camera.flyTo({ centerU: 10, centerV: 3, zoom: 20 }, 0);
+  split.frame();
+  const rightRegion = split.scene.overview!.model.regions.findIndex(
+    (part, i) =>
+      i > 0 &&
+      part.children.length === 0 &&
+      part.count > 0 &&
+      part.bounds.minU <= 17 &&
+      part.bounds.maxU >= 18,
+  );
+  expect(rightRegion).toBeGreaterThan(0);
+  expect(split.editor.begin('n0')).toEqual({ ok: true });
+  split.input.hover(450, 270, true);
+  expect(split.frame()).toBe(10);
+  expect(split.events.at(-1)).toMatchObject({ reason: 'occupied' });
+  expect(split.frame(Infinity, rightRegion)).toBe(4);
+  expect(split.events.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
+  expect(split.editor.cancel()).toBe(true);
+
+  // Oscillating onPreview coverage (e.g. a panel growing on occupied and shrinking on unavailable) cancels in <= 2 frames.
+  const osc = mountInput();
+  let oscillating = false;
+  osc.host.onPreview = (p) => {
+    osc.events.push(p);
+    if (!oscillating || !p) {
+      return;
+    }
+    if (p.reason === 'occupied') {
+      osc.host.visible = false;
+    } else if (p.reason === 'unavailable') {
+      osc.host.visible = true;
+    }
+  };
+  expect(osc.editor.begin('n0')).toEqual({ ok: true });
+  osc.input.hover(330, 210, true);
+  osc.frame();
+  oscillating = true;
+  osc.host.visible = false;
+  osc.frame();
+  expect(osc.input.active).toBe(true);
+  osc.frame();
+  expect(osc.input.active).toBe(false);
+  expect(osc.events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(osc.events.at(-1)).toBeNull();
+  osc.invalidate.mockClear();
+  expect(osc.frame()).toBe(0);
+  expect(osc.invalidate).not.toHaveBeenCalled();
+
+  // Tight LOD budget keeps 'unavailable' on blocked release instead of flipping to raw 'occupied'.
+  const tight = mountInput();
+  const tightDrag = tight.press(210, 210)!;
+  tightDrag.move(330, 210, true);
+  expect(tight.frame(5)).toBe(0);
+  expect(tight.events.at(-1)).toMatchObject({ reason: 'unavailable' });
+  const beforeRelease = tight.events.length;
+  tightDrag.release(330, 210, true);
+  expect(tight.events.slice(beforeRelease)).toEqual([null]);
+  expect(tight.editor.revision).toBe(0);
+});
+
+it('visibleMarker clips offscreen axis-aligned edges in plan mode without probing exposed()', () => {
+  const camera = {
+    mode: 'plan' as const,
+    centerU: 0,
+    centerV: 0,
+    widthCss: 100,
+    heightCss: 100,
+    zoom: 10,
+  };
+  const exposed = vi.fn(() => true);
+  // Tile projects outside viewport on each of the four sides (left, right, top, bottom).
+  for (const point of [
+    { u: -10, v: 0 },
+    { u: 10, v: 0 },
+    { u: 0, v: -10 },
+    { u: 0, v: 10 },
+  ]) {
+    expect(visibleMarker(camera, point, exposed)).toBe(false);
+  }
+  expect(exposed).not.toHaveBeenCalled();
+
+  // Partially visible tile on the right boundary clips the offscreen right vertical edge
+  // and only probes in-viewport coordinates.
+  const probed: Array<[number, number]> = [];
+  expect(
+    visibleMarker(camera, { u: 4.5, v: 0 }, (x, y) => {
+      probed.push([x, y]);
+      return false;
+    }),
+  ).toBe(false);
+  expect(probed.length).toBeGreaterThan(0);
+  for (const [x, y] of probed) {
+    expect(x).toBeGreaterThanOrEqual(0);
+    expect(x).toBeLessThan(camera.widthCss);
+    expect(y).toBeGreaterThanOrEqual(0);
+    expect(y).toBeLessThan(camera.heightCss);
+  }
+});
+
+it('allows empty reserve slots in offscreen-only direct SUMMARY regions while rejecting visible, bridging, budget-refused, and primary summaries', () => {
+  function mountAdaptive(
+    nodeCount: number,
+    minFreeSlots: number,
+    budget = 1000,
+    options?: {
+      mode?: 'plan' | 'isometric';
+      nodeExtra?: (i: number) => Partial<{
+        heightEnvelope: number;
+        ports: {
+          id: string;
+          side: 'uMin' | 'uMax' | 'vMin' | 'vMax';
+          u: number;
+          v: number;
+          z: number;
+        }[];
+      }>;
+    },
+  ) {
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: Array.from({ length: nodeCount }, (_, i) => ({
+          id: 'n' + String(i).padStart(4, '0'),
+          containerId: 'root',
+          ...(options?.nodeExtra?.(i) ?? {}),
+        })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots },
+    );
+    const events: (PlacementPreview | null)[] = [];
+    const scene = prepareScene(packScene(graph), world, 'adaptive-open-slot', {
+      lod: { maxInstances: budget },
+      placement: {
+        baseKey: 'adaptive-open-slot',
+        canMove: () => true,
+        onPreview: (p) => events.push(p),
+      },
+    });
+    const overview = scene.overview!;
+    const index = buildTargetIndex(scene.snapshot, scene.targets);
+    const selector = createSelector(index, overview.model);
+    const regionView = createRegionView(index, overview);
+    const camera = createViewportCamera({
+      mode: options?.mode ?? 'plan',
+      centerU: 0,
+      centerV: 0,
+      widthCss: 200,
+      heightCss: 80,
+      zoom: 20,
+    });
+    const prices = {
+      cost(region: number, level: number) {
+        const part = overview.model.regions[region]!;
+        return level === SUMMARY
+          ? Math.max(1, part.cells.length)
+          : level === OPEN
+            ? 1
+            : Math.max(1, part.rows.length);
+      },
+    };
+    let regions: RegionView | undefined;
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => input.active,
+      begin: (id) => input.begin(id),
+      cancel: () => input.cancel(),
+      publish(_binding, draft, accepted) {
+        draft.commit();
+        accepted();
+      },
+    });
+    const input = createPlacementInput(
+      {
+        scene: () => scene,
+        regions: () => regions,
+        directDetail: () => 'full',
+        previewsReady: () => true,
+        allow: runtime.allow,
+        move: runtime.move,
+        invalidate: vi.fn(),
+      },
+      {
+        view: () => camera,
+        canPick: () => true,
+        shapeRevision: () => 1,
+        exposed: (view, x, y) =>
+          x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
+            ? { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, marginX: 1 / 16, marginY: 1 / 16 }
+            : null,
+        sample(x, y) {
+          return { x, y, hit: pickScene(scene, camera, x, y, 'full', undefined, regions)! };
+        },
+        owns: () => true,
+        remember: () => 0,
+        preview(deliver) {
+          deliver();
+        },
+        needsHover: () => false,
+        focus: () => true,
+        abandon: vi.fn(),
+      },
+    );
+    runtime.install();
+    const model = scene.placement!;
+    const editor = runtime.editor!;
+
+    let lastCut: ReturnType<typeof selector.select> | undefined;
+    function selectView(
+      centerU: number,
+      centerV: number,
+      widthCss: number,
+      heightCss: number,
+      zoom: number,
+      cap: number,
+      focusId: string | null = null,
+      retainPrevious = false,
+    ) {
+      camera.resize(widthCss, heightCss);
+      camera.flyTo({ centerU, centerV, zoom }, 0);
+      const cut = selector.select(
+        camera,
+        cap,
+        { id: focusId, revision: focusId ? 1 : 0 },
+        prices,
+        retainPrevious ? lastCut : undefined,
+      );
+      lastCut = cut;
+      regions = regionView.prepare(camera, cut);
+      return { cut, view: regions };
+    }
+
+    function hoverWorld(u: number, v: number) {
+      const pt = camera.project(u, v, 0, { x: 0, y: 0 });
+      events.length = 0;
+      input.hover(pt.x, pt.y, true);
+      return events.at(-1) ?? null;
+    }
+
+    return {
+      scene,
+      overview,
+      index,
+      model,
+      editor,
+      camera,
+      input,
+      regionView,
+      selectView,
+      hoverWorld,
+      setRegions(next: RegionView) {
+        regions = next;
+      },
+    };
+  }
+
+  // 1. Two-terminal adaptive grid (19 x 18 = 342 > 256): 275 nodes fill rows 0..13 plus the
+  //    left 9 columns of even row 14, leaving row 14 in rightPart as empty reserve with all
+  //    occupied nodes of rightPart strictly above it.
+  const two = mountAdaptive(275, 67);
+  const rootTwo = two.overview.model.regions[0]!;
+  expect(rootTwo.kind).toBe('primary');
+  expect(rootTwo.children).toHaveLength(2);
+  const [leftIdx, rightIdx] = rootTwo.children as [number, number];
+  const leftPart = two.overview.model.regions[leftIdx]!;
+  const rightPart = two.overview.model.regions[rightIdx]!;
+  expect(leftPart.kind).toBe('direct');
+  expect(rightPart.kind).toBe('direct');
+  expect(rightPart.count).toBeGreaterThan(0);
+
+  // Find a node in leftPart whose row has an empty reserve slot just across the split in rightPart,
+  // with all occupied rows of rightPart strictly above that row.
+  const maxRightV = Math.max(
+    ...rightPart.rows.map((rank) => {
+      const id = two.scene.snapshot.nodes[rank]!.id;
+      return two.model.world(two.editor.get(id)!.slot).v;
+    }),
+  );
+  const sourceRank2 = leftPart.rows.find((rank) => {
+    const id = two.scene.snapshot.nodes[rank]!.id;
+    const w = two.model.world(two.editor.get(id)!.slot);
+    return w.v > maxRightV && w.u === leftPart.bounds.maxU - 1;
+  })!;
+  expect(sourceRank2).toBeDefined();
+  const sourceId2 = two.scene.snapshot.nodes[sourceRank2]!.id;
+  const sourceWorld2 = two.model.world(two.editor.get(sourceId2)!.slot);
+  const reserveU2 = rightPart.bounds.minU;
+  const reserveV2 = sourceWorld2.v;
+  const reserveSlot2 = two.model.slotAt(sourceId2, reserveU2, reserveV2)!;
+  expect(two.model.check(sourceId2, reserveSlot2)).toBeNull();
+  expect(placementRegion(two.overview.model, 0, reserveU2, reserveV2)).toBe(rightIdx);
+
+  // Viewport spans v in [reserveV2 - 0.25, reserveV2 + 3.75], excluding all occupied rows of rightPart (v <= maxRightV + 1).
+  const cut2 = two.selectView(
+    (sourceWorld2.u + reserveU2 + 1) / 2,
+    reserveV2 + 1.75,
+    200,
+    80,
+    20,
+    1000,
+  );
+  expect(cut2.view.level[0]).toBe(OPEN);
+  expect(cut2.view.level[leftIdx]).toBe(FULL);
+  expect(cut2.view.level[rightIdx]).toBe(SUMMARY);
+  expect(visibleSummaryBlocks(two.camera, rightPart)).toBe(false);
+  expect(visibleExtent(two.index, two.overview.model, rightIdx, two.camera)).toBe(0);
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: reserveSlot2,
+    reason: null,
+  });
+  two.editor.cancel();
+
+  // 2. Budget-refused direct SUMMARY with visible peak/blocks must still reject
+  //    empty reserve slots inside rightPart as 'unavailable'.
+  const budgetCut = two.selectView(
+    (sourceWorld2.u + reserveU2 + 1) / 2,
+    reserveV2 - 0.5,
+    240,
+    140,
+    20,
+    leftPart.rows.length + rightPart.cells.length + 20,
+    sourceId2,
+  );
+  expect(budgetCut.view.level[leftIdx]).toBe(FULL);
+  expect(budgetCut.view.level[rightIdx]).toBe(SUMMARY);
+  expect(
+    visibleSummaryBlocks(two.camera, rightPart) ||
+      visibleExtent(two.index, two.overview.model, rightIdx, two.camera) > 0,
+  ).toBe(true);
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  two.editor.cancel();
+
+  // 3. Bridging far summary block overlapping the onscreen reserve slot while all real rows of
+  //    rightPart are offscreen must be detected by visibleSummaryBlocks() and rejected as 'unavailable'.
+  two.selectView((sourceWorld2.u + reserveU2 + 1) / 2, reserveV2 + 1.75, 200, 80, 20, 1000);
+  const frag2 = rightPart.fragment;
+  const bridgingCell = {
+    u: reserveU2,
+    v: reserveV2,
+    spanU: 1,
+    spanV: 1,
+    bounds: {
+      minU: reserveU2,
+      minV: reserveV2,
+      minZ: 0,
+      maxU: reserveU2 + 1,
+      maxV: reserveV2 + 1,
+      maxHeightZ: 1,
+    },
+    occupiedArea: 1,
+    count: 1,
+    density: 1,
+    heightSum: 1,
+    meanHeight: 1,
+    maxHeight: 1,
+    blockCount: 1,
+    blockHeight: 1,
+    peakOffset: -1,
+    far: true,
+    runs: new Float64Array([reserveU2 - frag2.u, reserveV2 - frag2.v, 1, 1, 1, 1]),
+  };
+  const bridgedPart = { ...rightPart, cells: [...rightPart.cells, bridgingCell] };
+  expect(visibleSummaryBlocks(two.camera, bridgedPart)).toBe(true);
+  const bridgedRegions = two.overview.model.regions.slice();
+  bridgedRegions[rightIdx] = bridgedPart;
+  const bridgedView: RegionView = {
+    ...two.selectView((sourceWorld2.u + reserveU2 + 1) / 2, reserveV2 + 1.75, 200, 80, 20, 1000)
+      .view,
+    model: { ...two.overview.model, regions: bridgedRegions },
+  };
+  two.setRegions(bridgedView);
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  two.editor.cancel();
+
+  // 4. Four-terminal adaptive grid (32 x 32 = 1024, primary -> [L, R], R -> [R1, R2]):
+  //    528 nodes fill rows 0..15 plus the left 16 columns of row 16, so R1 is occupied (offscreen)
+  //    and R2 is completely empty (onscreen) -> level[R] === SUMMARY, level[R2] === HIDDEN ->
+  //    empty reserve slot in R2 is accepted (reason: null).
+  const four = mountAdaptive(528, 496, 2000);
+  const regions4 = four.overview.model.regions;
+  const [l4, r4] = regions4[0]!.children as [number, number];
+  expect(regions4[l4]!.children.length).toBeGreaterThanOrEqual(2);
+  expect(regions4[r4]!.children.length).toBeGreaterThanOrEqual(2);
+  const rParent = regions4[r4]!;
+  expect(rParent.kind).toBe('direct');
+  expect(rParent.count).toBeGreaterThan(0);
+  // Find an empty terminal inside r4 (R2) and a nearby occupied node in l4 on the same row.
+  const emptyLeafIdx = regions4.findIndex(
+    (part, idx) => idx > r4 && idx < rParent.end && part.children.length === 0 && part.count === 0,
+  );
+  expect(emptyLeafIdx).toBeGreaterThan(r4);
+  const emptyLeaf = regions4[emptyLeafIdx]!;
+  const maxOccupiedInR4 = Math.max(
+    ...regions4
+      .slice(r4, rParent.end)
+      .flatMap((part) => part.rows)
+      .map((rank) => {
+        const id = four.scene.snapshot.nodes[rank]!.id;
+        return four.model.world(four.editor.get(id)!.slot).v;
+      }),
+  );
+  expect(emptyLeaf.bounds.minV).toBeGreaterThan(maxOccupiedInR4);
+  const sourceRank4 = regions4
+    .slice(l4, regions4[l4]!.end)
+    .flatMap((part) => part.rows)
+    .find((rank) => {
+      const id = four.scene.snapshot.nodes[rank]!.id;
+      const w = four.model.world(four.editor.get(id)!.slot);
+      return w.v >= emptyLeaf.bounds.minV && w.u === regions4[l4]!.bounds.maxU - 1;
+    })!;
+  expect(sourceRank4).toBeDefined();
+  const sourceId4 = four.scene.snapshot.nodes[sourceRank4]!.id;
+  const sourceWorld4 = four.model.world(four.editor.get(sourceId4)!.slot);
+  const reserveU4 = emptyLeaf.bounds.minU;
+  const reserveV4 = sourceWorld4.v;
+  const reserveSlot4 = four.model.slotAt(sourceId4, reserveU4, reserveV4)!;
+  expect(four.model.check(sourceId4, reserveSlot4)).toBeNull();
+  expect(placementRegion(four.overview.model, 0, reserveU4, reserveV4)).toBe(emptyLeafIdx);
+
+  const cut4 = four.selectView(
+    (sourceWorld4.u + reserveU4 + 1) / 2,
+    reserveV4 + 1.75,
+    200,
+    80,
+    20,
+    2000,
+  );
+  expect(cut4.view.level[r4]).toBe(SUMMARY);
+  expect(cut4.view.level[emptyLeafIdx]).toBe(HIDDEN);
+  expect(visibleSummaryBlocks(four.camera, rParent)).toBe(false);
+  expect(visibleExtent(four.index, four.overview.model, r4, four.camera)).toBe(0);
+  expect(four.editor.begin(sourceId4)).toEqual({ ok: true });
+  expect(four.hoverWorld(reserveU4 + 0.5, reserveV4 + 0.5)).toMatchObject({
+    target: reserveSlot4,
+    reason: null,
+  });
+  four.editor.cancel();
+
+  // 5. Collapsed primary SUMMARY (part.kind === 'primary') is always rejected even if
+  //    it has no visible blocks or rows.
+  const baseView = two.selectView(
+    (sourceWorld2.u + reserveU2 + 1) / 2,
+    reserveV2 + 1.75,
+    200,
+    80,
+    20,
+    1000,
+  ).view;
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  const collapsedPrimaryLevel = baseView.level.slice();
+  collapsedPrimaryLevel[0] = SUMMARY;
+  const emptyPrimaryModel = {
+    ...two.overview.model,
+    regions: two.overview.model.regions.map((part, idx) =>
+      idx === 0 ? { ...part, peak: null, cells: [] } : part,
+    ),
+  };
+  expect(visibleSummaryBlocks(two.camera, emptyPrimaryModel.regions[0]!)).toBe(false);
+  two.setRegions({
+    ...baseView,
+    level: collapsedPrimaryLevel,
+    model: emptyPrimaryModel,
+  });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  two.editor.cancel();
+
+  // 6. Hysteresis band [5.1, 6.0): source quadrant stays open via CLOSE_PITCH = 5.1, while a
+  //    closed direct SUMMARY sibling (both non-empty offscreen-only and empty) cannot open at
+  //    OPEN_PITCH = 6.0, so openSlot must reject both as 'unavailable'.
+  two.selectView((sourceWorld2.u + reserveU2 + 1) / 2, reserveV2 + 1.5, 40, 20, 10, 1000);
+  const hyst2 = two.selectView(
+    (sourceWorld2.u + reserveU2 + 1) / 2,
+    reserveV2 + 1.5,
+    30,
+    8,
+    2.8, // cellPitch(SLOT_PITCH=2) = 5.6 in [5.1, 6.0)
+    1000,
+    null,
+    true,
+  );
+  expect(hyst2.view.level[leftIdx]).toBe(COARSE);
+  expect(hyst2.view.level[rightIdx]).toBe(SUMMARY);
+  expect(visibleSummaryBlocks(two.camera, rightPart)).toBe(false);
+  expect(visibleExtent(two.index, two.overview.model, rightIdx, two.camera)).toBe(0);
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  two.editor.cancel();
+
+  // Empty direct SUMMARY leaf (count === 0) in the hysteresis band [5.1, 6.0) must also reject.
+  // First open r4 at zoom = 10 (framing the boundary between occupied R1 and empty R2 = emptyLeafIdx),
+  // then zoom out to zoom = 2.8 (pitch 5.6 in [5.1, 6.0)) keeping R open and emptyLeafIdx at SUMMARY.
+  four.selectView((sourceWorld4.u + reserveU4 + 1) / 2, maxOccupiedInR4 + 1.5, 80, 80, 10, 2000);
+  const hystEmpty = four.selectView(
+    (sourceWorld4.u + reserveU4 + 1) / 2,
+    reserveV4 + 0.5,
+    40,
+    12,
+    2.8,
+    2000,
+    null,
+    true,
+  );
+  expect(hystEmpty.view.level[r4]).toBe(OPEN);
+  expect(hystEmpty.view.level[emptyLeafIdx]).toBe(SUMMARY);
+  expect(emptyLeaf.count).toBe(0);
+  expect(four.editor.begin(sourceId4)).toEqual({ ok: true });
+  expect(four.hoverWorld(reserveU4 + 0.5, reserveV4 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  four.editor.cancel();
+
+  // 7. Isometric mixed-height near cell: tall offscreen neighbor (maxHeightZ = 20) shares a
+  //    summary cell with short h = 1 runs (blockHeight = 1). A reserve slot must stay accepted
+  //    when every real row and blockHeight box in isoR is offscreen, even though extruding the
+  //    short run to cell.bounds.maxHeightZ = 20 enters the viewport.
+  const isoMixed = mountAdaptive(275, 67, 2000, { mode: 'isometric' });
+  const [isoLIdx, isoRIdx] = isoMixed.overview.model.regions[0]!.children as [number, number];
+  const isoL = isoMixed.overview.model.regions[isoLIdx]!;
+  const isoR = isoMixed.overview.model.regions[isoRIdx]!;
+  const isoSrcRank = isoL.rows.find((rank) => {
+    const id = isoMixed.scene.snapshot.nodes[rank]!.id;
+    const w = isoMixed.model.world(isoMixed.editor.get(id)!.slot);
+    return w.v > maxRightV && w.u === isoL.bounds.maxU - 1;
+  })!;
+  const isoSrcId = isoMixed.scene.snapshot.nodes[isoSrcRank]!.id;
+  const isoSrcW = isoMixed.model.world(isoMixed.editor.get(isoSrcId)!.slot);
+  // Every occupied node in isoR has u >= isoR.bounds.minU and v <= maxRightV, so u - v >= minU - maxRightV.
+  // Pick reserve slot at (minU, isoSrcW.v + 2) which shares u - v = isoSrcW.u - isoSrcW.v (same isometric x),
+  // strictly left of every occupied node in isoR!
+  const isoResU = isoR.bounds.minU;
+  const isoResV = isoSrcW.v + 2;
+  const isoResSlot = isoMixed.model.slotAt(isoSrcId, isoResU, isoResV)!;
+  expect(isoMixed.model.check(isoSrcId, isoResSlot)).toBeNull();
+  const isoCut = isoMixed.selectView(
+    (isoSrcW.u + isoResU + 1) / 2,
+    (isoSrcW.v + isoResV + 1) / 2,
+    60,
+    96,
+    24,
+    2000,
+  );
+  expect(isoCut.view.level[isoLIdx]).toBe(FULL);
+  expect(isoCut.view.level[isoRIdx]).toBe(SUMMARY);
+  // Place a mixed-height cell directly below in isometric screen-y (same u - v, larger u + v):
+  // at blockHeight = 1 it is strictly below the viewport, while cell.bounds.maxHeightZ = 20
+  // projects up into the viewport.
+  const belowU = isoResU + 6;
+  const belowV = isoResV + 6;
+  const fragIso = isoR.fragment;
+  const mixedIsoCell = {
+    u: belowU,
+    v: belowV,
+    spanU: 1,
+    spanV: 1,
+    bounds: {
+      minU: belowU,
+      minV: belowV,
+      minZ: 0,
+      maxU: belowU + 1,
+      maxV: belowV + 1,
+      maxHeightZ: 20,
+    },
+    occupiedArea: 1,
+    count: 2,
+    density: 1,
+    heightSum: 2,
+    meanHeight: 1,
+    maxHeight: 20,
+    blockCount: 1,
+    blockHeight: 1,
+    peakOffset: -1,
+    far: false,
+    runs: new Float64Array([belowU - fragIso.u, belowV - fragIso.v, 1, 1, 1, 1]),
+  };
+  const isoRWithMixed = { ...isoR, cells: [...isoR.cells, mixedIsoCell] };
+  const isoRegionsMixed = isoMixed.overview.model.regions.slice();
+  isoRegionsMixed[isoRIdx] = isoRWithMixed;
+  expect(isoMixed.camera.intersectsBounds(mixedIsoCell.bounds)).toBe(true);
+  expect(visibleSummaryBlocks(isoMixed.camera, isoRWithMixed)).toBe(false);
+  expect(visibleExtent(isoMixed.index, isoMixed.overview.model, isoRIdx, isoMixed.camera)).toBe(0);
+  isoMixed.setRegions({
+    ...isoCut.view,
+    model: { ...isoMixed.overview.model, regions: isoRegionsMixed },
+  });
+  expect(isoMixed.editor.begin(isoSrcId)).toEqual({ ok: true });
+  expect(isoMixed.hoverWorld(isoResU + 0.5, isoResV + 0.5)).toMatchObject({
+    target: isoResSlot,
+    reason: null,
+  });
+  isoMixed.editor.cancel();
+
+  // 8. Isometric visible summary-block roof (blockHeight = 14 projects into viewport while all
+  //    real rows of isoR are offscreen) must be rejected by visibleSummaryBlocks().
+  const tallBlockCell = { ...mixedIsoCell, blockHeight: 14 };
+  const isoRWithTallBlock = { ...isoR, cells: [...isoR.cells, tallBlockCell] };
+  const isoRegionsTallBlock = isoMixed.overview.model.regions.slice();
+  isoRegionsTallBlock[isoRIdx] = isoRWithTallBlock;
+  expect(visibleSummaryBlocks(isoMixed.camera, isoRWithTallBlock)).toBe(true);
+  expect(visibleExtent(isoMixed.index, isoMixed.overview.model, isoRIdx, isoMixed.camera)).toBe(0);
+  isoMixed.setRegions({
+    ...isoCut.view,
+    model: { ...isoMixed.overview.model, regions: isoRegionsTallBlock },
+  });
+  expect(isoMixed.editor.begin(isoSrcId)).toEqual({ ok: true });
+  expect(isoMixed.hoverWorld(isoResU + 0.5, isoResV + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  isoMixed.editor.cancel();
+
+  // 9. Isometric budget-refused non-peak raised port (including Float32-rounded z = 100_000_003):
+  //    visibleSummaryBlocks === false, visibleExtent > 0 -> openSlot rejects as 'unavailable'.
+  const skyRank = isoR.rows.find((r) => r !== isoR.peak?.rank)!;
+  const peakHolderRank = isoR.rows.find((r) => r !== skyRank)!;
+  const skyIdx = Number(isoMixed.scene.snapshot.nodes[skyRank]!.id.slice(1));
+  const peakHolderIdx = Number(isoMixed.scene.snapshot.nodes[peakHolderRank]!.id.slice(1));
+  const raisedZ = 100_000_003;
+  const isoSky = mountAdaptive(275, 67, 2000, {
+    mode: 'isometric',
+    nodeExtra: (i) =>
+      i === skyIdx
+        ? {
+            heightEnvelope: raisedZ,
+            ports: [{ id: 'sky', side: 'vMax', u: 0.5, v: 1, z: raisedZ }],
+          }
+        : i === peakHolderIdx
+          ? { heightEnvelope: raisedZ + 8 }
+          : {},
+  });
+  const [skyLIdx, skyRIdx] = isoSky.overview.model.regions[0]!.children as [number, number];
+  const skyL = isoSky.overview.model.regions[skyLIdx]!;
+  const skyR = isoSky.overview.model.regions[skyRIdx]!;
+  const skyNodeId = 'n' + String(skyIdx).padStart(4, '0');
+  expect(skyR.peak?.rank).not.toBe(
+    isoSky.scene.targets.slots.get(skyNodeId)! - isoSky.scene.targets.containerCount,
+  );
+  const skyW = isoSky.model.world(isoSky.editor.get(skyNodeId)!.slot);
+  isoSky.selectView(skyW.u + 0.5 - 0.75 * raisedZ, skyW.v + 1 - 0.75 * raisedZ, 180, 90, 24, 2000);
+  expect(visibleSummaryBlocks(isoSky.camera, skyR)).toBe(false);
+  expect(
+    visibleExtent(isoSky.index, isoSky.overview.model, skyRIdx, isoSky.camera),
+  ).toBeGreaterThan(0);
+
+  // End-to-end openSlot() check with a real non-peak node (short Prisms stage via metric: 0,
+  // tall heightEnvelope: 8 and port z: 8) pinned strictly below (isoSrcW, isoRes) in isometric
+  // screen-y: blockHeight stays strictly below the viewport (visibleSummaryBlocks === false),
+  // while visibleExtent > 0 detects the tall envelope/port and openSlot rejects as 'unavailable'.
+  const portSlot = isoSky.model.slotAt(skyNodeId, isoResU + 4, isoResV + 4)!;
+  expect(portSlot).toBeDefined();
+  const realPortScene = mountAdaptive(275, 67, 2000, {
+    mode: 'isometric',
+    nodeExtra: (i) =>
+      i === skyIdx
+        ? {
+            heightEnvelope: 6,
+            ports: [{ id: 'antenna', side: 'uMin', u: 0, v: 0.5, z: 6 }],
+          }
+        : i === peakHolderIdx
+          ? { heightEnvelope: 7 }
+          : {},
+  });
+  const [rpLIdx, rpRIdx] = realPortScene.overview.model.regions[0]!.children as [number, number];
+  const rpL = realPortScene.overview.model.regions[rpLIdx]!;
+  expect(realPortScene.editor.move(skyNodeId, portSlot).ok).toBe(true);
+  const rpR = realPortScene.overview.model.regions[rpRIdx]!;
+  expect(rpR.peak?.rank).not.toBe(
+    realPortScene.scene.targets.slots.get(skyNodeId)! - realPortScene.scene.targets.containerCount,
+  );
+  const pinnedEvents: (PlacementPreview | null)[] = [];
+  const pinnedScene = prepareScene(
+    packScene(
+      layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: Array.from({ length: 275 }, (_, i) => ({
+            id: 'n' + String(i).padStart(4, '0'),
+            containerId: 'root',
+            ...(i === skyIdx
+              ? {
+                  heightEnvelope: 6,
+                  attributes: { metric: 0 },
+                  ports: [{ id: 'antenna', side: 'uMin' as const, u: 0, v: 0.5, z: 6 }],
+                }
+              : i === peakHolderIdx
+                ? { heightEnvelope: 7 }
+                : {}),
+          })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 67 },
+      ),
+    ),
+    world,
+    'iso-port-open-slot',
+    {
+      lod: { maxInstances: 2000 },
+      placement: {
+        baseKey: 'adaptive-open-slot',
+        initial: realPortScene.editor.save(),
+        canMove: () => true,
+        onPreview: (p) => pinnedEvents.push(p),
+      },
+    },
+  );
+  const pinnedOverview = pinnedScene.overview!;
+  const pinnedIndex = buildTargetIndex(pinnedScene.snapshot, pinnedScene.targets);
+  const pinnedSelector = createSelector(pinnedIndex, pinnedOverview.model);
+  const pinnedRegionView = createRegionView(pinnedIndex, pinnedOverview);
+  const [pLIdx, pRIdx] = pinnedOverview.model.regions[0]!.children as [number, number];
+  const pL = pinnedOverview.model.regions[pLIdx]!;
+  const pR = pinnedOverview.model.regions[pRIdx]!;
+  expect(pR.peak?.rank).not.toBe(
+    pinnedScene.targets.slots.get(skyNodeId)! - pinnedScene.targets.containerCount,
+  );
+  const pinnedCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: (isoSrcW.u + isoResU + 1) / 2,
+    centerV: (isoSrcW.v + isoResV + 1) / 2,
+    widthCss: 60,
+    heightCss: 40,
+    zoom: 24,
+  });
+  const pinnedPrices = {
+    cost(region: number, level: number) {
+      const part = pinnedOverview.model.regions[region]!;
+      return level === SUMMARY
+        ? Math.max(1, part.cells.length)
+        : level === OPEN
+          ? 1
+          : Math.max(1, part.rows.length);
+    },
+  };
+  const pinnedCut = pinnedSelector.select(
+    pinnedCam,
+    pL.rows.length + pR.cells.length + 5,
+    { id: isoSrcId, revision: 1 },
+    pinnedPrices,
+  );
+  const pinnedRegions = pinnedRegionView.prepare(pinnedCam, pinnedCut);
+  expect(pinnedRegions.level[pLIdx]).toBe(FULL);
+  expect(pinnedRegions.level[pRIdx]).toBe(SUMMARY);
+  expect(visibleSummaryBlocks(pinnedCam, pR)).toBe(false);
+  expect(visibleExtent(pinnedIndex, pinnedOverview.model, pRIdx, pinnedCam)).toBeGreaterThan(0);
+  const pinnedRuntime = createPlacementRuntime({
+    scene: () => pinnedScene,
+    ready: () => true,
+    active: () => pinnedInput.active,
+    begin: (id) => pinnedInput.begin(id),
+    cancel: () => pinnedInput.cancel(),
+    publish(_binding, draft, accepted) {
+      draft.commit();
+      accepted();
+    },
+  });
+  const pinnedInput = createPlacementInput(
+    {
+      scene: () => pinnedScene,
+      regions: () => pinnedRegions,
+      directDetail: () => 'full',
+      previewsReady: () => true,
+      allow: pinnedRuntime.allow,
+      move: pinnedRuntime.move,
+      invalidate: vi.fn(),
+    },
+    {
+      view: () => pinnedCam,
+      canPick: () => true,
+      shapeRevision: () => 1,
+      exposed: (view, x, y) =>
+        x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
+          ? { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, marginX: 1 / 16, marginY: 1 / 16 }
+          : null,
+      sample: (x, y) => ({
+        x,
+        y,
+        hit: pickScene(pinnedScene, pinnedCam, x, y, 'full', undefined, pinnedRegions)!,
+      }),
+      owns: () => true,
+      remember: () => 0,
+      preview: (deliver) => deliver(),
+      needsHover: () => false,
+      focus: () => true,
+      abandon: vi.fn(),
+    },
+  );
+  pinnedRuntime.install();
+  expect(pinnedRuntime.editor!.begin(isoSrcId)).toEqual({ ok: true });
+  const ptRes = pinnedCam.project(isoResU + 0.5, isoResV + 0.5, 0, { x: 0, y: 0 });
+  pinnedEvents.length = 0;
+  pinnedInput.hover(ptRes.x, ptRes.y, true);
+  expect(pinnedEvents.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
+  pinnedRuntime.editor!.cancel();
+  void [skyL, rpL];
+});
+
+it('clears publishingSample on commitMove and isolates frame recordHover commits from outer publishHover', () => {
+  class FakeElement {
+    private readonly listeners = new Map<string, Set<(event: Event) => void>>();
+    ownerDocument!: FakeDocument;
+    parentNode: FakeElement | null = null;
+    shadowRoot: null = null;
+    assignedSlot: null = null;
+    isContentEditable = false;
+    addEventListener(
+      type: string,
+      fn: (event: Event) => void,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      let set = this.listeners.get(type);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(type, set);
+      }
+      set.add(fn);
+      if (typeof options === 'object' && options?.signal) {
+        options.signal.addEventListener('abort', () => set.delete(fn), { once: true });
+      }
+    }
+    removeEventListener(type: string, fn: (event: Event) => void) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event: Event): boolean {
+      for (const fn of [...(this.listeners.get(event.type) ?? [])]) {
+        fn(event);
+      }
+      return !event.defaultPrevented;
+    }
+    matches(selector: string): boolean {
+      return selector === '';
+    }
+    getRootNode() {
+      return this.ownerDocument;
+    }
+    getBoundingClientRect(): DOMRectReadOnly {
+      return {
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 600,
+        width: 600,
+        height: 600,
+        toJSON() {
+          return this;
+        },
+      };
+    }
+    focus() {
+      this.ownerDocument.activeElement = this;
+    }
+    contains(other: unknown) {
+      return other === this;
+    }
+    setPointerCapture() {}
+    releasePointerCapture() {}
+    hasPointerCapture() {
+      return false;
+    }
+  }
+  class FakeDocument extends EventTarget {
+    defaultView!: FakeWindow;
+    hidden = false;
+    activeElement: FakeElement | null = null;
+    surface!: FakeElement;
+    elementFromPoint() {
+      return this.surface;
+    }
+  }
+  class FakeShadowRoot {}
+  class FakeLabelElement {}
+  class FakeDetailsElement {}
+  class FakeWindow extends EventTarget {
+    Document = FakeDocument;
+    ShadowRoot = FakeShadowRoot;
+    Element = FakeElement;
+    HTMLElement = FakeElement;
+    HTMLLabelElement = FakeLabelElement;
+    HTMLDetailsElement = FakeDetailsElement;
+    AbortController = globalThis.AbortController;
+    devicePixelRatio = 1;
+    getComputedStyle() {
+      return { zoom: '1', fontSize: '16px' };
+    }
+  }
+
+  function mountRuntime(controlled: boolean, onHover: (id: string | null) => void) {
+    const graph = layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+        { id: 'n2', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    });
+    const scene = prepareScene(packScene(graph), world, 'runtime-input-test', {
+      placement: { baseKey: 'runtime-input-test', canMove: () => true },
+    });
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const win = new FakeWindow();
+    const doc = new FakeDocument();
+    const surface = new FakeElement();
+    doc.defaultView = win;
+    doc.surface = surface;
+    doc.activeElement = surface;
+    surface.ownerDocument = doc;
+    let canPickFlag = true;
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      {
+        snapshot: scene.snapshot,
+        validatedTargets: scene.targets,
+        interaction: {
+          ...(controlled ? { hover: null } : {}),
+          onHoverChange(event) {
+            onHover(event.next?.id ?? null);
+          },
+        },
+      },
+      () => true,
+      () => canPickFlag,
+      (id, settle, hidden) => runtimeInput.recordHover(id, settle, hidden),
+    );
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => runtimeInput.placement.active,
+      begin: (id) => runtimeInput.placement.begin(id),
+      cancel: () => runtimeInput.placement.cancel(),
+      publish(_binding, draft, accepted) {
+        draft.commit();
+        accepted();
+      },
+    });
+    runtime.install();
+    const runtimeInput = attachRuntimeInput(
+      surface as unknown as HTMLElement,
+      camera,
+      {
+        controller,
+        placement: {
+          scene: () => scene,
+          regions: () => undefined,
+          directDetail: () => 'full',
+          previewsReady: () => true,
+          allow: runtime.allow,
+          move: runtime.move,
+          invalidate: vi.fn(),
+        },
+        size: () => ({ width: 600, height: 600 }),
+        scale: () => ({ x: 1, y: 1 }),
+        zoomAt() {},
+        view: () => camera,
+        shapeRevision: () => 1,
+        canResolve: () => canPickFlag,
+        canPick: () => canPickFlag,
+        previews: {
+          contains: () => false,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_source, x, y, needsHit) {
+          return pickScene(scene, camera, x, y, 'full', needsHit);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    const pt = (id: string) => {
+      const b = controller.getTarget(id)!.bounds;
+      return camera.project((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, 0, { x: 0, y: 0 });
+    };
+    function move(x: number, y: number) {
+      const ev = Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+        clientX: x,
+        clientY: y,
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        buttons: 0,
+        composedPath: () => [surface],
+      });
+      surface.dispatchEvent(ev);
+    }
+    return {
+      camera,
+      controller,
+      presentation,
+      input: runtimeInput,
+      pt,
+      move,
+      setCanPick(value: boolean) {
+        canPickFlag = value;
+      },
+    };
+  }
+
+  // 1. commitMove() inside live publishHover() bumps generation; publishingSample must be cleared
+  //    (not leaked permanently) so a subsequent 'propose' + 'sync' settles on the live sample.
+  let movedInPublish = false;
+  const ref1 = mountRuntime(true, (id) => {
+    if (!movedInPublish && id === 'n1') {
+      movedInPublish = true;
+      ref1.input.commitMove(() => {});
+    }
+  });
+  try {
+    const p1 = ref1.pt('n1');
+    const p2 = ref1.pt('n2');
+    ref1.move(p1.x, p1.y);
+    expect(movedInPublish).toBe(true);
+    ref1.setCanPick(false);
+    ref1.move(p2.x, p2.y);
+    expect(ref1.input.hoverPending).toBe(true);
+    ref1.input.recordHover('n2', 'propose');
+    ref1.input.recordHover('n2', 'sync');
+    expect(ref1.input.hoverPending).toBe(false);
+  } finally {
+    ref1.input.dispose();
+  }
+
+  // 2. Reentrant presentation.commit() during live publishHover() uses 'frame-propose'
+  //    (preparedHoverSample), never outer publishingSample, even before commitHover() runs.
+  let nestedProposeRan = false;
+  const ref2 = mountRuntime(true, (id) => {
+    if (!nestedProposeRan && id === 'n1') {
+      nestedProposeRan = true;
+      ref2.controller.sync({ hover: 'n1' });
+      const p2 = ref2.pt('n2');
+      ref2.setCanPick(false);
+      ref2.move(p2.x, p2.y);
+      ref2.setCanPick(true);
+      const hit = ref2.input.prepareHover(ref2.camera, 'full', false);
+      expect(hit && hit.kind === 'node' ? hit.id : null).toBe('n2');
+      expect(ref2.presentation.prepare(undefined, hit)).not.toBe(false);
+      ref2.presentation.commit();
+      // Before commitHover(): 'frame-propose' stamped preparedHoverSample (sample 2), so
+      // 'sync' settles sample 2 immediately; outer publishingSample (sample 1) would miss.
+      ref2.input.recordHover('n2', 'sync');
+      expect(ref2.input.hoverPending).toBe(false);
+      ref2.input.commitHover();
+    }
+  });
+  try {
+    const p1 = ref2.pt('n1');
+    ref2.move(p1.x, p1.y);
+    expect(nestedProposeRan).toBe(true);
+  } finally {
+    ref2.input.dispose();
+  }
+
+  // 3. Reentrant presentation.commit() on uncontrolled hover during live publishHover() uses
+  //    'frame' and must not regress settledHoverSample backwards to outer publishingSample.
+  let nestedFrameRan = false;
+  const ref3 = mountRuntime(false, (id) => {
+    if (!nestedFrameRan && id === 'n1') {
+      nestedFrameRan = true;
+      const p2 = ref3.pt('n2');
+      ref3.setCanPick(false);
+      ref3.move(p2.x, p2.y);
+      ref3.setCanPick(true);
+      // Settle sample 2 via programmatic setHover('n0'), then run a frame hitting 'n2'.
+      ref3.controller.setHover('n0', 'programmatic');
+      expect(ref3.input.hoverPending).toBe(false);
+      const hit = ref3.input.prepareHover(ref3.camera, 'full', false);
+      expect(hit && hit.kind === 'node' ? hit.id : null).toBe('n2');
+      expect(ref3.presentation.prepare(undefined, hit)).not.toBe(false);
+      ref3.presentation.commit();
+      // Before commitHover(): 'frame' leaves settledHoverSample at sample 2 (not regressed
+      // to outer publishingSample = sample 1), so hoverPending stays false.
+      expect(ref3.input.hoverPending).toBe(false);
+      ref3.input.commitHover();
+    }
+  });
+  try {
+    const p1 = ref3.pt('n1');
+    ref3.move(p1.x, p1.y);
+    expect(nestedFrameRan).toBe(true);
+  } finally {
+    ref3.input.dispose();
+  }
+
+  // 4. Async controlled hover return-to-hoveredId/background/leave, preview sync isolation,
+  //    rejected pointerup hover clearing, and nested commit() draining preservation.
+  function mountExtended(options: {
+    controlled: boolean;
+    initialHover?: string | null;
+    onHover?: (id: string | null) => void;
+    onPreview?: (preview: PlacementPreview | null) => void;
+    onSelect?: (ids: readonly string[]) => void;
+  }) {
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [
+          { id: 'n0', containerId: 'root' },
+          { id: 'n1', containerId: 'root' },
+          { id: 'n2', containerId: 'root' },
+        ],
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 4 },
+    );
+    const scene = prepareScene(packScene(graph), world, 'runtime-ext-test', {
+      placement: {
+        baseKey: 'runtime-ext-test',
+        canMove: () => true,
+        ...(options.onPreview ? { onPreview: options.onPreview } : {}),
+      },
+    });
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const win = new FakeWindow();
+    const doc = new FakeDocument();
+    const surface = new FakeElement();
+    const control = new FakeElement();
+    control.ownerDocument = doc;
+    control.parentNode = surface;
+    control.matches = (sel: string) => sel.includes('button');
+    doc.defaultView = win;
+    doc.surface = surface;
+    doc.activeElement = surface;
+    surface.ownerDocument = doc;
+    let canPickFlag = true;
+    let coveredFlag = false;
+    let invalidations = 0;
+    let viewFlag: typeof camera | null = camera;
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      {
+        snapshot: scene.snapshot,
+        validatedTargets: scene.targets,
+        invalidate() {
+          invalidations++;
+        },
+        interaction: {
+          ...(options.controlled ? { hover: options.initialHover ?? null } : {}),
+          onHoverChange(event) {
+            options.onHover?.(event.next?.id ?? null);
+          },
+          onSelectionChange(event) {
+            options.onSelect?.(event.next);
+          },
+        },
+      },
+      () => true,
+      () => canPickFlag,
+      (id, settle, hidden) => runtimeInput.recordHover(id, settle, hidden),
+    );
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => runtimeInput.placement.active,
+      begin: (id) => runtimeInput.placement.begin(id),
+      cancel: () => runtimeInput.placement.cancel(),
+      publish(_binding, draft, accepted) {
+        draft.commit();
+        accepted();
+      },
+    });
+    runtime.install();
+    const runtimeInput = attachRuntimeInput(
+      surface as unknown as HTMLElement,
+      camera,
+      {
+        controller,
+        placement: {
+          scene: () => scene,
+          regions: () => undefined,
+          directDetail: () => 'full',
+          previewsReady: () => true,
+          allow: runtime.allow,
+          move: runtime.move,
+          invalidate: vi.fn(),
+        },
+        size: () => ({ width: 600, height: 600 }),
+        scale: () => ({ x: 1, y: 1 }),
+        zoomAt() {},
+        view: () => viewFlag,
+        shapeRevision: () => 1,
+        canResolve: () => canPickFlag,
+        canPick: () => canPickFlag,
+        previews: {
+          contains: () => coveredFlag,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_source, x, y, needsHit) {
+          return pickScene(scene, camera, x, y, 'full', needsHit);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    const pt = (id: string) => {
+      const b = controller.getTarget(id)!.bounds;
+      return camera.project((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, 0, { x: 0, y: 0 });
+    };
+    const dispatchPointer = (
+      type: string,
+      props: Record<string, unknown>,
+      prevent = false,
+      path: unknown[] = [surface],
+    ) => {
+      const ev = Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: type === 'pointerdown' ? 1 : 0,
+        composedPath: () => path,
+        ...props,
+      });
+      if (prevent) {
+        ev.preventDefault();
+      }
+      surface.dispatchEvent(ev);
+    };
+    return {
+      camera,
+      controller,
+      presentation,
+      input: runtimeInput,
+      editor: runtime.editor!,
+      surface,
+      control,
+      pt,
+      dispatchPointer,
+      setCanPick(value: boolean) {
+        canPickFlag = value;
+      },
+      setCovered(value: boolean) {
+        coveredFlag = value;
+      },
+      setView(value: typeof camera | null) {
+        viewFlag = value;
+      },
+      invalidations: () => invalidations,
+      resetInvalidations() {
+        invalidations = 0;
+      },
+    };
+  }
+
+  // 4a. Background return before delayed sync({ hover: 'n1' })
+  const extA = mountExtended({ controlled: true });
+  try {
+    const p1 = extA.pt('n1');
+    extA.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extA.dispatchPointer('pointermove', { clientX: 5, clientY: 5 });
+    expect(extA.input.hoverPending).toBe(false);
+    extA.controller.sync({ hover: 'n1' });
+    expect(extA.input.hoverPending).toBe(true);
+  } finally {
+    extA.input.dispose();
+  }
+
+  // 4b. Return to current hoveredId ('n0' -> 'n1' -> 'n0') before delayed sync({ hover: 'n1' })
+  const extB = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extB.pt('n0');
+    const p1 = extB.pt('n1');
+    extB.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extB.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+    expect(extB.input.hoverPending).toBe(false);
+    extB.controller.sync({ hover: 'n1' });
+    expect(extB.input.hoverPending).toBe(true);
+  } finally {
+    extB.input.dispose();
+  }
+
+  // 4c. Frame-path return to background ('frame' + commitHover) before delayed sync({ hover: 'n1' })
+  const extC = mountExtended({ controlled: true });
+  try {
+    const p1 = extC.pt('n1');
+    extC.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extC.setCanPick(false);
+    extC.dispatchPointer('pointermove', { clientX: 5, clientY: 5 });
+    extC.setCanPick(true);
+    const hit = extC.input.prepareHover(extC.camera, 'full', false);
+    expect(extC.presentation.prepare(undefined, hit)).not.toBe(false);
+    extC.presentation.commit();
+    extC.input.commitHover();
+    expect(extC.input.hoverPending).toBe(false);
+    extC.controller.sync({ hover: 'n1' });
+    expect(extC.input.hoverPending).toBe(true);
+  } finally {
+    extC.input.dispose();
+  }
+
+  // 4d. Silent decline on 'n1' -> pointerleave -> UNRELATED explicit sync({ hover: 'n2' }) stays settled
+  const extD = mountExtended({ controlled: true });
+  try {
+    const p1 = extD.pt('n1');
+    extD.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extD.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extD.input.hoverPending).toBe(false);
+    extD.controller.sync({ hover: 'n2' });
+    expect(extD.input.hoverPending).toBe(false);
+  } finally {
+    extD.input.dispose();
+  }
+
+  // 4e. Silent decline on 'n1' -> return to 'n0' -> unsettled move onto 'n2' -> explicit unrelated
+  //     sync({ hover: 'n2' }) settles immediately (0 FPS) and clears proposalTarget so a later
+  //     sidebar sync({ hover: 'n1' }) stays settled instead of waking a frame.
+  const extE0 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extE0.pt('n0');
+    const p1 = extE0.pt('n1');
+    const p2 = extE0.pt('n2');
+    extE0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extE0.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+    extE0.setCanPick(false);
+    extE0.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE0.input.hoverPending).toBe(true);
+    extE0.controller.sync({ hover: 'n2' });
+    expect(extE0.input.hoverPending).toBe(false);
+    extE0.setCanPick(true);
+    const hit = extE0.input.prepareHover(extE0.camera, 'full', false);
+    expect(hit).toBeUndefined();
+    extE0.input.commitHover();
+    expect(extE0.input.hoverPending).toBe(false);
+    extE0.controller.sync({ hover: 'n1' });
+    expect(extE0.input.hoverPending).toBe(false);
+  } finally {
+    extE0.input.dispose();
+  }
+
+  // 4f. Declined null hover exit followed by pointerleave while view() is null must not re-propose
+  //     null on the next frame when needsHover(null) is false.
+  const extF0 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    extF0.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extF0.input.hoverPending).toBe(false);
+    extF0.setView(null);
+    extF0.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extF0.input.hoverPending).toBe(true);
+    extF0.setView(extF0.camera);
+    expect(extF0.input.prepareHover(extF0.camera, 'full', false)).toBeUndefined();
+    extF0.input.commitHover();
+    expect(extF0.input.hoverPending).toBe(false);
+  } finally {
+    extF0.input.dispose();
+  }
+
+  // 4g. Active stale frame-propose 'n1' at S1 + mid-draw move to 'n2' (S2) + host decline
+  //     from 'n0' via sync({ hover: null }) must keep S2 unsettled so the next frame probes 'n2'.
+  const extG0 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p1 = extG0.pt('n1');
+    const p2 = extG0.pt('n2');
+    extG0.setCanPick(false);
+    extG0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extG0.setCanPick(true);
+    const hit1 = extG0.input.prepareHover(extG0.camera, 'full', false);
+    expect(hit1 && hit1.kind === 'node' ? hit1.id : null).toBe('n1');
+    // Mid-draw move to 'n2' advances hoverSample to S2 before frame-propose commits S1.
+    extG0.setCanPick(false);
+    extG0.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    extG0.setCanPick(true);
+    expect(extG0.presentation.prepare(undefined, hit1)).not.toBe(false);
+    extG0.presentation.commit();
+    extG0.input.commitHover();
+    extG0.controller.sync({ hover: null });
+    expect(extG0.input.hoverPending).toBe(true);
+    const hit2 = extG0.input.prepareHover(extG0.camera, 'full', false);
+    expect(hit2 && hit2.kind === 'node' ? hit2.id : null).toBe('n2');
+    extG0.input.discardHover();
+  } finally {
+    extG0.input.dispose();
+  }
+
+  // 4h. Intervening no-op ack sync({ hover: 'n0' }) on an active stale proposal (both
+  //     frame-propose and live propose) must NOT alias it into a preserved historical proposal
+  //     when a later decline sync({ hover: null }) arrives during an unsettled move to 'n2'.
+  for (const mode of ['frame-propose', 'propose'] as const) {
+    const extH0 = mountExtended({ controlled: true, initialHover: 'n0' });
+    try {
+      const p1 = extH0.pt('n1');
+      const p2 = extH0.pt('n2');
+      if (mode === 'frame-propose') {
+        extH0.setCanPick(false);
+        extH0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+        extH0.setCanPick(true);
+        const hit1 = extH0.input.prepareHover(extH0.camera, 'full', false);
+        expect(hit1 && hit1.kind === 'node' ? hit1.id : null).toBe('n1');
+        extH0.setCanPick(false);
+        extH0.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+        extH0.setCanPick(true);
+        expect(extH0.presentation.prepare(undefined, hit1)).not.toBe(false);
+        extH0.presentation.commit();
+        extH0.input.commitHover();
+      } else {
+        extH0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+        extH0.setCanPick(false);
+        extH0.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+        extH0.setCanPick(true);
+      }
+      // No-op ack mutates proposed back to 'n0' while proposalSample !== hoverSample.
+      extH0.controller.sync({ hover: 'n0' });
+      extH0.controller.sync({ hover: null });
+      expect(extH0.input.hoverPending).toBe(true);
+      const hit2 = extH0.input.prepareHover(extH0.camera, 'full', false);
+      expect(hit2 && hit2.kind === 'node' ? hit2.id : null).toBe('n2');
+      extH0.input.discardHover();
+    } finally {
+      extH0.input.dispose();
+    }
+  }
+
+  // 4i. Stationary pointer (proposalSample === hoverSample) returning to hoveredId via camera pan
+  //     or DOM/preview cover preserves proposalTarget across delayed sync({ hover: 'n1' }) and
+  //     intervening no-op acks, while unrelated sync({ hover: 'n2' }) stays settled at 0 FPS.
+  for (const withAck of [false, true] as const) {
+    const extI0 = mountExtended({ controlled: true, initialHover: 'n0' });
+    try {
+      const p0 = extI0.pt('n0');
+      const p1 = extI0.pt('n1');
+      extI0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+      // Pan 'n0' underneath the stationary pointer (hoverSample stays unchanged).
+      extI0.camera.panBy(p1.x - p0.x, p1.y - p0.y);
+      const hitBack = extI0.input.prepareHover(extI0.camera, 'full', false);
+      expect(hitBack && hitBack.kind === 'node' ? hitBack.id : null).toBe('n0');
+      expect(extI0.presentation.prepare(undefined, hitBack)).not.toBe(false);
+      extI0.presentation.commit();
+      extI0.input.commitHover();
+      expect(extI0.input.hoverPending).toBe(false);
+      if (withAck) {
+        extI0.controller.sync({ hover: 'n0' });
+      }
+      // Delayed acceptance of stale 'n1' must un-settle and re-probe 'n0' on the next frame.
+      extI0.controller.sync({ hover: 'n1' });
+      expect(extI0.input.hoverPending).toBe(true);
+      const hitProbe = extI0.input.prepareHover(extI0.camera, 'full', false);
+      expect(hitProbe && hitProbe.kind === 'node' ? hitProbe.id : null).toBe('n0');
+      expect(extI0.presentation.prepare(undefined, hitProbe)).not.toBe(false);
+      extI0.presentation.commit();
+      extI0.input.commitHover();
+      expect(extI0.input.hoverPending).toBe(false);
+    } finally {
+      extI0.input.dispose();
+    }
+  }
+
+  // Stationary pointer covered by a preview/overlay while initialHover === null:
+  const extI1 = mountExtended({ controlled: true });
+  try {
+    const p1 = extI1.pt('n1');
+    extI1.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extI1.setCovered(true);
+    extI1.input.flush(true);
+    expect(extI1.input.hoverPending).toBe(false);
+    extI1.controller.sync({ hover: 'n1' });
+    expect(extI1.input.hoverPending).toBe(true);
+    expect(extI1.input.prepareHover(extI1.camera, 'full', false)).toBeNull();
+    extI1.input.discardHover();
+  } finally {
+    extI1.input.dispose();
+  }
+
+  // Negative control: stationary return + unrelated sync({ hover: 'n2' }) stays settled at 0 FPS.
+  const extI2 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extI2.pt('n0');
+    const p1 = extI2.pt('n1');
+    extI2.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extI2.camera.panBy(p1.x - p0.x, p1.y - p0.y);
+    const hitBack = extI2.input.prepareHover(extI2.camera, 'full', false);
+    expect(extI2.presentation.prepare(undefined, hitBack)).not.toBe(false);
+    extI2.presentation.commit();
+    extI2.input.commitHover();
+    extI2.controller.sync({ hover: 'n2' });
+    expect(extI2.input.hoverPending).toBe(false);
+  } finally {
+    extI2.input.dispose();
+  }
+
+  // syncProposal preservation branch: stale proposal 'n1' -> no-op ack sets proposed='n0' ->
+  // frame probes 'n0' (!needsHover -> commitHover -> syncProposal sets proposalPreserved=true) ->
+  // unsettled move onto 'n2' -> unrelated sync({ hover: 'n2' }) settles at 0 FPS.
+  const extI3 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extI3.pt('n0');
+    const p1 = extI3.pt('n1');
+    const p2 = extI3.pt('n2');
+    extI3.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extI3.setCanPick(false);
+    extI3.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+    extI3.controller.sync({ hover: 'n0' });
+    extI3.setCanPick(true);
+    expect(extI3.input.prepareHover(extI3.camera, 'full', false)).toBeUndefined();
+    extI3.input.commitHover();
+    extI3.setCanPick(false);
+    extI3.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extI3.input.hoverPending).toBe(true);
+    extI3.controller.sync({ hover: 'n2' });
+    expect(extI3.input.hoverPending).toBe(false);
+  } finally {
+    extI3.input.dispose();
+  }
+
+  // 4j. Hidden LOD targets (displayedHover !== nextHover) must preserve sync/ack settlement
+  //     semantics while clearing proposed to undefined.
+  //     (A1) pointerleave + target collapses to hidden + delayed sync({ hover: 'n1' }) must
+  //          un-settle, invalidate a follow-up frame, and probe null.
+  //     (A2) stationary background return + target collapses to hidden + delayed sync({ hover: 'n1' })
+  //          must invalidate a follow-up frame and probe null.
+  //     (A3) negative control: pointerleave + unrelated hidden sync({ hover: 'n2' }) stays settled at 0 FPS.
+  //     (B) hidden hoveredId='n0' + active proposal 'n1' + unsettled move to 'n2' + hidden no-op
+  //         ack sync({ hover: 'n0' }) + decline sync({ hover: null }) must keep 'n2' unsettled.
+  const hiddenView = (visibleIds: readonly string[]) => ({
+    slots: visibleIds.map((id) => 0 * id.length),
+    unsupported: false,
+    visible: (id: string) => visibleIds.includes(id),
+    parent: () => -1,
+  });
+
+  // (A1) pointerleave + collapse + delayed sync({ hover: 'n1' })
+  const extJ1 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ1.pt('n1');
+    extJ1.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ1.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extJ1.presentation.prepare(hiddenView(['root']))).not.toBe(false);
+    extJ1.presentation.commit();
+    extJ1.input.commitHover();
+    extJ1.resetInvalidations();
+    extJ1.controller.sync({ hover: 'n1' });
+    expect(extJ1.invalidations()).toBe(1);
+    expect(extJ1.input.hoverPending).toBe(true);
+    expect(extJ1.input.prepareHover(extJ1.camera, 'full', false)).toBeNull();
+    extJ1.input.discardHover();
+  } finally {
+    extJ1.input.dispose();
+  }
+
+  // (A2) stationary background + collapse + delayed sync({ hover: 'n1' })
+  const extJ2 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ2.pt('n1');
+    extJ2.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ2.camera.panBy(250, 250);
+    const hitAway = extJ2.input.prepareHover(extJ2.camera, 'full', false);
+    expect(hitAway && hitAway.kind).toBe('background');
+    expect(extJ2.presentation.prepare(hiddenView(['root']), hitAway)).not.toBe(false);
+    extJ2.presentation.commit();
+    extJ2.input.commitHover();
+    extJ2.resetInvalidations();
+    extJ2.controller.sync({ hover: 'n1' });
+    expect(extJ2.invalidations()).toBe(1);
+    expect(extJ2.input.hoverPending).toBe(true);
+    const hitBg = extJ2.input.prepareHover(extJ2.camera, 'full', false);
+    expect(hitBg && hitBg.kind).toBe('background');
+    extJ2.input.discardHover();
+  } finally {
+    extJ2.input.dispose();
+  }
+
+  // (A3) negative control: pointerleave + unrelated hidden sync({ hover: 'n2' }) stays 0 FPS
+  const extJ3 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ3.pt('n1');
+    extJ3.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ3.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extJ3.presentation.prepare(hiddenView(['root']))).not.toBe(false);
+    extJ3.presentation.commit();
+    extJ3.input.commitHover();
+    extJ3.resetInvalidations();
+    extJ3.controller.sync({ hover: 'n2' });
+    expect(extJ3.invalidations()).toBe(0);
+    expect(extJ3.input.hoverPending).toBe(false);
+  } finally {
+    extJ3.input.dispose();
+  }
+
+  // (B) hidden hoveredId='n0' no-op ack must not clear active stale proposal 'n1'
+  const extJ4 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p1 = extJ4.pt('n1');
+    const p2 = extJ4.pt('n2');
+    expect(extJ4.presentation.prepare(hiddenView(['root', 'n1', 'n2']))).not.toBe(false);
+    extJ4.presentation.commit();
+    extJ4.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ4.setCanPick(false);
+    extJ4.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    // Intervening hidden no-op ack for 'n0' (displayedHover=null !== 'n0'):
+    extJ4.controller.sync({ hover: 'n0' });
+    extJ4.controller.sync({ hover: null });
+    extJ4.setCanPick(true);
+    expect(extJ4.input.hoverPending).toBe(true);
+    const hit2 = extJ4.input.prepareHover(extJ4.camera, 'full', false);
+    expect(hit2 && hit2.kind === 'node' ? hit2.id : null).toBe('n2');
+    extJ4.input.discardHover();
+  } finally {
+    extJ4.input.dispose();
+  }
+
+  // (C) Clearing proposed to undefined when hidden=true (input.ts:727):
+  //     (C1) settled hidden sync({ hover: 'n1' }) with pointerKnown=true keeps input.hoverPending=true
+  //          and allows prepareHover to verify 'n1' once visibility returns (fails if proposed='n1').
+  const extJ5 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ5.pt('n1');
+    extJ5.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    expect(extJ5.presentation.prepare(hiddenView(['root']))).not.toBe(false);
+    extJ5.presentation.commit();
+    extJ5.controller.sync({ hover: 'n1' });
+    expect(extJ5.input.hoverPending).toBe(true);
+    // Restore visibility without moving pointer: prepareHover must return 'n1' so displayedHover restores.
+    expect(extJ5.presentation.prepare(undefined)).not.toBe(false);
+    extJ5.presentation.commit();
+    const hit1 = extJ5.input.prepareHover(extJ5.camera, 'full', false);
+    expect(hit1 && hit1.kind === 'node' ? hit1.id : null).toBe('n1');
+    extJ5.input.discardHover();
+  } finally {
+    extJ5.input.dispose();
+  }
+
+  //     (C2) hidden no-op ack sync({ hover: 'n0' }) during an unsettled move onto 'n0' clears
+  //          proposed to undefined so restoring visibility lets prepareHover verify 'n0'.
+  const extJ6 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extJ6.pt('n0');
+    const p1 = extJ6.pt('n1');
+    expect(extJ6.presentation.prepare(hiddenView(['root', 'n1']))).not.toBe(false);
+    extJ6.presentation.commit();
+    extJ6.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ6.setCanPick(false);
+    extJ6.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+    // Hidden no-op ack for 'n0' (displayedHover=null !== 'n0'): must clear proposed to undefined.
+    extJ6.controller.sync({ hover: 'n0' });
+    extJ6.setCanPick(true);
+    expect(extJ6.presentation.prepare(undefined)).not.toBe(false);
+    extJ6.presentation.commit();
+    const hit0 = extJ6.input.prepareHover(extJ6.camera, 'full', false);
+    expect(hit0 && hit0.kind === 'node' ? hit0.id : null).toBe('n0');
+    extJ6.input.discardHover();
+  } finally {
+    extJ6.input.dispose();
+  }
+
+  // 5. Controlled sync matching proposalTarget inside onPreview(OUTSIDE) (report),
+  //    onPreview(null) (detach), and onPreview(final: 'cancelled') (detach) during an unsettled
+  //    hover sample (proposalSample !== hoverSample && settledHoverSample !== hoverSample)
+  //    must settle via previewSample === hoverSample on all three sites independently.
+  let syncOnInitialPreview = false;
+  let syncOnNullPreview = false;
+  let syncOnFinalPreview = false;
+  let armedCase: 'outside' | 'null' | 'final' = 'outside';
+  const extE = mountExtended({
+    controlled: true,
+    onPreview(preview) {
+      if (armedCase === 'outside' && preview?.reason === 'outside' && !syncOnInitialPreview) {
+        syncOnInitialPreview = true;
+        extE.controller.sync({ hover: 'n1' });
+      } else if (armedCase === 'null' && preview === null && !syncOnNullPreview) {
+        syncOnNullPreview = true;
+        extE.controller.sync({ hover: 'n1' });
+      } else if (armedCase === 'final' && preview?.reason === 'cancelled' && !syncOnFinalPreview) {
+        syncOnFinalPreview = true;
+        extE.controller.sync({ hover: 'n1' });
+      }
+    },
+  });
+  try {
+    const p1 = extE.pt('n1');
+    const p2 = extE.pt('n2');
+    // (a) report(s) onPreview(OUTSIDE) via begin() with unsettled sample gap
+    armedCase = 'outside';
+    extE.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extE.setCanPick(false);
+    extE.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE.input.hoverPending).toBe(true);
+    extE.setCanPick(true);
+    expect(extE.editor.begin('n0')).toEqual({ ok: true });
+    expect(syncOnInitialPreview).toBe(true);
+    expect(extE.input.hoverPending).toBe(false);
+
+    // (b) detach() onPreview(null) via cancel() with unsettled sample gap
+    armedCase = 'null';
+    extE.controller.sync({ hover: null });
+    extE.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extE.setCanPick(false);
+    extE.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE.input.hoverPending).toBe(true);
+    extE.setCanPick(true);
+    expect(extE.editor.cancel()).toBe(true);
+    expect(syncOnNullPreview).toBe(true);
+    expect(extE.input.hoverPending).toBe(false);
+
+    // (c) detach('cancelled') onPreview(final) via cancel() with unsettled sample gap
+    armedCase = 'final';
+    extE.controller.sync({ hover: null });
+    expect(extE.editor.begin('n0')).toEqual({ ok: true });
+    extE.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extE.setCanPick(false);
+    extE.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE.input.hoverPending).toBe(true);
+    extE.setCanPick(true);
+    expect(extE.editor.cancel()).toBe(true);
+    expect(syncOnFinalPreview).toBe(true);
+    expect(extE.input.hoverPending).toBe(false);
+  } finally {
+    extE.input.dispose();
+  }
+
+  // 6. Rejected pointerup (defaultPrevented or pathHasControl) during active choice clears
+  //    hover even when onPreview performs a no-op controlled sync or throws.
+  for (const mode of ['prevented-noop', 'control-throw'] as const) {
+    let previewRan = false;
+    const extF = mountExtended({
+      controlled: mode === 'prevented-noop',
+      initialHover: 'n0',
+      onPreview(preview) {
+        if (preview === null && !previewRan) {
+          previewRan = true;
+          if (mode === 'prevented-noop') {
+            extF.controller.sync({ hover: extF.controller.hoveredId });
+          } else {
+            throw new Error('preview boom');
+          }
+        }
+      },
+    });
+    try {
+      const p0 = extF.pt('n0');
+      const p1 = extF.pt('n1');
+      extF.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+      expect(extF.controller.hoveredId).toBe('n0');
+      expect(extF.editor.begin('n0')).toEqual({ ok: true });
+      extF.dispatchPointer('pointerdown', { clientX: p1.x, clientY: p1.y, buttons: 1 });
+      const runUp = () =>
+        extF.dispatchPointer(
+          'pointerup',
+          { clientX: p1.x, clientY: p1.y, buttons: 0 },
+          mode === 'prevented-noop',
+          mode === 'control-throw' ? [extF.control, extF.surface] : [extF.surface],
+        );
+      if (mode === 'control-throw') {
+        expect(runUp).toThrow('preview boom');
+        expect(extF.controller.hoveredId).toBeNull();
+        expect(extF.input.hoverPending).toBe(false);
+      } else {
+        runUp();
+        // clearPointer() ran before interrupt(), so no-op controlled sync leaves hoverPending
+        // armed and the next frame probes null instead of stranding 'n0' at 0 FPS.
+        expect(extF.input.hoverPending).toBe(true);
+        const nextHit = extF.input.prepareHover(extF.camera, 'full', false);
+        expect(nextHit).toBeNull();
+      }
+      expect(previewRan).toBe(true);
+    } finally {
+      extF.input.dispose();
+    }
+  }
+
+  // 7. Nested input.commit() inside tap drain() preserves outer draining = true so flushing
+  //    inside onSelectionChange cannot re-enter drain() ahead of the outer loop.
+  let committedInsideTap = false;
+  const selections: string[][] = [];
+  const extG = mountExtended({
+    controlled: false,
+    onSelect(ids) {
+      selections.push([...ids]);
+      if (!committedInsideTap && ids[0] === 'n0') {
+        committedInsideTap = true;
+        extG.input.commit();
+        extG.input.flush();
+        expect(selections).toHaveLength(1);
+      }
+    },
+  });
+  try {
+    const p0 = extG.pt('n0');
+    const p1 = extG.pt('n1');
+    extG.dispatchPointer('pointerdown', { clientX: p0.x, clientY: p0.y, buttons: 1 });
+    extG.setCanPick(false);
+    extG.dispatchPointer('pointerup', { clientX: p0.x, clientY: p0.y, buttons: 0 });
+    extG.setCanPick(true);
+    extG.dispatchPointer('pointerdown', { clientX: p1.x, clientY: p1.y, buttons: 1 });
+    extG.setCanPick(false);
+    extG.dispatchPointer('pointerup', { clientX: p1.x, clientY: p1.y, buttons: 0 });
+    extG.setCanPick(true);
+    extG.input.flush();
+    expect(committedInsideTap).toBe(true);
+    expect(selections).toEqual([['n0'], ['n1']]);
+  } finally {
+    extG.input.dispose();
+  }
+
+  // 8a. exitHover must not publish null hover when onPreview(OUTSIDE) drops the presented view
+  //     and calls input.reset() (which increments generation and hover.revision equally).
+  let dropOnOutside = false;
+  let outsideDroppedView = false;
+  const hoverEventsH: (string | null)[] = [];
+  const extH = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsH.push(id);
+    },
+    onPreview(preview) {
+      if (dropOnOutside && preview?.reason === 'outside') {
+        dropOnOutside = false;
+        outsideDroppedView = true;
+        extH.setView(null);
+        extH.input.reset();
+      }
+    },
+  });
+  try {
+    const p1 = extH.pt('n1');
+    expect(extH.editor.begin('n0')).toEqual({ ok: true });
+    extH.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    hoverEventsH.length = 0;
+    dropOnOutside = true;
+    extH.dispatchPointer('pointerleave', { clientX: -10, clientY: -10 });
+    expect(outsideDroppedView).toBe(true);
+    expect(hoverEventsH).toEqual([]);
+    expect(extH.input.hoverPending).toBe(true);
+  } finally {
+    extH.input.dispose();
+  }
+
+  // 8b. refreshHover must not treat a silent options.view() -> null loss during
+  //     surface.getBoundingClientRect() as a pointer exit.
+  let rectDroppedView = false;
+  const hoverEventsI: (string | null)[] = [];
+  const extI = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsI.push(id);
+    },
+  });
+  try {
+    const p1 = extI.pt('n1');
+    const origRect = extI.surface.getBoundingClientRect.bind(extI.surface);
+    extI.surface.getBoundingClientRect = () => {
+      if (!rectDroppedView) {
+        rectDroppedView = true;
+        extI.setView(null);
+      }
+      return origRect();
+    };
+    extI.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    expect(rectDroppedView).toBe(true);
+    expect(hoverEventsI).toEqual([]);
+  } finally {
+    extI.input.dispose();
+  }
+
+  // 8c. exitHover must check sample === hoverSample so a reentrant input.remember() from a
+  //     primary pointerdown inside onPreview(OUTSIDE) that cancels during choice preview is not
+  //     overwritten and settled as null.
+  let armExitReentry = false;
+  let cancelChoiceJ = false;
+  let reenteredInExit = false;
+  let cancelledChoiceJ = false;
+  const hoverEventsJ: (string | null)[] = [];
+  const extJ = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsJ.push(id);
+    },
+    onPreview(preview) {
+      if (armExitReentry && preview?.reason === 'outside') {
+        armExitReentry = false;
+        reenteredInExit = true;
+        cancelChoiceJ = true;
+        const p2 = extJ.pt('n2');
+        extJ.dispatchPointer('pointerdown', {
+          pointerId: 2,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (cancelChoiceJ && preview?.reason === 'occupied') {
+        cancelChoiceJ = false;
+        cancelledChoiceJ = true;
+        extJ.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extJ.pt('n1');
+    expect(extJ.editor.begin('n0')).toEqual({ ok: true });
+    extJ.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    hoverEventsJ.length = 0;
+    armExitReentry = true;
+    extJ.dispatchPointer('pointerleave', { clientX: -10, clientY: -10 });
+    expect(reenteredInExit).toBe(true);
+    expect(cancelledChoiceJ).toBe(true);
+    expect(hoverEventsJ).toEqual([]);
+    expect(extJ.input.hoverPending).toBe(true);
+    const hitJ = extJ.input.prepareHover(extJ.camera, 'full', false);
+    expect(hitJ && hitJ.kind === 'node' ? hitJ.id : null).toBe('n2');
+    extJ.input.discardHover();
+  } finally {
+    extJ.input.dispose();
+  }
+
+  // 8d. navigation blur -> clearIfCurrent must check hoverSample so a reentrant input.remember()
+  //     after re-arming during cancellation preview is not wiped by the outer clearHover().
+  let armBlurReentry = false;
+  let cancelChoiceK = false;
+  let reenteredInBlur = false;
+  let cancelledChoiceK = false;
+  const hoverEventsK: (string | null)[] = [];
+  const extK = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsK.push(id);
+    },
+    onPreview(preview) {
+      if (armBlurReentry && preview?.reason === 'cancelled') {
+        armBlurReentry = false;
+        reenteredInBlur = true;
+        expect(extK.editor.begin('n0')).toEqual({ ok: true });
+        cancelChoiceK = true;
+        const p2 = extK.pt('n2');
+        extK.dispatchPointer('pointerdown', {
+          pointerId: 2,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (cancelChoiceK && preview?.reason === 'occupied') {
+        cancelChoiceK = false;
+        cancelledChoiceK = true;
+        extK.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extK.pt('n1');
+    expect(extK.editor.begin('n0')).toEqual({ ok: true });
+    extK.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    hoverEventsK.length = 0;
+    armBlurReentry = true;
+    extK.surface.dispatchEvent(new Event('blur'));
+    expect(reenteredInBlur).toBe(true);
+    expect(cancelledChoiceK).toBe(true);
+    expect(hoverEventsK).toEqual([]);
+    expect(extK.input.hoverPending).toBe(true);
+    const hitK = extK.input.prepareHover(extK.camera, 'full', false);
+    expect(hitK && hitK.kind === 'node' ? hitK.id : null).toBe('n2');
+    extK.input.discardHover();
+  } finally {
+    extK.input.dispose();
+  }
+
+  // 8e. navigation up() with index < 0 after interruptStart must guard reportHover(event)
+  //     with currentHover(intent, sample) so a reentrant remember() at p2 inside cancelled preview
+  //     is not overwritten by the stale outer p1 event.
+  let nestedUpFired = false;
+  let rearmedOnCancelL = false;
+  let cancelledChoiceL = false;
+  const hoverEventsL: (string | null)[] = [];
+  const extL = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsL.push(id);
+    },
+    onPreview(preview) {
+      if (!nestedUpFired && preview?.reason === 'occupied') {
+        nestedUpFired = true;
+        const p1 = extL.pt('n1');
+        extL.dispatchPointer('pointerup', {
+          pointerId: 1,
+          clientX: p1.x,
+          clientY: p1.y,
+          buttons: 0,
+        });
+      } else if (nestedUpFired && !rearmedOnCancelL && preview?.reason === 'cancelled') {
+        rearmedOnCancelL = true;
+        expect(extL.editor.begin('n0')).toEqual({ ok: true });
+        const p2 = extL.pt('n2');
+        extL.dispatchPointer('pointerdown', {
+          pointerId: 2,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (rearmedOnCancelL && !cancelledChoiceL && preview?.reason === 'occupied') {
+        cancelledChoiceL = true;
+        extL.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extL.pt('n1');
+    expect(extL.editor.begin('n0')).toEqual({ ok: true });
+    hoverEventsL.length = 0;
+    extL.dispatchPointer('pointerdown', {
+      pointerId: 1,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    expect(nestedUpFired).toBe(true);
+    expect(rearmedOnCancelL).toBe(true);
+    expect(cancelledChoiceL).toBe(true);
+    expect(hoverEventsL).toEqual([]);
+    const hitL = extL.input.prepareHover(extL.camera, 'full', false);
+    expect(hitL && hitL.kind === 'node' ? hitL.id : null).toBe('n2');
+    extL.input.discardHover();
+  } finally {
+    extL.input.dispose();
+  }
+
+  // 8e-move. navigation move() with index < 0 after interruptStart must also guard reportHover
+  //          with currentHover(intent, sample) so reentrant remember(p2) is preserved.
+  let nestedMoveFired = false;
+  let rearmedOnCancelL2 = false;
+  let cancelledChoiceL2 = false;
+  const hoverEventsL2: (string | null)[] = [];
+  const extL2 = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsL2.push(id);
+    },
+    onPreview(preview) {
+      if (!nestedMoveFired && preview?.reason === 'occupied') {
+        nestedMoveFired = true;
+        const p1 = extL2.pt('n1');
+        extL2.dispatchPointer('pointermove', {
+          pointerId: 1,
+          clientX: p1.x,
+          clientY: p1.y,
+          buttons: 0,
+        });
+      } else if (nestedMoveFired && !rearmedOnCancelL2 && preview?.reason === 'cancelled') {
+        rearmedOnCancelL2 = true;
+        expect(extL2.editor.begin('n0')).toEqual({ ok: true });
+        const p2 = extL2.pt('n2');
+        extL2.dispatchPointer('pointerdown', {
+          pointerId: 2,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (rearmedOnCancelL2 && !cancelledChoiceL2 && preview?.reason === 'occupied') {
+        cancelledChoiceL2 = true;
+        extL2.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extL2.pt('n1');
+    expect(extL2.editor.begin('n0')).toEqual({ ok: true });
+    hoverEventsL2.length = 0;
+    extL2.dispatchPointer('pointerdown', {
+      pointerId: 1,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    expect(nestedMoveFired).toBe(true);
+    expect(rearmedOnCancelL2).toBe(true);
+    expect(cancelledChoiceL2).toBe(true);
+    expect(hoverEventsL2).toEqual([]);
+    const hitL2 = extL2.input.prepareHover(extL2.camera, 'full', false);
+    expect(hitL2 && hitL2.kind === 'node' ? hitL2.id : null).toBe('n2');
+    extL2.input.discardHover();
+  } finally {
+    extL2.input.dispose();
+  }
+
+  // 8f. navigation up() currentHover(intent, sample) after contact.action.release() and
+  //     pointer.tap() must preserve a reentrant remember(p2) instead of overwriting with p1,
+  //     and must still refresh hover on a non-reentrant release() via releasedSample.
+  let releasePendingM = false;
+  let rearmedOnReleaseM = false;
+  let cancelledChoiceM = false;
+  let tapReenteredM = false;
+  let cancelledTapChoiceM = false;
+  const hoverEventsM: (string | null)[] = [];
+  const extM = mountExtended({
+    controlled: true,
+    initialHover: 'n2',
+    onHover(id) {
+      hoverEventsM.push(id);
+    },
+    onPreview(preview) {
+      if (rearmedOnReleaseM && !cancelledChoiceM && preview?.reason === 'occupied') {
+        cancelledChoiceM = true;
+        extM.editor.cancel();
+      } else if (releasePendingM && !rearmedOnReleaseM && preview === null) {
+        rearmedOnReleaseM = true;
+        expect(extM.editor.begin('n0')).toEqual({ ok: true });
+        const p2 = extM.pt('n2');
+        extM.dispatchPointer('pointerdown', {
+          pointerId: 3,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (tapReenteredM && !cancelledTapChoiceM && preview?.reason === 'occupied') {
+        cancelledTapChoiceM = true;
+        extM.editor.cancel();
+      }
+    },
+    onSelect() {
+      if (!tapReenteredM) {
+        tapReenteredM = true;
+        expect(extM.editor.begin('n0')).toEqual({ ok: true });
+        const p2 = extM.pt('n2');
+        extM.dispatchPointer('pointerdown', {
+          pointerId: 4,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      }
+    },
+  });
+  try {
+    const p1 = extM.pt('n1');
+    // Part 1a: real contact.action.release() (no shiftKey) on occupied choice at p1 whose
+    // onPreview(null) re-arms and remembers p2; reportHover(p1) must be suppressed.
+    expect(extM.editor.begin('n0')).toEqual({ ok: true });
+    extM.dispatchPointer('pointerdown', {
+      pointerId: 1,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    hoverEventsM.length = 0;
+    releasePendingM = true;
+    extM.dispatchPointer('pointerup', {
+      pointerId: 1,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    releasePendingM = false;
+    expect(rearmedOnReleaseM).toBe(true);
+    expect(cancelledChoiceM).toBe(true);
+    expect(hoverEventsM).toEqual([]);
+    const hitM1 = extM.input.prepareHover(extM.camera, 'full', false);
+    expect(hitM1 && hitM1.kind === 'node' ? hitM1.id : null).toBe('n2');
+    extM.input.discardHover();
+
+    // Part 1b: non-reentrant contact.action.release() (no shiftKey) moving from p2 to occupied p1
+    // must keep currentHover(intent, releasedSample) true so hover refreshes from 'n2' to 'n1'.
+    const p2 = extM.pt('n2');
+    expect(extM.editor.begin('n0')).toEqual({ ok: true });
+    extM.dispatchPointer('pointerdown', {
+      pointerId: 6,
+      clientX: p2.x,
+      clientY: p2.y,
+      buttons: 1,
+    });
+    hoverEventsM.length = 0;
+    extM.dispatchPointer('pointerup', {
+      pointerId: 6,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    expect(hoverEventsM).toEqual(['n1']);
+
+    // Part 2: normal tap at p1 whose onSelectionChange re-arms + remembers p2 + cancels.
+    hoverEventsM.length = 0;
+    extM.dispatchPointer('pointerdown', {
+      pointerId: 2,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    extM.dispatchPointer('pointerup', {
+      pointerId: 2,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    expect(tapReenteredM).toBe(true);
+    expect(cancelledTapChoiceM).toBe(true);
+    expect(hoverEventsM).toEqual([]);
+    const hitM2 = extM.input.prepareHover(extM.camera, 'full', false);
+    expect(hitM2 && hitM2.kind === 'node' ? hitM2.id : null).toBe('n2');
+    extM.input.discardHover();
+  } finally {
+    extM.input.dispose();
+  }
+
+  // 8g. prepareHover() must check preparedHoverSample === hoverSample across getBoundingClientRect()
+  //     (both inside and outside allowsPoint) so a reentrant remember() invalidates the stale hit.
+  let triggerRectHookN = false;
+  let shiftRectOutN = false;
+  let rectRememberedN = false;
+  let cancelledChoiceN = false;
+  const extN = mountExtended({
+    controlled: true,
+    onPreview(preview) {
+      if (rectRememberedN && !cancelledChoiceN && preview?.reason === 'occupied') {
+        cancelledChoiceN = true;
+        extN.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extN.pt('n1');
+    const p2 = extN.pt('n2');
+    const origRect = extN.surface.getBoundingClientRect.bind(extN.surface);
+    extN.surface.getBoundingClientRect = () => {
+      if (triggerRectHookN && !rectRememberedN) {
+        rectRememberedN = true;
+        expect(extN.editor.begin('n0')).toEqual({ ok: true });
+        extN.dispatchPointer('pointerdown', {
+          pointerId: 5,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+        if (shiftRectOutN) {
+          const base = origRect();
+          return {
+            ...base,
+            left: base.left + 10_000,
+            right: base.right + 10_000,
+            top: base.top + 10_000,
+            bottom: base.bottom + 10_000,
+            x: base.x + 10_000,
+            y: base.y + 10_000,
+            width: base.width,
+            height: base.height,
+            toJSON: () => ({}),
+          };
+        }
+      }
+      return origRect();
+    };
+    extN.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    triggerRectHookN = true;
+    const hitN = extN.input.prepareHover(extN.camera, 'full', true);
+    triggerRectHookN = false;
+    expect(rectRememberedN).toBe(true);
+    expect(cancelledChoiceN).toBe(true);
+    expect(hitN).toBeUndefined();
+    extN.input.discardHover();
+
+    // Outside allowsPoint (!allowsPoint branch): reentrant remember() inside getBoundingClientRect
+    // must still return undefined rather than null.
+    rectRememberedN = false;
+    cancelledChoiceN = false;
+    extN.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    shiftRectOutN = true;
+    triggerRectHookN = true;
+    const hitNOut = extN.input.prepareHover(extN.camera, 'full', true);
+    triggerRectHookN = false;
+    shiftRectOutN = false;
+    expect(rectRememberedN).toBe(true);
+    expect(cancelledChoiceN).toBe(true);
+    expect(hitNOut).toBeUndefined();
+    extN.input.discardHover();
+  } finally {
+    extN.input.dispose();
+  }
+
+  // 8h. input.reset(true) inside blur -> onPreview(cancelled) must advance hoverSample so the
+  //     outer navigation clearIfCurrent() does not undo clearPointer or emit a stale clearHover().
+  let resetFiredP = false;
+  const hoverEventsP: (string | null)[] = [];
+  const extP = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsP.push(id);
+    },
+    onPreview(preview) {
+      if (!resetFiredP && preview?.reason === 'cancelled') {
+        resetFiredP = true;
+        extP.input.reset(true);
+      }
+    },
+  });
+  try {
+    const p1 = extP.pt('n1');
+    expect(extP.editor.begin('n0')).toEqual({ ok: true });
+    extP.dispatchPointer('pointerdown', {
+      pointerId: 7,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    hoverEventsP.length = 0;
+    extP.surface.dispatchEvent(new Event('blur'));
+    expect(resetFiredP).toBe(true);
+    expect(extP.input.hoverPending).toBe(false);
+    expect(hoverEventsP).toEqual([]);
+  } finally {
+    extP.input.dispose();
+  }
+
+  // 8i. Reentrant dispose() inside blur -> onPreview(cancelled) (with sync preserving hoverToken)
+  //     and inside pointercancel releasePointerCapture must not emit post-dispose clearHover().
+  let disposedInBlurQ = false;
+  let hoverRevAfterDisposeQ = -1;
+  const hoverEventsQ: (string | null)[] = [];
+  const extQ = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsQ.push(id);
+    },
+    onPreview(preview) {
+      if (!disposedInBlurQ && preview?.reason === 'cancelled') {
+        disposedInBlurQ = true;
+        extQ.controller.sync({ hover: 'n1' });
+        extQ.input.dispose();
+        hoverRevAfterDisposeQ = getNativeInput(extQ.controller).hover.revision;
+      }
+    },
+  });
+  try {
+    const p1 = extQ.pt('n1');
+    expect(extQ.editor.begin('n0')).toEqual({ ok: true });
+    extQ.dispatchPointer('pointerdown', {
+      pointerId: 8,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    hoverEventsQ.length = 0;
+    extQ.surface.dispatchEvent(new Event('blur'));
+    expect(disposedInBlurQ).toBe(true);
+    expect(hoverEventsQ).toEqual([]);
+    expect(getNativeInput(extQ.controller).hover.revision).toBe(hoverRevAfterDisposeQ);
+  } finally {
+    extQ.input.dispose();
+  }
+
+  // Action-bearing pointercancel: dispose() inside releasePointerCapture must skip clearPointer()
+  // so hover.pending and hoverPending stay false post-dispose.
+  let disposedInReleaseR1 = false;
+  const hoverEventsR1: (string | null)[] = [];
+  const extR1 = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsR1.push(id);
+    },
+  });
+  try {
+    const p1 = extR1.pt('n1');
+    extR1.dispatchPointer('pointerdown', {
+      pointerId: 9,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    expect(getNativeInput(extR1.controller).hover.pending).toBe(false);
+    expect(extR1.input.hoverPending).toBe(false);
+    const origRelease = extR1.surface.releasePointerCapture.bind(extR1.surface);
+    extR1.surface.hasPointerCapture = () => true;
+    extR1.surface.releasePointerCapture = () => {
+      if (!disposedInReleaseR1) {
+        disposedInReleaseR1 = true;
+        extR1.input.dispose();
+      }
+      origRelease();
+    };
+    hoverEventsR1.length = 0;
+    extR1.dispatchPointer('pointercancel', {
+      pointerId: 9,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    expect(disposedInReleaseR1).toBe(true);
+    expect(hoverEventsR1).toEqual([]);
+    expect(getNativeInput(extR1.controller).hover.pending).toBe(false);
+    expect(extR1.input.hoverPending).toBe(false);
+  } finally {
+    extR1.input.dispose();
+  }
+
+  // Non-action pointercancel (background press): dispose() inside releasePointerCapture must skip
+  // clearHover() so hover.revision stays unchanged post-dispose.
+  let disposedInReleaseR2 = false;
+  let hoverRevAfterDisposeR2 = -1;
+  const hoverEventsR2: (string | null)[] = [];
+  const extR2 = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsR2.push(id);
+    },
+  });
+  try {
+    extR2.dispatchPointer('pointerdown', {
+      pointerId: 10,
+      clientX: 2,
+      clientY: 2,
+      buttons: 1,
+    });
+    const origRelease = extR2.surface.releasePointerCapture.bind(extR2.surface);
+    extR2.surface.hasPointerCapture = () => true;
+    extR2.surface.releasePointerCapture = () => {
+      if (!disposedInReleaseR2) {
+        disposedInReleaseR2 = true;
+        extR2.input.dispose();
+        hoverRevAfterDisposeR2 = getNativeInput(extR2.controller).hover.revision;
+      }
+      origRelease();
+    };
+    hoverEventsR2.length = 0;
+    extR2.dispatchPointer('pointercancel', {
+      pointerId: 10,
+      clientX: 2,
+      clientY: 2,
+      buttons: 0,
+    });
+    expect(disposedInReleaseR2).toBe(true);
+    expect(hoverEventsR2).toEqual([]);
+    expect(getNativeInput(extR2.controller).hover.revision).toBe(hoverRevAfterDisposeR2);
+  } finally {
+    extR2.input.dispose();
+  }
+
+  // pointerup pan: dispose() inside releasePointerCapture must skip post-dispose camera.panBy().
+  let disposedInUpPan = false;
+  const extR3a = mountExtended({ controlled: true });
+  try {
+    extR3a.dispatchPointer('pointerdown', {
+      pointerId: 11,
+      clientX: 10,
+      clientY: 10,
+      buttons: 1,
+    });
+    extR3a.dispatchPointer('pointermove', {
+      pointerId: 11,
+      clientX: 40,
+      clientY: 40,
+      buttons: 1,
+    });
+    const beforeCenterU = extR3a.camera.centerU;
+    const beforeCenterV = extR3a.camera.centerV;
+    const origRelease = extR3a.surface.releasePointerCapture.bind(extR3a.surface);
+    extR3a.surface.hasPointerCapture = () => true;
+    extR3a.surface.releasePointerCapture = () => {
+      if (!disposedInUpPan) {
+        disposedInUpPan = true;
+        extR3a.input.dispose();
+      }
+      origRelease();
+    };
+    extR3a.dispatchPointer('pointerup', {
+      pointerId: 11,
+      clientX: 60,
+      clientY: 60,
+      buttons: 0,
+    });
+    expect(disposedInUpPan).toBe(true);
+    expect(extR3a.camera.centerU).toBe(beforeCenterU);
+    expect(extR3a.camera.centerV).toBe(beforeCenterV);
+  } finally {
+    extR3a.input.dispose();
+  }
+
+  // pointerup tap: dispose() inside releasePointerCapture must skip post-dispose tap enqueue.
+  let disposedInUpTap = false;
+  const selectedInUpTap: (readonly string[])[] = [];
+  const extR3b = mountExtended({
+    controlled: false,
+    onSelect(ids) {
+      selectedInUpTap.push(ids);
+    },
+  });
+  try {
+    const p1 = extR3b.pt('n1');
+    extR3b.dispatchPointer('pointerdown', {
+      pointerId: 12,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    const origRelease = extR3b.surface.releasePointerCapture.bind(extR3b.surface);
+    extR3b.surface.hasPointerCapture = () => true;
+    extR3b.surface.releasePointerCapture = () => {
+      if (!disposedInUpTap) {
+        disposedInUpTap = true;
+        extR3b.input.dispose();
+      }
+      origRelease();
+    };
+    extR3b.dispatchPointer('pointerup', {
+      pointerId: 12,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    expect(disposedInUpTap).toBe(true);
+    expect(selectedInUpTap).toEqual([]);
+    expect(extR3b.input.trackingPress).toBe(false);
+  } finally {
+    extR3b.input.dispose();
+  }
+});
+
+it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso corners inside thin spans', () => {
+  const previews = createPreviews({
+    setChunk() {},
+  } as unknown as Parameters<typeof createPreviews>[0]);
+  const cam = createViewportCamera({ mode: 'isometric', widthCss: 800, heightCss: 600 });
+  previews.collect(
+    {
+      camera: cam,
+      widthPx: 880,
+      heightPx: 660,
+      background: [0, 0, 0, 1],
+      chunks: [],
+    } as unknown as Parameters<typeof previews.collect>[0],
+    'dark',
+    false,
+  );
+  const out = { x: 0, y: 0, marginX: 0, marginY: 0 };
+  // Float64 upper boundary where x < widthCss yet x * (880 / 800) === 880 (out of framebuffer).
+  expect(previews.exposedPixel(799.9999999999999, 10, true, out)).toBeNull();
+  expect(previews.exposedPixel(799.5, 10, true, out)).not.toBeNull();
+  expect(out.x).toBeLessThan(800);
+
+  // Non-square [3, 1] coarse prism box separates topX and bottomX by k * (3 - 1) = 10 CSS px:
+  // bottom-edge clip (topX=99.8, top=99.7) puts bottomX=109.8 outside [99.2, 100], so ONLY
+  // column(topX) can pass; symmetric top-edge clip (bottomX=99.8, bottom=0.3) puts topX=89.8
+  // outside [99.2, 100], so ONLY column(bottomX) can pass.
+  const layout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n0', containerId: 'root', footprint: [3, 1] }],
+    landmarks: [],
+    edges: [],
+  });
+  const scene = prepareScene(packScene(layout), world, 'thin-span');
+  const rank = scene.targets.slots.get('n0')! - scene.targets.containerCount;
+  const chunk = scene.snapshot.chunks[scene.targets.entityChunks[rank]!]!;
+  const row = scene.targets.entityRows[rank]!;
+  const entry = scene.objectById('n0')!;
+  const { page, offset, capacity } = entry.addresses[1];
+  expect(capacity).toBe(1);
+  const base = offset * INSTANCE_STRIDE;
+  expect(page.geometry[base + 3]).toBe(3);
+  expect(page.geometry[base + 4]).toBe(1);
+  const u = page.geometry[base]!;
+  const v = page.geometry[base + 1]!;
+  const z1 = page.geometry[base + 2]! + page.geometry[base + 5]!;
+  const probeCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: 0,
+    centerV: 0,
+    zoom: 10,
+    widthCss: 100,
+    heightCss: 100,
+  });
+  const delta = probeCam.unproject(99.8, 99.7, z1, { u: 0, v: 0, z: 0 });
+  const thinCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: chunk.origin[0]! + u - delta.u,
+    centerV: chunk.origin[1]! + v - delta.v,
+    zoom: 10,
+    widthCss: 100,
+    heightCss: 100,
+  });
+  const visible = visibleNode(
+    thinCam,
+    chunk,
+    row,
+    entry,
+    'coarse',
+    (x, y) => {
+      if (x < 99.75 || x > 99.85 || y >= 100) {
+        return null;
+      }
+      return { x, y, marginX: 0.01, marginY: 0.01 };
+    },
+    undefined,
+  );
+  expect(visible).toBe(true);
+
+  // Symmetric top-edge case: bottom corner at (bottomX = 99.8, bottom = 0.3) has span 0.8 <= 1
+  // and middle = 99.6 !== bottomX; exposing only the bottomX sliver proves column(bottomX)
+  // succeeds where bottom - 0.5 (-0.2) would lie above y = 0.
+  const u1 = u + page.geometry[base + 3]!;
+  const v1 = v + page.geometry[base + 4]!;
+  const z0 = page.geometry[base + 2]!;
+  const deltaBottom = probeCam.unproject(99.8, 0.3, z0, { u: 0, v: 0, z: 0 });
+  const topEdgeCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: chunk.origin[0]! + u1 - deltaBottom.u,
+    centerV: chunk.origin[1]! + v1 - deltaBottom.v,
+    zoom: 10,
+    widthCss: 100,
+    heightCss: 100,
+  });
+  const visibleBottomCorner = visibleNode(
+    topEdgeCam,
+    chunk,
+    row,
+    entry,
+    'coarse',
+    (x, y) => {
+      if (x < 99.75 || x > 99.85 || y <= 0) {
+        return null;
+      }
+      return { x, y, marginX: 0.01, marginY: 0.01 };
+    },
+    undefined,
+  );
+  expect(visibleBottomCorner).toBe(true);
+});

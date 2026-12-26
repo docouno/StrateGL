@@ -479,7 +479,7 @@ test('rejects stale shared-corridors geometryRevision even when IDs, fragments a
     return matches;
   });
   expect(sameFragment).toBe(true);
-  await page.getByRole('button', { name: 'A', exact: true }).click();
+  // The replacement frame itself must withdraw commands for the old revision.
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
   await expect(page.getByRole('button', { name: 'A', exact: true })).toHaveCount(0);
 });
@@ -509,14 +509,15 @@ test('withdraws shared-corridors commands when removed before its first frame or
     const engine = window.appTrace.engine!;
     return new Promise<boolean>((resolve) => {
       const observer = new MutationObserver(() => {
-        if (
-          Array.from(document.querySelectorAll('button')).some(
-            (btn) => btn.textContent === 'Blocked',
-          )
-        ) {
+        const command = Array.from(document.querySelectorAll('button')).find(
+          (btn) => btn.textContent === 'A',
+        );
+        if (command) {
           observer.disconnect();
           const waiting = !engine.getPresentedCamera() && !!engine.interaction.getTarget('hall');
           engine.setScene(null);
+          // A listener can still reach the old handler before React retires it.
+          command.click();
           resolve(waiting);
         }
       });
@@ -527,8 +528,8 @@ test('withdraws shared-corridors commands when removed before its first frame or
     });
   });
   expect(removed).toBe(true);
-  await page.getByRole('button', { name: 'A', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('button', { name: 'A', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Run benchmark', exact: true })).toBeDisabled();
 
   // Also verify focus-revocation path on a settled shared-corridors scene.
@@ -538,8 +539,8 @@ test('withdraws shared-corridors commands when removed before its first frame or
     engine.interaction.setFocus('hall');
     engine.setScene(null);
   });
-  await page.getByRole('button', { name: 'A', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('button', { name: 'A', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Run benchmark', exact: true })).toBeDisabled();
 });
 

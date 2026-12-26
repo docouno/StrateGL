@@ -14,6 +14,7 @@ import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { errorMessage } from './error-message.js';
 import { MapActions } from './MapActions.js';
+import { PlacementActions, PlacementFeedback } from './PlacementActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
@@ -121,6 +122,10 @@ function updateSettings(previous: Settings, patch: Partial<Settings>, mapMode: S
     next.access = defaultSettings.access;
     next.cache = defaultSettings.cache;
   }
+  if (next.scene !== 'placement') {
+    next.edit = defaultSettings.edit;
+    next.lod = defaultSettings.lod;
+  }
   return next;
 }
 
@@ -165,6 +170,19 @@ async function waitForBenchmark(load: typeof importBenchmark, signal: AbortSigna
   }
 }
 
+const SOURCE_CONTROLS = '.placement-actions, .specimens, .edge-actions';
+
+function focusLost(): boolean {
+  const active = document.activeElement;
+  return !active || active === document.body || active.matches(':disabled');
+}
+
+function hasSourceFocus(): boolean {
+  return (
+    document.activeElement instanceof Element && !!document.activeElement.closest(SOURCE_CONTROLS)
+  );
+}
+
 export function Workbench({
   loadBenchmark = importBenchmark,
 }: {
@@ -175,9 +193,23 @@ export function Workbench({
   const cancel = useRef<HTMLButtonElement>(null);
   const runButton = useRef<HTMLButtonElement>(null);
   const controlsButton = useRef<HTMLButtonElement>(null);
-  const [backend, setBackend] = useState<RenderBackendState>('pending');
+  const [backendEntry, setBackendEntry] = useState<{
+    value: RenderBackendState;
+    version: number;
+  }>({ value: 'pending', version: 0 });
+  const backend = backendEntry.value;
+  const backendVersion = backendEntry.version;
+  const latestBackend = useRef<RenderBackendState>('pending');
+  const latestBackendVersion = useRef(0);
   const failed = backend === 'failed' || backend === 'disposed';
-  const [source, setSource] = useState<SourceState>(null);
+  const [sourceEntry, setSourceEntry] = useState<{ value: SourceState; version: number }>({
+    value: null,
+    version: 0,
+  });
+  const source = sourceEntry.value;
+  const sourceVersion = sourceEntry.version;
+  const latestSource = useRef<SourceState>(null);
+  const latestSourceVersion = useRef(0);
   const restoreFailed = source?.kind === 'restore-failed';
   const controlsOnly = failed || restoreFailed;
   const graph = source?.kind === 'graph' ? source.state : null;
@@ -204,6 +236,16 @@ export function Workbench({
   const measurement = useRef<AbortController | null>(null);
   const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction }[]>([]);
   const applying = useRef(false);
+  const restorePlacementFocus = useRef(false);
+  const layoutEffectDepth = useRef(0);
+  const runInLayout = useCallback((run: () => void) => {
+    layoutEffectDepth.current++;
+    try {
+      run();
+    } finally {
+      layoutEffectDepth.current--;
+    }
+  }, []);
 
   // Root reads and cancellations can synchronously navigate again. Compare
   // each request against the last installed scene, including on failure.
@@ -222,10 +264,12 @@ export function Workbench({
         // nor be retried by it. Resolve each command against its predecessor.
         const { patch, action } = queue.shift()!;
         const next = updateSettings(latest.current, patch, mapMode.current);
+        const hadPlacementFocus = action !== 'reopen' && hasSourceFocus();
         try {
           // Only the overview measures the incoming panel. Keep its contents
           // and the live map's commands mounted until installation succeeds.
           if (
+            layoutEffectDepth.current === 0 &&
             next.scene === 'drakon' &&
             (action !== 'change' || latest.current.scene !== 'drakon')
           ) {
@@ -238,6 +282,13 @@ export function Workbench({
           }
           if (!queue.length && (action === 'change' || isPlan(next.scene))) {
             writeLocation(next);
+          }
+          if (hadPlacementFocus) {
+            if (focusLost()) {
+              controlsButton.current?.focus({ preventScroll: true });
+            } else {
+              restorePlacementFocus.current = true;
+            }
           }
         } catch (failure) {
           let message = errorMessage(failure);
@@ -257,6 +308,9 @@ export function Workbench({
             serializeSettings(parseSettings(location.search)) !== serializeSettings(latest.current)
           ) {
             writeLocation(latest.current);
+          }
+          if (hadPlacementFocus && focusLost()) {
+            controlsButton.current?.focus({ preventScroll: true });
           }
           setError(message);
         }
@@ -278,6 +332,21 @@ export function Workbench({
       panel.current?.querySelector('.controls-scroll :focus')?.scrollIntoView({ block: 'nearest' });
     }
   }, [notice]);
+
+  useLayoutEffect(() => {
+    if (
+      !restorePlacementFocus.current ||
+      backendVersion !== latestBackendVersion.current ||
+      sourceVersion !== latestSourceVersion.current ||
+      settings !== latest.current
+    ) {
+      return;
+    }
+    restorePlacementFocus.current = false;
+    if (focusLost()) {
+      controlsButton.current?.focus({ preventScroll: true });
+    }
+  }, [backendVersion, settings, sourceVersion]);
 
   const change = useCallback(
     (patch: Partial<Settings>, action: SettingsAction = 'change') => {
@@ -316,7 +385,21 @@ export function Workbench({
   );
 
   const returnFocus = useCallback(() => {
-    const target = controlsOnly ? controlsButton.current : session?.surface;
+    const current = latestSource.current;
+    const unavailableSurface =
+      controlsOnly ||
+      !!host.current?.inert ||
+      !current ||
+      current.kind === 'unavailable' ||
+      current.kind === 'restore-failed' ||
+      (current.kind === 'placed' && !!current.placement && !session?.hasPlacement) ||
+      (current.kind === 'graph' &&
+        (!current.state ||
+          (current.state.stage !== 'ready' && current.state.stage !== 'overview'))) ||
+      (current.kind === 'precomputed' && current.state !== 'ready') ||
+      session?.engine.getStats().state === 'failed' ||
+      session?.engine.getStats().state === 'disposed';
+    const target = unavailableSurface ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });
   }, [controlsOnly, session]);
 
@@ -365,28 +448,78 @@ export function Workbench({
         if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
+        function focusControlsIfSourceLost(
+          update: () => void,
+          changed: boolean,
+          recoverNow = true,
+        ) {
+          if (!changed) {
+            return;
+          }
+          const hadSourceFocus = hasSourceFocus();
+          if (layoutEffectDepth.current > 0) {
+            if (hadSourceFocus) {
+              restorePlacementFocus.current = true;
+            }
+            update();
+            return;
+          }
+          flushSync(update);
+          if (recoverNow && hadSourceFocus && focusLost()) {
+            controlsButton.current?.focus({ preventScroll: true });
+          }
+        }
         owned = openSession(
           host.current,
           initial,
           hud,
           (state) => {
-            if (state === 'failed' || state === 'disposed') {
-              flushSync(() => setBackend(state));
+            const changed = latestBackend.current !== state;
+            const version = changed ? ++latestBackendVersion.current : latestBackendVersion.current;
+            latestBackend.current = state;
+            const commit = () => {
+              if (changed) {
+                setBackendEntry({ value: state, version });
+              }
+            };
+            if (state === 'failed' || state === 'disposed' || state === 'lost') {
+              focusControlsIfSourceLost(commit, changed);
             } else {
-              setBackend(state);
+              commit();
             }
           },
           (next) => {
+            const changed = latestSource.current !== next;
+            const version = changed ? ++latestSourceVersion.current : latestSourceVersion.current;
+            latestSource.current = next;
+            const commit = () => {
+              if (changed) {
+                setSourceEntry({ value: next, version });
+              }
+            };
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
             if (
+              next?.kind === 'restore-failed' ||
               !next ||
               (next.kind === 'precomputed' &&
                 (next.state === 'loading' || next.state === 'revoked' || next.state === 'error'))
             ) {
-              flushSync(() => setSource(next));
+              focusControlsIfSourceLost(
+                commit,
+                changed,
+                next?.kind === 'restore-failed' || !applying.current,
+              );
             } else {
-              setSource(next);
+              if (
+                changed &&
+                next.kind !== 'placed' &&
+                next.kind !== 'diagram' &&
+                hasSourceFocus()
+              ) {
+                restorePlacementFocus.current = true;
+              }
+              commit();
               // A blur handler can publish a different source synchronously.
               if (next.kind === 'unavailable') {
                 blurEditor(panel.current);
@@ -420,7 +553,10 @@ export function Workbench({
         applyPending(owned);
       } catch (failure) {
         hud.state('failed');
-        setBackend('failed');
+        if (latestBackend.current !== 'failed') {
+          latestBackend.current = 'failed';
+          setBackendEntry({ value: 'failed', version: ++latestBackendVersion.current });
+        }
         setError(errorMessage(failure));
       }
     });
@@ -428,6 +564,7 @@ export function Workbench({
       active = false;
       measurement.current?.abort();
       measurement.current = null;
+      latestSource.current = null;
       owned?.dispose();
     };
   }, [applyPending, hud, questions]);
@@ -450,7 +587,6 @@ export function Workbench({
       const field = event.target;
       if (
         event.defaultPrevented ||
-        (event.key === 'Escape' && event.repeat) ||
         event.isComposing ||
         event.altKey ||
         event.ctrlKey ||
@@ -462,19 +598,39 @@ export function Workbench({
       ) {
         return;
       }
+      if (event.key === 'Escape' && event.repeat) {
+        if (session?.hasPlacement) {
+          event.preventDefault();
+        }
+        return;
+      }
+      if (event.key === 'Escape' && session?.hasPlacement) {
+        try {
+          if (session.cancelPlacement()) {
+            event.preventDefault();
+            return;
+          }
+        } catch (error) {
+          event.preventDefault();
+          throw error;
+        }
+      }
       const drawer = visibleDrawer(latest.current, controlsOnly);
       if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
         return;
       }
       event.preventDefault();
       change({ drawer: drawer === 'closed' ? (controlsOnly ? 'controls' : 'assets') : 'closed' });
-      // A narrow drawer hides the overview shortcut. Keep keyboard focus on the surface.
-      if (drawer !== 'closed' || (field instanceof Element && field.matches('.plan-overview'))) {
+      // Narrow layouts hide these actions when the drawer opens.
+      if (
+        drawer !== 'closed' ||
+        (field instanceof Element && field.closest('.plan-overview, .placement-panel'))
+      ) {
         returnFocus();
       }
     }
-    // D can open the drawer while the graph keeps DOM focus. Give the
-    // drawer first use of Escape before the surface clears graph focus.
+    // D can open the drawer while the graph keeps DOM focus. Escape ends
+    // a move first, then closes the drawer before clearing graph focus.
     function graphEscape(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         shortcut(event);
@@ -489,7 +645,21 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, controlsOnly, returnFocus]);
+  }, [change, controlsOnly, returnFocus, session]);
+
+  function closeNarrowPanel(sync = false) {
+    if (
+      latest.current.drawer !== 'closed' &&
+      panel.current &&
+      panel.current.getBoundingClientRect().left <= window.innerWidth / 2
+    ) {
+      if (sync) {
+        flushSync(() => change({ drawer: 'closed' }));
+      } else {
+        change({ drawer: 'closed' });
+      }
+    }
+  }
 
   function focusEntity(id: string) {
     if (!session?.focusSpecimen(id) || latest.current !== settings) {
@@ -555,9 +725,13 @@ export function Workbench({
           // to the new installation, so withdraw the old ones before it opens.
           flushSync(() => {
             // A terminal failure may already have published read-only recovery text.
-            setSource((current) =>
-              current?.kind === 'unavailable' && 'text' in current ? current : null,
-            );
+            const keep =
+              latestSource.current?.kind === 'unavailable' && 'text' in latestSource.current;
+            if (!keep && latestSource.current !== null) {
+              latestSource.current = null;
+              const version = ++latestSourceVersion.current;
+              setSourceEntry({ value: null, version });
+            }
             setRunning(false);
           });
           const visit = pending.current[0];
@@ -650,6 +824,22 @@ export function Workbench({
   const savedSource = flowchart && hasSavedText;
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
+  const placement = source?.kind === 'placed' ? source.placement : null;
+  const placementActions = !running && !controlsOnly && session && placement && (
+    <PlacementActions
+      actions={placement}
+      editing={settings.edit}
+      disabled={backend !== 'ready'}
+      onEdit={(edit) => change({ edit })}
+      onBegin={() => {
+        if (session.hasPlacement) {
+          closeNarrowPanel(true);
+        }
+      }}
+      onReset={() => change({}, 'reopen')}
+      onFinish={returnFocus}
+    />
+  );
   const inPanel = drawer === 'controls' && !failed;
   const failureNotice = message && !(savedSource && failed) && (
     <div className="workbench-error" role="alert">
@@ -681,9 +871,10 @@ export function Workbench({
           metricsOpen={metricsOpen}
           mapError={Boolean(!inPanel && failureNotice)}
           revealMap={revealMap}
+          onLayout={runInLayout}
         />
       )}
-      <header className="brand">
+      <header className={placementActions && settings.edit ? 'brand editing' : 'brand'}>
         <h1>
           <span className="brand-symbol" aria-hidden="true">
             ◇
@@ -702,7 +893,10 @@ export function Workbench({
             />
           )}
       </header>
-      {planNotice && (
+      {drawer !== 'controls' && placementActions && (
+        <div className="placement-panel">{placementActions}</div>
+      )}
+      {(showRecovery || planNotice) && (
         <span className="plan-notice" role={showRecovery ? 'alert' : 'status'}>
           {showRecovery ? 'Rendering failed. Open Controls to copy the source.' : planNotice}
         </span>
@@ -757,6 +951,9 @@ export function Workbench({
             )}
           </nav>
           {inPanel && failureNotice}
+          {drawer === 'assets' && placement && (
+            <PlacementFeedback actions={placement} editing={settings.edit} />
+          )}
           {drawer === 'assets' &&
             session &&
             (waiting ? (
@@ -769,6 +966,7 @@ export function Workbench({
                 settings={settings}
                 onChange={change}
                 onFocusEntity={focusEntity}
+                onLayout={runInLayout}
               />
             ))}
           {drawer === 'controls' && notice && (
@@ -786,6 +984,7 @@ export function Workbench({
                 backend={backend}
                 available={available}
                 mapLoading={mapLoading}
+                placementActions={placementActions}
                 questionTools={setQuestionTools}
                 mapActions={
                   settings.scene === 'precomputed' &&
@@ -801,12 +1000,7 @@ export function Workbench({
                       partial={partial}
                       onReopen={() => change({}, 'reopen')}
                       onFocused={() => {
-                        if (
-                          panel.current &&
-                          panel.current.getBoundingClientRect().left <= window.innerWidth / 2
-                        ) {
-                          change({ drawer: 'closed' });
-                        }
+                        closeNarrowPanel();
                         returnFocus();
                       }}
                     />

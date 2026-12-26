@@ -1,4 +1,22 @@
+import type { Point } from './model.js';
+
 const RUN = 1024;
+
+/** Lower bound in a sparse, row-major list. A vacant address can be inserted here. */
+export function cellIndex(cells: readonly Point[], u: number, v: number): number {
+  let lo = 0;
+  let hi = cells.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const cell = cells[mid]!;
+    if (cell.v < v || (cell.v === v && cell.u < u)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
 
 /** The input doubles as scratch space. Yield inside each merge, including the final pass. */
 export function* stableSort<T>(items: T[], compare: (a: T, b: T) => number): Generator<void, T[]> {

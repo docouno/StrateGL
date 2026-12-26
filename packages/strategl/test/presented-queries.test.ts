@@ -356,7 +356,7 @@ test('PlanDiagram reads targets cleanly without calling objectById', () => {
     snapshot,
     world,
     'diag',
-    { budget: undefined, accents: new Map(), enabled: false },
+    { budget: undefined, accents: new Map(), enabled: false, placement: undefined },
     undefined,
     diagram,
   );

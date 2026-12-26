@@ -44,7 +44,7 @@ function EdgeControls({
     setRevision((value) => value + 1);
   }
   return (
-    <fieldset>
+    <fieldset className="edge-actions">
       <legend>Highlight edge</legend>
       <div className="choices">
         <button
@@ -203,6 +203,7 @@ export function Controls({
   available = true,
   mapLoading = false,
   mapActions,
+  placementActions,
   questionTools,
   source,
   onRevoke,
@@ -217,6 +218,7 @@ export function Controls({
   available?: boolean;
   mapLoading?: boolean;
   mapActions?: ReactNode;
+  placementActions?: ReactNode;
   questionTools?: Ref<HTMLDivElement>;
   source: SourceState;
   onRevoke: () => void;
@@ -281,7 +283,9 @@ export function Controls({
             </div>
           </fieldset>
         )}
-        {(settings.scene.startsWith('labels-') || isPrecomputed(settings.scene)) && (
+        {(settings.scene.startsWith('labels-') ||
+          isPrecomputed(settings.scene) ||
+          settings.scene === 'placement') && (
           <label className="label-toggle">
             <input
               type="checkbox"
@@ -367,6 +371,7 @@ export function Controls({
             </fieldset>
           </>
         )}
+        {placementActions}
         {isPlan(settings.scene) &&
           (session && source?.kind === 'diagram' && !failed ? (
             'trace' in source ? (

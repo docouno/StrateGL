@@ -303,7 +303,7 @@ async function rejectNextScene(page: Page, target: 'diagram' | 'placement') {
         engine.setScene = install;
         args[0] = { ...scene, geometryRevision: -1 };
       }
-      Reflect.apply(install, engine, args);
+      return Reflect.apply(install, engine, args) as null;
     };
   }, target);
 }

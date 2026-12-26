@@ -1,23 +1,31 @@
-import { dispatchInput, getNativeInput, type ActiveController } from '../interaction/controller.js';
+import {
+  dispatchInput,
+  getNativeInput,
+  type ActiveController,
+  type HoverSettle,
+} from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
-import { attachNavigation } from '../viewport/navigation.js';
+import { attachNavigation, type PointerAction } from '../viewport/navigation.js';
 import { pathHasControl, type SurfaceKeys } from '../viewport/surface-events.js';
 import type { AssemblyDetail } from '../world/types.js';
+import { createPlacementInput, type PlacementHost } from './placement-input.js';
+import type { Previews } from './previews.js';
 
 type HitSource = 'displayed' | 'pressed' | 'candidate';
 
 interface RuntimeInputOptions {
   readonly controller: ActiveController;
+  readonly placement: PlacementHost;
   size(this: void): { readonly width: number; readonly height: number };
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
-  view(): CameraView | null;
-  shapeRevision(): number;
+  view(this: void): CameraView | null;
+  shapeRevision(this: void): number;
   canResolve(): boolean;
-  canPick(): boolean;
-  blocked(xCss: number, yCss: number, candidate: boolean): boolean;
+  canPick(this: void): boolean;
+  readonly previews: Pick<Previews, 'contains' | 'exposedPixel'>;
   resolve(
     source: HitSource,
     xCss: number,
@@ -33,6 +41,7 @@ interface Press {
   readonly generation: number;
   readonly kind: PickResult['kind'];
   readonly changed: (id: string | null) => boolean;
+  readonly action: PointerAction | undefined;
 }
 
 interface Tap {
@@ -45,11 +54,16 @@ interface Tap {
 type Hover = PickResult | null | undefined;
 
 interface RuntimeInput {
+  readonly placement: ReturnType<typeof createPlacementInput>;
   readonly trackingPress: boolean;
   readonly hoverPending: boolean;
-  recordHover(id: string | null | undefined): void;
+  recordHover(id: string | null | undefined, settle?: HoverSettle, hidden?: boolean): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
+  commitHover(): void;
+  discardHover(): void;
   commit(): void;
+  commitMove(notify: () => void): void;
+  detach(resetPress: boolean, pending: (() => void)[]): void;
   flush(refresh?: boolean): void;
   reset(clearPointer?: boolean): void;
   dispose(): void;
@@ -73,6 +87,7 @@ export function attachRuntimeInput(
   const { controller } = options;
   const taps: Tap[] = [];
   const local = { x: 0, y: 0 };
+  const pixel = { x: 0, y: 0, marginX: 0, marginY: 0 };
   const elements: EventTarget[] = [];
   let disposed = false;
   let generation = 0;
@@ -83,6 +98,15 @@ export function attachRuntimeInput(
   const native = getNativeInput(controller);
   const { hover } = native;
   let proposed: string | null | undefined;
+  let hoverSample = 0;
+  let settledHoverSample = 0;
+  let preparedHoverRevision = -1;
+  let preparedHoverSample = -1;
+  let publishingSample = -1;
+  let proposalSample = -1;
+  let proposalTarget: string | null | undefined;
+  let proposalPreserved = false;
+  let previewSample = -1;
 
   function resolve(
     source: HitSource,
@@ -137,94 +161,183 @@ export function attachRuntimeInput(
       return false;
     }
     const { widthCss, heightCss } = displayed;
-    local.x = ((x - rect.left) * widthCss) / rect.width;
-    local.y = ((y - rect.top) * heightCss) / rect.height;
-    return (
-      local.x >= 0 &&
-      local.y >= 0 &&
-      local.x < widthCss &&
-      local.y < heightCss &&
-      !options.blocked(local.x, local.y, candidate !== undefined) &&
-      surfaceOwnsPoint(x, y)
-    );
+    const localX = ((x - rect.left) * widthCss) / rect.width;
+    const localY = ((y - rect.top) * heightCss) / rect.height;
+    if (
+      localX < 0 ||
+      localY < 0 ||
+      localX >= widthCss ||
+      localY >= heightCss ||
+      options.previews.contains(localX, localY, candidate !== undefined) ||
+      !surfaceOwnsPoint(x, y)
+    ) {
+      return false;
+    }
+    local.x = localX;
+    local.y = localY;
+    return true;
   }
 
   function needsHover(id: string | null): boolean {
     return proposed !== id || (!controller.hoverControlled && controller.hoveredId !== id);
   }
 
-  function publishHover(hit: PickResult | null): void {
+  function clearProposal(): void {
+    proposalSample = -1;
+    proposalTarget = undefined;
+    proposalPreserved = false;
+  }
+
+  function preserveProposal(id: string | null): boolean {
+    if (
+      controller.hoverControlled &&
+      proposalSample !== -1 &&
+      id === controller.hoveredId &&
+      proposalTarget !== id
+    ) {
+      proposalPreserved = true;
+      return true;
+    }
+    return false;
+  }
+
+  function syncProposal(sample: number): void {
+    if (!controller.hoverControlled || proposalSample === -1) {
+      clearProposal();
+    } else if (proposed !== controller.hoveredId) {
+      proposalSample = sample;
+      proposalTarget = proposed;
+      proposalPreserved = false;
+    } else if (proposalTarget === controller.hoveredId) {
+      clearProposal();
+    } else {
+      proposalPreserved = true;
+    }
+  }
+
+  function publishHover(hit: PickResult | null, sample: number): void {
     const id = targetId(hit);
     if (!needsHover(id)) {
-      hover.pending = false;
+      settledHoverSample = sample;
+      syncProposal(sample);
+      hover.pending = settledHoverSample !== hoverSample;
       return;
     }
     // Keep an explicit exit pending until recordHover confirms publication.
     // The controller can abandon a speculative patch while reading bounds.
     hover.pending = true;
-    dispatchInput(controller, (input) => {
-      if (hit === null) {
-        input.setHover(null, 'pointer');
-      } else {
-        input.applyHoverHit(hit);
-      }
-    });
+    const owner = generation;
+    const previousSample = publishingSample;
+    publishingSample = sample;
+    try {
+      dispatchInput(controller, (input) => {
+        if (hit === null) {
+          input.setHover(null, 'pointer');
+        } else {
+          input.applyHoverHit(hit);
+        }
+      });
+    } finally {
+      publishingSample = owner === generation ? previousSample : -1;
+    }
+  }
+
+  function isHoverStale(owner: number, intent: number, sample: number): boolean {
+    return disposed || owner !== generation || intent !== hover.revision || sample !== hoverSample;
   }
 
   function refreshHover(): void {
-    if (disposed || !pointerKnown || !options.view()) {
+    const intent = hover.revision;
+    const owner = generation;
+    const sample = hoverSample;
+    if (disposed || !pointerKnown || !options.view() || isHoverStale(owner, intent, sample)) {
       return;
     }
-    const intent = hover.revision;
     hover.pending = true;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
-      publishHover(null);
+      if (
+        !isHoverStale(owner, intent, sample) &&
+        options.view() &&
+        !isHoverStale(owner, intent, sample)
+      ) {
+        publishHover(null, sample);
+      }
       return;
     }
-    if (!options.canPick()) {
+    const { x, y } = local;
+    if (
+      isHoverStale(owner, intent, sample) ||
+      !options.canPick() ||
+      isHoverStale(owner, intent, sample)
+    ) {
       // Keep the last proposal so a transient resize stays silent.
       return;
     }
-    const owner = generation;
-    const hit = resolve('displayed', local.x, local.y, needsHover);
-    if (owner !== generation || intent !== hover.revision || !options.canResolve()) {
+    const hit = resolve('displayed', x, y, needsHover);
+    if (
+      isHoverStale(owner, intent, sample) ||
+      !options.canResolve() ||
+      isHoverStale(owner, intent, sample)
+    ) {
       return;
     }
     if (hit) {
-      publishHover(hit);
+      publishHover(hit, sample);
     } else {
-      hover.pending = false;
+      settledHoverSample = sample;
+      syncProposal(sample);
+      hover.pending = settledHoverSample !== hoverSample;
     }
   }
 
-  function deferHover(known: boolean, x = 0, y = 0): void {
+  function deferHover(x: number, y: number): void {
     // A new graph starts without a pointer. Explicit scenes retain the
     // pointer across replacements, including a move or exit before draw.
     const index = getControllerTargetIndex(controller);
     if (index?.view === null && !isResident(index.snapshot)) {
       return;
     }
-    pointerKnown = known;
+    hoverSample++;
+    pointerKnown = true;
     pointerX = x;
     pointerY = y;
     hover.pending = true;
   }
 
-  function startTap(x: number, y: number): Press | null {
-    if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
+  function startTap(event: PointerEvent, expectedToken?: number): Press | null {
+    const { x, y } = local;
+    if (
+      !options.canResolve() ||
+      getControllerTargetIndex(controller)?.view?.unsupported ||
+      (expectedToken !== undefined && placement.token !== expectedToken)
+    ) {
       return null;
     }
     // Navigation drops a replaced scene's contact. A shape edit alone
     // still permits panning but leaves no reliable tap target.
     const owner = generation;
-    const hit = resolve('displayed', local.x, local.y);
-    if (!hit || owner !== generation || !options.canResolve()) {
+    const hit = resolve('displayed', x, y);
+    if (
+      !hit ||
+      owner !== generation ||
+      !options.canResolve() ||
+      !navigation.starting(event.pointerId) ||
+      (expectedToken !== undefined && placement.token !== expectedToken)
+    ) {
       return null;
     }
     const id = targetId(hit);
+    const action = placement.press(event, hit, x, y);
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
-    return { generation, x, y, kind: hit.kind, changed: (next) => next !== id };
+    return {
+      generation: owner,
+      x: event.clientX,
+      y: event.clientY,
+      kind: hit.kind,
+      changed: (next) => next !== id,
+      action,
+    };
   }
 
   function checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
@@ -243,6 +356,9 @@ export function attachRuntimeInput(
         return false;
       }
       const { x, y } = local;
+      if (press.generation !== generation || !options.view()) {
+        return false;
+      }
       // An edit during resolution saves the displayed shape for this press.
       // Retry once against it, even if an earlier edit was already pending.
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -268,11 +384,29 @@ export function attachRuntimeInput(
     let firstError: unknown;
     try {
       while (!disposed && taps.length && options.canPick()) {
-        // Remove the release before invoking a callback with reentrant input.
-        const tap = taps.shift()!;
+        // canPick() can measure layout and synchronously clear the queue.
+        const tap = taps.shift();
+        if (!tap) {
+          break;
+        }
         const { press, x, y, toggle } = tap;
-        if (press.generation === generation && allowsPoint(x, y, surface.getBoundingClientRect())) {
-          const hit = resolve('displayed', local.x, local.y);
+        if (
+          press.generation === generation &&
+          allowsPoint(x, y, surface.getBoundingClientRect()) &&
+          press.generation === generation
+        ) {
+          const { x: localX, y: localY } = local;
+          if (!options.canPick()) {
+            if (press.generation === generation) {
+              taps.unshift(tap);
+              break;
+            }
+            continue;
+          }
+          if (press.generation !== generation) {
+            continue;
+          }
+          const hit = resolve('displayed', localX, localY);
           if (!hit || press.generation !== generation) {
             continue;
           }
@@ -305,9 +439,139 @@ export function attachRuntimeInput(
     }
   }
 
+  function clearPress(): void {
+    generation++;
+    hover.revision++;
+    publishingSample = -1;
+    taps.length = 0;
+  }
+
+  function clearPointerLocation(): void {
+    hoverSample++;
+    pointerKnown = false;
+    const index = getControllerTargetIndex(controller);
+    if (index?.view === null && !isResident(index.snapshot)) {
+      settledHoverSample = hoverSample;
+    } else {
+      hover.pending = true;
+    }
+  }
+
+  function isCurrentHoverIntent(hoverToken: number, sample: number): boolean {
+    return !disposed && hoverToken === hover.revision - generation && sample === hoverSample;
+  }
+
+  function exitHover(notifyPlacement: boolean, hoverToken: number, sample: number): void {
+    hover.pending = true;
+    let failed = false;
+    let primary: unknown;
+    const hadPlacement = notifyPlacement && placement.active;
+    if (notifyPlacement) {
+      try {
+        placement.hover(0, 0, false);
+      } catch (error) {
+        failed = true;
+        primary = error;
+      }
+    }
+    if (
+      isCurrentHoverIntent(hoverToken, sample) &&
+      (!hadPlacement || (options.view() && isCurrentHoverIntent(hoverToken, sample)))
+    ) {
+      try {
+        publishHover(null, sample);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          primary = error;
+        }
+      }
+    }
+    if (failed) {
+      throw primary;
+    }
+  }
+
+  const placement = createPlacementInput(options.placement, {
+    view: options.view,
+    canPick: options.canPick,
+    shapeRevision: options.shapeRevision,
+    exposed(camera, x, y, candidate, measured) {
+      const { widthCss, heightCss } = camera;
+      if (
+        x < 0 ||
+        y < 0 ||
+        x >= widthCss ||
+        y >= heightCss ||
+        !options.previews.exposedPixel(x, y, candidate, pixel)
+      ) {
+        return null;
+      }
+      const { x: px, y: py, marginX, marginY } = pixel;
+      const { left, top, width, height } = measured ?? surface.getBoundingClientRect();
+      if (
+        width <= 0 ||
+        height <= 0 ||
+        !surfaceOwnsPoint(left + (px * width) / widthCss, top + (py * height) / heightCss)
+      ) {
+        return null;
+      }
+      pixel.x = px;
+      pixel.y = py;
+      pixel.marginX = marginX;
+      pixel.marginY = marginY;
+      return pixel;
+    },
+    sample(clientX, clientY) {
+      const owner = generation;
+      const rect = surface.getBoundingClientRect();
+      if (!allowsPoint(clientX, clientY, rect)) {
+        return null;
+      }
+      const { x, y } = local;
+      if (owner !== generation || !options.canResolve()) {
+        return null;
+      }
+      const hit = resolve('displayed', x, y);
+      return hit && owner === generation ? { x, y, hit, rect } : null;
+    },
+    owns(x, y, sample) {
+      // A centered resize can leave the local point unchanged. The layout
+      // size must still match the frame that supplied the hit.
+      return (
+        options.canPick() &&
+        allowsPoint(x, y, surface.getBoundingClientRect()) &&
+        local.x === sample.x &&
+        local.y === sample.y
+      );
+    },
+    remember(x, y) {
+      deferHover(x, y);
+      return hoverSample;
+    },
+    preview(deliver) {
+      const previous = previewSample;
+      previewSample = hoverSample;
+      try {
+        deliver();
+      } finally {
+        previewSample = previous;
+      }
+    },
+    needsHover: (hit) => needsHover(targetId(hit)),
+    focus: () => navigation.focus(),
+    abandon: (id) => navigation.abandon(id),
+  });
+
   const navigation = attachNavigation<Press>(surface, camera, view, {
     get hoverRevision() {
       return hover.revision;
+    },
+    get hoverToken() {
+      return hover.revision - generation;
+    },
+    get hoverSample() {
+      return hoverSample;
     },
     keys,
     canNavigate: () => options.view() !== null,
@@ -316,83 +580,256 @@ export function attachRuntimeInput(
     zoomAt: options.zoomAt,
     allowsPoint,
     startTap,
+    interrupt: placement.cancel,
+    get active() {
+      return placement.active;
+    },
+    get gestureToken() {
+      return placement.token;
+    },
+    clearPointer() {
+      if (!disposed) {
+        clearPointerLocation();
+      }
+    },
     checkTap,
     tap(press, x, y, toggle) {
+      if (disposed) {
+        return;
+      }
       taps.push({ press, x, y, toggle });
       drain();
     },
-    hover(x, y, accepted) {
-      hover.revision++;
-      if (!options.view()) {
-        deferHover(accepted, x, y);
+    hover(x, y, accepted, mouse) {
+      if (disposed) {
         return;
       }
-      pointerKnown = true;
-      pointerX = x;
-      pointerY = y;
-      if (accepted) {
-        refreshHover();
+      const intent = ++hover.revision;
+      const hoverToken = intent - generation;
+      if (!accepted) {
+        clearPointerLocation();
       } else {
-        publishHover(null);
+        deferHover(x, y);
+      }
+      const sample = hoverSample;
+      if (!options.view() || !isCurrentHoverIntent(hoverToken, sample)) {
+        return;
+      }
+      if (!accepted) {
+        exitHover(mouse, hoverToken, sample);
+        return;
+      }
+      const afterView = hover.revision;
+      const sampled = mouse ? placement.hover(x, y, true) : undefined;
+      if (disposed || afterView !== hover.revision || sample !== hoverSample) {
+        return;
+      }
+      if (sampled !== undefined) {
+        if (
+          options.canResolve() &&
+          !disposed &&
+          afterView === hover.revision &&
+          sample === hoverSample
+        ) {
+          publishHover(sampled, sample);
+        }
+      } else {
+        refreshHover();
       }
     },
     clearHover() {
-      hover.revision++;
-      if (!options.view()) {
-        deferHover(false);
+      if (disposed) {
         return;
       }
-      pointerKnown = false;
-      publishHover(null);
+      const intent = ++hover.revision;
+      const hoverToken = intent - generation;
+      clearPointerLocation();
+      const sample = hoverSample;
+      if (!options.view()) {
+        return;
+      }
+      if (isCurrentHoverIntent(hoverToken, sample)) {
+        exitHover(true, hoverToken, sample);
+      }
     },
   });
 
   return {
+    placement,
     get trackingPress() {
       return navigation.trackingPress || taps.length > 0;
     },
     get hoverPending() {
-      return hover.pending || (pointerKnown && proposed === undefined);
+      return (
+        hover.pending ||
+        settledHoverSample !== hoverSample ||
+        (pointerKnown && proposed === undefined)
+      );
     },
-    recordHover(id) {
+    recordHover(id, settle, hidden) {
       // Frames, native events and callbacks share the last proposal.
       // Undefined requests a fresh hit on the next pointer check.
-      proposed = id;
-      hover.pending = false;
+      if (settle === 'ack') {
+        if (!proposalPreserved && proposalSample === hoverSample) {
+          clearProposal();
+        }
+        if (id === undefined) {
+          return;
+        }
+      } else if (id === undefined) {
+        clearProposal();
+      } else if (settle === 'frame-propose') {
+        proposalSample = preparedHoverSample !== -1 ? preparedHoverSample : hoverSample;
+        proposalTarget = id;
+        proposalPreserved = false;
+      } else if (settle === 'frame') {
+        if (!preserveProposal(id)) {
+          clearProposal();
+        }
+      } else if (settle === 'propose') {
+        if (publishingSample !== -1) {
+          settledHoverSample = publishingSample;
+          proposalSample = publishingSample;
+        } else {
+          proposalSample = hoverSample;
+        }
+        proposalTarget = id;
+        proposalPreserved = false;
+      } else if (settle === 'always') {
+        settledHoverSample = hoverSample;
+        clearProposal();
+      } else if (settle === 'sync') {
+        if (
+          proposalSample === -1 ||
+          (!proposalPreserved && proposalSample === hoverSample) ||
+          previewSample === hoverSample ||
+          (proposalPreserved && id !== proposalTarget)
+        ) {
+          settledHoverSample = hoverSample;
+        } else if (settledHoverSample === hoverSample && id === proposalTarget) {
+          settledHoverSample = -1;
+        }
+        clearProposal();
+      } else if (publishingSample !== -1) {
+        settledHoverSample = publishingSample;
+        if (!preserveProposal(id)) {
+          clearProposal();
+        }
+      }
+      proposed = hidden ? undefined : id;
+      hover.pending = settledHoverSample !== hoverSample;
     },
     prepareHover(candidate, detail, visibilityChanged) {
+      preparedHoverRevision = hover.revision;
+      preparedHoverSample = hoverSample;
       if (!pointerKnown) {
-        return hover.pending ? null : undefined;
+        return hover.pending && (visibilityChanged || needsHover(null)) ? null : undefined;
       }
+      const owner = generation;
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
-        return visibilityChanged || needsHover(null) ? null : undefined;
+        return owner === generation &&
+          preparedHoverRevision === hover.revision &&
+          preparedHoverSample === hoverSample &&
+          (visibilityChanged || needsHover(null))
+          ? null
+          : undefined;
+      }
+      const { x, y } = local;
+      if (
+        owner !== generation ||
+        preparedHoverRevision !== hover.revision ||
+        preparedHoverSample !== hoverSample
+      ) {
+        return undefined;
       }
       // Recheck the pointer when the controlled target becomes hidden or returns,
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
-      const owner = generation;
-      const hit = resolve('candidate', local.x, local.y, needsHit, detail);
-      return owner === generation && hit ? hit : undefined;
+      const hit = resolve('candidate', x, y, needsHit, detail);
+      return owner === generation &&
+        preparedHoverRevision === hover.revision &&
+        preparedHoverSample === hoverSample &&
+        hit
+        ? hit
+        : undefined;
+    },
+    commitHover(): void {
+      if (preparedHoverRevision !== -1) {
+        const revision = preparedHoverRevision;
+        const sample = preparedHoverSample;
+        preparedHoverRevision = -1;
+        preparedHoverSample = -1;
+        if (revision === hover.revision && sample === hoverSample) {
+          settledHoverSample = hoverSample;
+          hover.pending = false;
+          if (proposalSample !== sample) {
+            syncProposal(sample);
+          }
+        } else if (
+          sample !== hoverSample &&
+          settledHoverSample !== hoverSample &&
+          (pointerKnown || hover.pending)
+        ) {
+          hover.pending = true;
+          options.placement.invalidate();
+        }
+      }
+    },
+    discardHover(): void {
+      preparedHoverRevision = -1;
+      preparedHoverSample = -1;
     },
     commit(): void {
-      hover.pending = false;
+      placement.commit();
       navigation.recheck();
       if (taps.length) {
-        const rect = surface.getBoundingClientRect();
-        let kept = 0;
-        for (const tap of taps) {
-          if (checkTap(tap.press, tap.x, tap.y, rect)) {
-            taps[kept++] = tap;
-          } else if (tap.press.generation !== generation) {
-            // A reset already emptied the queue, including earlier kept taps.
-            return;
+        const wasDraining = draining;
+        draining = true;
+        try {
+          const rect = surface.getBoundingClientRect();
+          let kept = 0;
+          for (const tap of taps) {
+            if (checkTap(tap.press, tap.x, tap.y, rect)) {
+              taps[kept++] = tap;
+            } else if (tap.press.generation !== generation) {
+              // A reset already emptied the queue, including earlier kept taps.
+              return;
+            }
           }
+          taps.length = kept;
+        } finally {
+          draining = wasDraining;
         }
-        taps.length = kept;
+      }
+    },
+    commitMove(notify) {
+      // The next hit decides whether to repeat a hover proposal. Retire
+      // obsolete taps now, but let the host save before releasing capture.
+      const interrupt = !placement.active;
+      clearPress();
+      const owner = generation;
+      try {
+        notify();
+      } finally {
+        if (interrupt && owner === generation) {
+          navigation.reset();
+        }
+      }
+    },
+    detach(resetPress, pending) {
+      // Changing only the pack or camera preserves an ordinary pan.
+      const release = resetPress || placement.active ? navigation.detachContacts() : undefined;
+      const notify = placement.detach();
+      if (release) {
+        pending.push(release);
+      }
+      if (notify) {
+        pending.push(notify);
       }
     },
     flush(refresh = false): void {
       try {
+        placement.flush();
         drain();
       } finally {
         if (refresh) {
@@ -401,20 +838,26 @@ export function attachRuntimeInput(
       }
     },
     reset(clearPointer = false) {
-      generation++;
-      hover.revision++;
+      clearPress();
+      proposed = undefined;
+      preparedHoverRevision = -1;
+      preparedHoverSample = -1;
+      publishingSample = -1;
+      clearProposal();
+      previewSample = -1;
       if (clearPointer) {
+        hoverSample++;
         pointerKnown = false;
+        settledHoverSample = hoverSample;
         hover.pending = false;
       }
-      taps.length = 0;
-      proposed = undefined;
       navigation.reset();
     },
     dispose() {
       if (!disposed) {
         disposed = true;
         generation++;
+        publishingSample = -1;
         taps.length = 0;
         navigation.dispose();
       }

@@ -1383,7 +1383,9 @@ it('addresses exact rows in terminal order and limits controlled writes to deliv
   }
   const shifted = part.objects.find(({ rank }, i) => rank !== i)!;
   const backend = { setChunk: vi.fn(), setOverlay: vi.fn() };
-  const highlights = createHighlights(backend, scene.snapshot, scene.world, 'object/', {}, true);
+  const highlights = createHighlights(backend, scene.snapshot, scene.world, 'object/', {
+    lod: true,
+  });
   controller.sync({ installation, selection: [shifted.id] });
   highlights.sync(controller.getHighlights());
   const pages: string[] = [];
@@ -1416,7 +1418,9 @@ it('retains and releases a ground contour without any object chunks', () => {
   const view = show(false);
   expect(scene.snapshot.chunks).toHaveLength(0);
   const backend = { setChunk: vi.fn(), setOverlay: vi.fn() };
-  const highlights = createHighlights(backend, scene.snapshot, scene.world, 'ground/', {}, true);
+  const highlights = createHighlights(backend, scene.snapshot, scene.world, 'ground/', {
+    lod: true,
+  });
   controller.setFocus('empty');
   highlights.sync(controller.getHighlights());
   const field = scene.lod.ground[0]![0]!;

@@ -12,6 +12,17 @@ export type {
   LayoutStrategy,
   PlanDiagram,
 } from './layout/diagram-model.js';
+export {
+  PlacementError,
+  type LayoutPatch,
+  type LayoutTransaction,
+  type NodePin,
+  type NodePlace,
+  type NodeSlot,
+  type PlacementErrorCode,
+  type PlacementState,
+  type PlacementStep,
+} from './layout/placement.js';
 export type {
   Bounds,
   Chunk,
@@ -103,6 +114,15 @@ export {
   type SceneOptions,
 } from './runtime/engine.js';
 export type { MapLabel } from './labels/owners.js';
+export type {
+  PlacementBeginResult,
+  PlacementChange,
+  PlacementEditor,
+  PlacementOptions,
+  PlacementPreview,
+  PlacementReason,
+  PlacementResult,
+} from './runtime/placement.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';
 export type {

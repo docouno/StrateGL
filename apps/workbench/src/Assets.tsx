@@ -10,6 +10,7 @@ interface AssetsProps {
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
   onFocusEntity: (entityId: string) => void;
+  onLayout?: (run: () => void) => void;
 }
 
 const projections: Record<Settings['preview'], readonly ViewMode[]> = {
@@ -28,7 +29,7 @@ function title(id: string): string {
   return id.charAt(0).toUpperCase() + id.slice(1).replaceAll('-', ' ');
 }
 
-export function Assets({ session, settings, onChange, onFocusEntity }: AssetsProps) {
+export function Assets({ session, settings, onChange, onFocusEntity, onLayout }: AssetsProps) {
   const list = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLSpanElement>());
   const { surface, specimenSource: scene } = session;
@@ -43,7 +44,16 @@ export function Assets({ session, settings, onChange, onFocusEntity }: AssetsPro
   const { preview, previewTheme, lit, debug } = settings;
   const modes = projections[preview];
 
-  useLayoutEffect(() => () => session.setPreviews([]), [session]);
+  useLayoutEffect(
+    () => () => {
+      if (onLayout) {
+        onLayout(() => session.setPreviews([]));
+      } else {
+        session.setPreviews([]);
+      }
+    },
+    [onLayout, session],
+  );
 
   useLayoutEffect(() => {
     const scrollport = list.current!;
@@ -93,7 +103,11 @@ export function Assets({ session, settings, onChange, onFocusEntity }: AssetsPro
       }
     }
 
-    measure();
+    if (onLayout) {
+      onLayout(measure);
+    } else {
+      measure();
+    }
     const observer = new ResizeObserver(measure);
     observer.observe(surface);
     observer.observe(scrollport);
@@ -106,7 +120,7 @@ export function Assets({ session, settings, onChange, onFocusEntity }: AssetsPro
       observer.disconnect();
       scrollport.removeEventListener('scroll', measure);
     };
-  }, [session, scene, surface, catalog, modes, previewTheme, lit, debug]);
+  }, [session, scene, surface, catalog, modes, previewTheme, lit, debug, onLayout]);
 
   return (
     <section className="specimens" aria-label="Asset specimens">

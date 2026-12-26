@@ -51,6 +51,7 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
+  hasBindings(): boolean;
   didEnterResolve(): boolean;
   interruptDraw(): void;
   /** Main view only, committed with the last successful draw. */
@@ -69,8 +70,13 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
-  /** Publish all registrations in a scene edit before its first WebGL call. */
-  commitSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
+  /** Bind all pages before the first WebGL call. Publish only the latest
+   * replacement catalog after the outer upload succeeds. */
+  commitSceneChunks(
+    update: () => void,
+    onlyIfMutated?: boolean,
+    publish?: (online: boolean) => void,
+  ): void;
   /** Drop every scene registration, including pages still being prepared. */
   clearSceneChunks(): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
@@ -170,8 +176,11 @@ function createBackend(
   let viewNumber = 0;
   let batchingSceneChunks = false;
   let batchedGpuOps = false;
+  let offlineCommitDepth = 0;
   let bindingOwner: WebGLRenderer | null = null;
   let deferred: GpuUpdate[] | undefined;
+  let pendingPublish: { readonly fn: (online: boolean) => void } | undefined;
+  let latestPublish: { readonly fn: (online: boolean) => void } | undefined;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let retainedRevision = 0;
@@ -240,7 +249,34 @@ function createBackend(
     }
   }
 
-  function releaseBindings(active: WebGLRenderer): void {
+  function deliverPublish(
+    publish: { readonly fn: (online: boolean) => void },
+    active?: WebGLRenderer,
+  ): void {
+    const current = active ?? renderer;
+    const online =
+      state === 'ready' &&
+      current !== null &&
+      !context.isContextLost() &&
+      state === 'ready' &&
+      renderer === current;
+    if (canUpdate() && latestPublish === publish) {
+      latestPublish = undefined;
+      publish.fn(online);
+    }
+  }
+
+  function releaseBindings(active: WebGLRenderer, suppressPublish = false): void {
+    // Lazy batches release bindings between writes. A scene installed by
+    // one of those writes still belongs to the enclosing batch and final check.
+    const flush = !batchingSceneChunks;
+    const publish = flush && !suppressPublish ? pendingPublish : undefined;
+    if (flush) {
+      pendingPublish = undefined;
+      if (suppressPublish) {
+        latestPublish = undefined;
+      }
+    }
     deferred = undefined;
     bindingOwner = null;
     // Disposal can detach a generation while its VAO is still being set up.
@@ -249,6 +285,11 @@ function createBackend(
       if (state === 'disposed') {
         releaseContext();
       }
+    }
+    // A replacement made during loss or replay is still CPU-only.
+    // Its controller publishes on ready, after replay has relinquished GL.
+    if (publish) {
+      deliverPublish(publish, active);
     }
   }
 
@@ -270,6 +311,8 @@ function createBackend(
 
   function clearDescriptors(): void {
     retainedRevision++;
+    pendingPublish = undefined;
+    latestPublish = undefined;
     chunks.clear();
     overlays.clear();
     templates.clear();
@@ -451,6 +494,7 @@ function createBackend(
       }
       pollTimer = null;
       bindingOwner = generation;
+      let synced = false;
       try {
         const complete = generation.poll(completionEnum);
         if (renderer !== generation) {
@@ -477,11 +521,12 @@ function createBackend(
         if (!syncRetained(generation, current, prepared !== undefined)) {
           return;
         }
+        synced = true;
       } catch (cause) {
         fail(cause);
         return;
       } finally {
-        releaseBindings(generation);
+        releaseBindings(generation, synced);
       }
       try {
         transition('ready');
@@ -526,10 +571,12 @@ function createBackend(
   // immediately, but the current upload or draw still owns the bindings.
   // Drain nested writes in order before returning to the outer caller.
   function flushGpu(active: WebGLRenderer): void {
-    if (deferred) {
-      for (const apply of deferred) {
+    while (deferred) {
+      const queue = deferred;
+      deferred = undefined;
+      for (const apply of queue) {
         if (context.isContextLost() || renderer !== active || state !== 'ready') {
-          break;
+          return;
         }
         apply(active);
       }
@@ -620,38 +667,143 @@ function createBackend(
     // and allow per-frame lazy batches to skip gl.getError() when no GPU mutations occurred.
     batchingSceneChunks = true;
     batchedGpuOps = false;
+    let failed = false;
+    let primary: unknown;
     try {
       update();
-    } finally {
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    try {
       const checkNeeded = batchedGpuOps;
       batchingSceneChunks = false;
       batchedGpuOps = false;
       if (!onlyIfMutated || checkNeeded) {
         updateGpu((active) => active.resources.check('Replace scene chunks'));
       }
+      if (!bindingOwner && offlineCommitDepth === 0 && pendingPublish) {
+        const publish = pendingPublish;
+        pendingPublish = undefined;
+        deliverPublish(publish);
+      }
+    } catch (error) {
+      if (!failed) {
+        throw error;
+      }
+    }
+    if (failed) {
+      throw primary;
     }
   }
 
-  function commitSceneChunks(update: () => void, onlyIfMutated = false): void {
+  function commitSceneChunks(
+    update: () => void,
+    onlyIfMutated = false,
+    publish?: (online: boolean) => void,
+  ): void {
     const active = renderer;
+    const previousPublish = pendingPublish;
+    const previousLatest = latestPublish;
+    const entry = publish && canUpdate() ? { fn: publish } : undefined;
+    if (entry) {
+      pendingPublish = entry;
+      latestPublish = entry;
+    }
     if (bindingOwner || state !== 'ready' || !active) {
-      batchSceneChunks(update, onlyIfMutated);
+      const trackOffline = !bindingOwner;
+      const flushOffline = trackOffline && !batchingSceneChunks;
+      if (trackOffline) {
+        offlineCommitDepth++;
+      }
+      let failed = false;
+      let primary: unknown;
+      try {
+        batchSceneChunks(update, onlyIfMutated);
+      } catch (error) {
+        failed = true;
+        primary = error;
+        if (entry && pendingPublish === entry) {
+          pendingPublish = previousPublish;
+        }
+        if (entry && latestPublish === entry) {
+          latestPublish = previousLatest;
+        }
+      } finally {
+        if (trackOffline) {
+          offlineCommitDepth--;
+        }
+      }
+      if (
+        flushOffline &&
+        offlineCommitDepth === 0 &&
+        !bindingOwner &&
+        !batchingSceneChunks &&
+        pendingPublish
+      ) {
+        const flush = pendingPublish;
+        pendingPublish = undefined;
+        try {
+          deliverPublish(flush);
+        } catch (error) {
+          if (!failed) {
+            throw error;
+          }
+        }
+      }
+      if (failed) {
+        throw primary;
+      }
       return;
     }
     // Even a context query can synchronously install another scene. Give
     // nested edits the complete set of pages, templates and overlays. Their
     // writes join the same queue behind the edit they observed.
     bindingOwner = active;
+    let failed = false;
+    let primary: unknown;
     try {
       batchSceneChunks(update, onlyIfMutated);
-    } finally {
+    } catch (error) {
+      failed = true;
+      primary = error;
+      if (entry && pendingPublish === entry) {
+        pendingPublish = previousPublish;
+      }
+      if (entry && latestPublish === entry) {
+        latestPublish = previousLatest;
+      }
+    }
+    try {
       try {
+        let forceCheck = batchingSceneChunks && !onlyIfMutated;
         flushGpu(active);
+        while (
+          batchingSceneChunks &&
+          (forceCheck || batchedGpuOps) &&
+          state === 'ready' &&
+          renderer === active
+        ) {
+          forceCheck = false;
+          batchedGpuOps = false;
+          if (context.isContextLost() || renderer !== active || state !== 'ready') {
+            break;
+          }
+          active.resources.check('Replace scene chunks');
+          flushGpu(active);
+        }
       } catch (cause) {
         fail(cause);
       } finally {
         releaseBindings(active);
       }
+    } catch (error) {
+      if (!failed) {
+        throw error;
+      }
+    }
+    if (failed) {
+      throw primary;
     }
   }
 
@@ -708,6 +860,9 @@ function createBackend(
   };
 
   const scene = {
+    hasBindings() {
+      return bindingOwner !== null || offlineCommitDepth > 0;
+    },
     didEnterResolve() {
       return enteredResolve;
     },
