@@ -406,6 +406,9 @@ main:has(> .placement-panel) {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.placement-feedback [role='status'] span {
+  white-space: pre-line;
+}
 .placement-actions strong {
   color: var(--text);
 }

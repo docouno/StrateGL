@@ -5,7 +5,7 @@ import {
   type PlacementOptions,
   type PlacementReason,
 } from 'strategl';
-import type { LayoutTransaction, NodeSlot, PlacementState } from 'strategl/layout';
+import type { LayoutTransaction, NodeSlot, PlacementState, PlacementStep } from 'strategl/layout';
 
 // Change the base key if the fixture or its layout changes. Storage belongs to
 // this example alone and always contains the accepted state and undo together.
@@ -32,6 +32,14 @@ const reasonText: Record<PlacementReason, string> = {
 
 export function describeSlot(slot: NodeSlot) {
   return `(${slot.localU}, ${slot.localV})`;
+}
+
+function describeSwap(verb: string, steps: readonly [PlacementStep, PlacementStep]) {
+  const destinations = steps.map(
+    ({ nodeId, to }) =>
+      `${nodeId} → ${describeSlot(to.slot)} ${to.pinned ? 'Pinned' : 'Automatic'}`,
+  );
+  return verb + ' · ' + destinations.join('\n');
 }
 
 export function movable(id: string) {
@@ -130,13 +138,16 @@ export function createPlacementDemo(
       baseKey,
       ...(current && { initial: current.state }),
       canMove: (id) => editing && movable(id),
+      canSwap: () => editing,
       onInstall,
       onPreview(preview) {
         active = !!preview;
         if (preview) {
-          const { nodeId, target, reason } = preview;
+          const { nodeId, target, reason, swap } = preview;
           const destination = target ? ' → ' + describeSlot(target) : '';
-          message = nodeId + destination + ' · ' + (reason ? reasonText[reason] : 'Free slot');
+          message = swap
+            ? describeSwap('Swap', swap)
+            : nodeId + destination + ' · ' + (reason ? reasonText[reason] : 'Free slot');
           feedbackRevision++;
         }
         refresh();
@@ -144,11 +155,16 @@ export function createPlacementDemo(
       onChange({ kind, transaction }, activeEditor) {
         current = {
           state: activeEditor.save(),
-          transaction: kind === 'move' ? transaction : null,
+          transaction: kind === 'undo' ? null : transaction,
         };
-        const { nodeId, to } = transaction.forward[0];
-        const verb = kind === 'move' ? 'Moved' : 'Restored';
-        message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
+        const { forward } = transaction;
+        if (forward.length === 2) {
+          message = describeSwap(kind === 'swap' ? 'Swapped' : 'Restored', forward);
+        } else {
+          const { nodeId, to } = forward[0];
+          const verb = kind === 'move' ? 'Moved' : 'Restored';
+          message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
+        }
         unsaved = true;
         persist(current);
         refresh();

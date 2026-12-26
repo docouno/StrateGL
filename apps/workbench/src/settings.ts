@@ -11,7 +11,7 @@ export const sceneLabels = {
   'nested-graph': 'Nested graph',
   'placement-modes': 'Placement modes',
   'shared-corridors': 'Shared corridors',
-  placement: 'Move a node',
+  placement: 'Move or swap nodes',
   'mermaid-flowchart': 'Mermaid · Flowchart',
   'routed-plan': 'Routed plan · Decision and merge',
   drakon: 'DRAKON · Review an algorithm',

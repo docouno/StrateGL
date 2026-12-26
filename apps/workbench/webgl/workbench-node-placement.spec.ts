@@ -47,7 +47,7 @@ async function tab(context: BrowserContext, run: (page: Page) => Promise<void>, 
 function points(sample: Awaited<ReturnType<typeof frame>>) {
   const { project } = projection(sample);
   return {
-    roof: (u: number, v: number) => project(u + 0.5, v + 0.5, 1.5 * 0.995),
+    roof: (u: number, v: number, height = 1.5) => project(u + 0.5, v + 0.5, height * 0.995),
     floor: (u: number, v: number) => project(u + 0.5, v + 0.5),
     // A.out is on the vMax side. Sample inside the first half-unit segment.
     exit: (u: number, v: number) => project(u + 0.5, v + 1.25),
@@ -749,23 +749,237 @@ test('exposes A next to the heading on a short screen', async ({ page }) => {
   await moveAcross(page);
 });
 
-test('keeps A accessible with Controls closed and reports an occupied destination', async ({
+const harbor = (localU: number, localV: number, pinned: boolean) => ({
+  slot: { explicitContainerId: 'Harbor', localU, localV },
+  pinned,
+});
+
+async function pairAt(page: Page, expected: ReturnType<typeof harbor>[]) {
+  await waitIdle(page);
+  const observed = await page.evaluate((places) => {
+    const { engine, readPlace, readTarget } = window.appTrace;
+    const frameId = engine!.getStats().frameId;
+    return ['A', 'B'].map((id, i) => {
+      const { localU, localV } = places[i]!.slot;
+      const { x, y } = engine!.project(localU + 0.5, localV + 0.5, 0.16, { x: 0, y: 0 });
+      const hit = engine!.pickPresented(frameId, x, y);
+      const target = readTarget!(id)!;
+      return {
+        place: readPlace!(id),
+        hit: hit?.kind === 'node' ? hit.id : null,
+        bounds: target.bounds,
+      };
+    });
+  }, expected);
+  expect(observed).toMatchObject(
+    expected.map((place, i) => ({
+      place,
+      hit: i === 0 ? 'A' : 'B',
+      bounds: { minU: place.slot.localU, minV: place.slot.localV },
+    })),
+  );
+}
+
+async function pairLink(page: Page) {
+  await named(page, 'Link').click();
+  await waitIdle(page);
+  const active = await frame(page);
+  expect(active.stats.edgeHighlight).toEqual({ edgeId: 'Link', status: 'shown' });
+  const port = points(active).exit(3, 1);
+  const visible = await sample(page, port);
+  await named(page, 'Off').click();
+  await waitIdle(page);
+  expect(await pixelDiff(page, visible, await sample(page, port))).toBeGreaterThan(0);
+}
+
+test('swaps A and B in Harbor, follows Link and undoes both after reopening', async ({
+  context,
+}, info) => {
+  test.setTimeout(90_000);
+  const before = [harbor(1, 1, false), harbor(3, 1, false)];
+  const after = [harbor(3, 1, true), harbor(1, 1, false)];
+  await tab(context, async (page) => {
+    await openApp(page, plan + controls);
+    const { floor } = points(await frame(page));
+    await select(page, floor(1, 1));
+    await named(page, 'Link').click();
+    await waitIdle(page);
+    const writes = await page.evaluateHandle((name) => {
+      const changes: string[] = [];
+      const save = Reflect.get(Storage.prototype, 'setItem');
+      Storage.prototype.setItem = function (key, value) {
+        if (key === name && this === localStorage) {
+          changes.push(value);
+        }
+        return save.call(this, key, value);
+      };
+      return changes;
+    }, key);
+    await drag(page, floor(1, 1), floor(3, 1));
+    await expect(status(page)).toContainText('Swap · A → (3, 1) Pinned B → (1, 1) Automatic');
+    await pairAt(page, before);
+    expect(await raw(page)).toBeNull();
+    expect(await page.evaluate(() => window.appTrace.engine!.placement!.revision)).toBe(0);
+    await page.screenshot({ path: info.outputPath('swap-preview-plan.png') });
+    await page.mouse.up();
+    await expect(status(page)).toContainText('Swapped · A → (3, 1) Pinned B → (1, 1) Automatic');
+    await pairAt(page, after);
+    expect(await writes.jsonValue()).toEqual([await raw(page)]);
+    await writes.dispose();
+    expect(await saved(page)).toMatchObject({
+      state: {
+        revision: 1,
+        patch: { nodePins: [{ nodeId: 'A', ...after[0]!.slot }] },
+        automaticSlots: [{ nodeId: 'B', ...after[1]!.slot }],
+        undoOf: [
+          { nodeId: 'A', from: before[0] },
+          { nodeId: 'B', from: before[1] },
+        ],
+      },
+      transaction: {
+        forward: [
+          { nodeId: 'A', to: after[0] },
+          { nodeId: 'B', to: after[1] },
+        ],
+      },
+    });
+    expect((await frame(page)).selection).toEqual(['A']);
+    expect((await frame(page)).stats.edgeHighlight?.status).toBe('shown');
+    await page.screenshot({ path: info.outputPath('swapped-plan.png') });
+    await hover(page, floor(1, 1), 'B');
+    await select(page, floor(1, 1), 'B');
+    await expect(status(page)).toContainText('B · (1, 1) · Automatic');
+    await select(page, floor(3, 1));
+    await expect(status(page)).toContainText('A · (3, 1) · Pinned');
+    await named(page, 'Isometric').click();
+    await pairAt(page, after);
+    const pitch = projection(await frame(page)).pitch;
+    expect((await zoomTo(page, 0.5)).stats.detail).toBe('summary');
+    await zoomTo(page, pitch);
+    await pairAt(page, after);
+    await page.screenshot({ path: info.outputPath('swapped-isometric.png') });
+  });
+  await tab(context, async (page) => {
+    await openApp(page, plan + controls);
+    await pairAt(page, after);
+    await pairLink(page);
+    await named(page, 'Undo').click();
+    await pairAt(page, before);
+    await expect(status(page)).toContainText(
+      'Restored · A → (1, 1) Automatic B → (3, 1) Automatic',
+    );
+    await expect(page.getByRole('application')).toBeFocused();
+    expect(await saved(page)).toMatchObject({
+      state: { revision: 2, patch: { nodePins: [] }, automaticSlots: [], undoOf: null },
+      transaction: null,
+    });
+  });
+  await tab(context, async (page) => {
+    await openApp(page, plan);
+    await pairAt(page, before);
+    await expect(named(page, 'Undo')).toBeDisabled();
+  });
+});
+
+test('swaps with an already pinned neighbor across the chunk boundary in either order', async ({
+  context,
+}, info) => {
+  test.setTimeout(90_000);
+  const single = [harbor(5, 17, true), harbor(3, 1, false)];
+  const double = [harbor(3, 1, true), harbor(5, 17, true)];
+  await tab(context, async (page) => {
+    await openApp(page, plan);
+    await moveAcross(page);
+    const { floor } = points(await frame(page));
+    await select(page, floor(3, 1), 'B');
+    await named(page, 'Choose destination').click();
+    await expect(page.getByRole('application')).toBeFocused();
+    const other = floor(5, 17);
+    await page.mouse.move(other.x, other.y);
+    await expect(status(page)).toContainText('Swap · B → (5, 17) Pinned A → (3, 1) Pinned');
+    await pairAt(page, single);
+    await page.mouse.down();
+    await page.mouse.up();
+    await pairAt(page, double);
+    expect((await frame(page)).selection).toEqual(['B']);
+    expect((await saved(page)).state.automaticSlots).toEqual([]);
+  });
+  await tab(context, async (page) => {
+    await openApp(page, plan + controls);
+    await pairAt(page, double);
+    await named(page, 'Undo').click();
+    await pairAt(page, single);
+    const { floor } = points(await frame(page));
+    await drag(page, floor(3, 1), floor(5, 17));
+    await pairAt(page, single);
+    await page.mouse.up();
+    await pairAt(page, double);
+    await named(page, 'Isometric').click();
+    await pairAt(page, double);
+    const { roof } = points(await frame(page));
+    await hover(page, roof(5, 17, 1), 'B');
+    await drag(page, roof(3, 1), roof(5, 17, 1));
+    await expect(status(page)).toContainText('Swap · A → (5, 17) Pinned B → (3, 1) Pinned');
+    await pairAt(page, double);
+    await page.screenshot({ path: info.outputPath('swap-preview-isometric.png') });
+    await page.mouse.up();
+    await pairAt(page, [single[0]!, harbor(3, 1, true)]);
+    await named(page, 'Undo').click();
+    await pairAt(page, double);
+  });
+});
+
+test('shows both destinations with Controls closed and keeps protected targets and undo intact', async ({
   page,
 }, info) => {
   await page.setViewportSize({ width: 1024, height: 768 });
   await openApp(page, plan);
-  const { roof } = points(await frame(page));
-  await select(page, roof(1, 1));
+  const { floor } = points(await frame(page));
+  await select(page, floor(1, 1));
   await named(page, 'Choose destination').click();
-  const other = roof(3, 1);
-  await page.mouse.click(other.x, other.y);
-  await expect(status(page)).toContainText('This slot is occupied.');
-  await expect(named(page, 'Choose destination')).toBeEnabled();
-  await expect(named(page, 'Undo')).toBeDisabled();
+  const other = floor(3, 1);
+  await page.mouse.move(other.x, other.y);
+  await expect(status(page)).toContainText('Swap · A → (3, 1) Pinned B → (1, 1) Automatic');
+  await waitIdle(page);
+  await page.mouse.down();
+  await page.mouse.up();
+  const after = [harbor(3, 1, true), harbor(1, 1, false)];
+  await pairAt(page, after);
+  const stored = await raw(page);
+  for (const u of [3, 7]) {
+    await drag(page, other, floor(u, 13));
+    await expect(status(page)).toContainText('This node is locked.');
+    await waitIdle(page);
+    await page.mouse.up();
+    await pairAt(page, after);
+    await expect(named(page, 'Undo')).toBeEnabled();
+    expect(await raw(page)).toBe(stored);
+    expect((await frame(page)).selection).toEqual(['A']);
+  }
+  await page.screenshot({ path: info.outputPath('locked.png') });
+  await named(page, 'Undo').click();
   await position(page, 1, 1, false);
-  expect((await frame(page)).selection).toEqual(['A']);
-  expect(await raw(page)).toBeNull();
-  await page.screenshot({ path: info.outputPath('occupied.png') });
+});
+
+test('keeps the swap preview and a save conflict visible on a narrow screen', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await openApp(page, plan);
+  const { floor } = points(await frame(page));
+  await page.evaluate((name) => localStorage.setItem(name, 'newer'), key);
+  await drag(page, floor(1, 1), floor(3, 1));
+  await expect(status(page)).toContainText('Swap · A → (3, 1) Pinned B → (1, 1) Automatic');
+  await expect(status(page)).toBeInViewport({ ratio: 1 });
+  await waitIdle(page);
+  await page.screenshot({ path: info.outputPath('swap-narrow-preview.png') });
+  await page.mouse.up();
+  await pairAt(page, [harbor(3, 1, true), harbor(1, 1, false)]);
+  await expect(status(page)).toContainText('Swapped · A → (3, 1) Pinned B → (1, 1) Automatic');
+  await expect(status(page)).toBeInViewport({ ratio: 1 });
+  await expect(actions(page).getByRole('alert')).toBeInViewport({ ratio: 1 });
+  expect(await raw(page)).toBe('newer');
+  await page.screenshot({ path: info.outputPath('swap-narrow.png') });
 });
 
 test('skips placement actions covered by Assets in the tab order', async ({ page }) => {
@@ -1312,7 +1526,18 @@ test('rejects a stale undo independently and preserves the record until an expli
       transaction: null,
     }),
   );
-  for (const text of [wrongBase, '{invalid', ...fixed]) {
+  const automatic = ['Gate', 'Pier'].map((nodeId) =>
+    JSON.stringify({
+      state: {
+        ...pair.state,
+        undoOf: null,
+        patch: { nodePins: [] },
+        automaticSlots: [{ ...pair.state.patch.nodePins[0], nodeId }],
+      },
+      transaction: null,
+    }),
+  );
+  for (const text of [wrongBase, '{invalid', ...fixed, ...automatic]) {
     await page.evaluate(
       ({ key, text }) => {
         localStorage.setItem(key, text);
