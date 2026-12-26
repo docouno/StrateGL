@@ -508,6 +508,33 @@ export function openSession(
     watch?.stop();
   }
 
+  function withdrawOverlay() {
+    if (live() && engine.highlightedTargetIds.length) {
+      engine.setTargetHighlights([]);
+    }
+    if (!live()) {
+      return;
+    }
+    const { abort, watch } = detachOverlayHost(false);
+    prepared = null;
+    publish({ kind: 'precomputed', state: 'revoked' });
+    abort?.abort();
+    watch?.stop();
+    if (live() && !prepared) {
+      cancellingSource = true;
+      try {
+        engine.setScene(null);
+      } catch {
+        // Still mark the HUD unavailable when an abort listener throws.
+      } finally {
+        cancellingSource = false;
+        if (live() && !prepared) {
+          hud.state('unavailable');
+        }
+      }
+    }
+  }
+
   // The engine aborts pending reads before notifying us of terminal failure.
   // Ordinary cancellations on a live map must leave its controls alone.
   function onMapAbort() {
@@ -1635,6 +1662,7 @@ export function openSession(
     if (replace || restoreSource) {
       const previous = source;
       const saved = prepared;
+      const savedEpoch = hostEpoch;
       // Leaving a sheet revokes its controller before a map can reuse
       // its IDs. Keep the reading position in case the map is rejected.
       const sheet =
@@ -1659,6 +1687,12 @@ export function openSession(
           return;
         }
         if (!isPrecomputed(settings.scene)) {
+          // A rejected handoff can leave the outgoing map mounted. Never
+          // restore a visit retired by an intervening access decision.
+          if (saved && 'hostClient' in saved && savedEpoch !== hostEpoch) {
+            withdrawOverlay();
+            throw error;
+          }
           prepared = saved;
           if (restoreScene) {
             // A rejected history change may be followed by another restore.
@@ -2132,30 +2166,12 @@ export function openSession(
       }
       hostEpoch++;
       questions?.restrictFixedTargets('full');
-      if (live() && engine.highlightedTargetIds.length) {
-        engine.setTargetHighlights([]);
-      }
-      if (!live()) {
+      // The outgoing group's abort can run after a local map or graph took
+      // over the engine, while its predecessor still owns the drawer.
+      if (prepared && !('hostClient' in prepared)) {
         return;
       }
-      const { abort, watch } = detachOverlayHost(false);
-      prepared = null;
-      publish({ kind: 'precomputed', state: 'revoked' });
-      abort?.abort();
-      watch?.stop();
-      if (live() && !prepared) {
-        cancellingSource = true;
-        try {
-          engine.setScene(null);
-        } catch {
-          // Still mark the HUD unavailable when an abort listener throws.
-        } finally {
-          cancellingSource = false;
-          if (live() && !prepared) {
-            hud.state('unavailable');
-          }
-        }
-      }
+      withdrawOverlay();
     },
     apply(settings: Settings, action: SettingsAction = 'change') {
       // History and the drawer own the incoming view. Changing colors

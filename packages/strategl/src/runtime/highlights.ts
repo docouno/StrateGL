@@ -508,18 +508,15 @@ export function createHighlights(
           }
           // Discard all variants of an incomplete contour. Keep lazy targets so
           // a later visible frame can reconstruct them without another selection.
+          const owners = page.layer === 'target' ? targetEntries : entries;
           for (const { id } of page.slots.values()) {
-            const entry = entries.get(id);
+            const entry = owners.get(id);
             if (entry) {
-              evict(id, entry);
-            }
-          }
-          for (const [id, entry] of targetEntries) {
-            if (
-              entry.contours.some((p) => p.page === page) ||
-              entry.decorations.some((p) => p.page === page)
-            ) {
-              evictTarget(id, entry);
+              if (entry.isTargetLayer) {
+                evictTarget(id, entry);
+              } else {
+                evict(id, entry);
+              }
             }
           }
         }

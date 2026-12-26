@@ -540,7 +540,7 @@ test('keeps live status mounted across drawer switches, supports denied storage,
 
 test('production HTML and JS bundles leak zero dataset region or node names', async () => {
   const privateNames =
-    /\b(Finance|Warehouse|Archive|Orders|warranty|bay-01)\b|['"](returns|audit)['"]/;
+    /\b(Finance|Warehouse|Archive|Orders|warranty|bay-01)\b|['"`](returns|audit)['"`]/;
   const html = await readFile('dist/index.html', 'utf8');
   expect(html).not.toMatch(privateNames);
   expect(html).not.toContain('shared-corridors.question');
@@ -788,10 +788,16 @@ for (const mode of ['plan', 'isometric'] as const) {
     await waitIdle(page);
     expect(await links(page)).toEqual(['requests']);
 
+    const ordersResident = () =>
+      page.evaluate(() => !!window.appTrace.engine!.interaction.getTarget('requests'));
+    const counts = page.locator('.question-tools [data-container-id]');
+    const expectedCounts = ['Orders · 3', 'Finance · 14', 'Warehouse · 20+', 'Archive · 0'];
+    await expect(counts).toHaveText(expectedCounts);
     await matchSelect(page).selectOption('audit');
     await button(page, 'Focus match ↗').click();
     await expect(page.locator('.question-message')).toHaveText('Focused audit.');
     await waitIdle(page);
+    expect(await ordersResident()).toBe(true);
 
     await matchSelect(page).selectOption('bay-01');
     await button(page, 'Focus match ↗').click();
@@ -802,8 +808,11 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect(a5MidMetrics.evictions).toBeGreaterThan(0);
     expect(a5MidMetrics.residentBytes).toBeLessThanOrEqual(tightCache.maxBytes);
     expect(a5MidMetrics.residentRecords).toBeLessThanOrEqual(tightCache.maxRecords);
-    // Exact line to evicted 'requests' is gone while fixedTargets and group counts stay intact.
-    expect(await links(page)).not.toContain('requests');
+    // The line tracks focus. Check residency separately to prove eviction.
+    expect(await ordersResident()).toBe(false);
+    expect(await links(page)).toEqual(['bay-01']);
+    expect(await active()).toEqual(matches);
+    await expect(counts).toHaveText(expectedCounts);
     expect((await saved(page))!.fixedTargets).toEqual(['audit', 'bay-01', 'requests']);
 
     // Return to evicted 'requests' reloads only orders part (+1 part).
@@ -820,6 +829,10 @@ for (const mode of ['plan', 'isometric'] as const) {
     const a5WallMs = Date.now() - tA5;
     const a5EndMetrics = await readDetailMetrics();
     expect(a5ReturnParts).toBe(1);
+    expect(net.parts[beforeReturn]).toBe('/assets/overlay-regions/v1-all/1.bin');
+    expect(await ordersResident()).toBe(true);
+    expect(await active()).toEqual(matches);
+    await expect(counts).toHaveText(expectedCounts);
     expect(a5ReturnBytes).toBeGreaterThan(0);
     expect(a5EndMetrics.residentBytes).toBeLessThanOrEqual(tightCache.maxBytes);
     expect(a5EndMetrics.residentRecords).toBeLessThanOrEqual(tightCache.maxRecords);
@@ -1042,10 +1055,7 @@ for (const path of ['/host/groups/tag-review.json', '/location/bay-01.json', '.b
   });
 }
 
-test('revocation inside the outgoing group abort prevents the next edition from loading', async ({
-  page,
-}) => {
-  await enable(page);
+async function revokeOnGroupAbort(page: Page) {
   const started = await page.evaluateHandle(() => {
     let ready!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -1078,6 +1088,84 @@ test('revocation inside the outgoing group abort prevents the next edition from 
   });
   await page.getByLabel('Target set').selectOption('group:tag-review');
   await started.evaluate(({ pending }) => pending);
+}
+
+for (const [preset, target] of [
+  ['placement', 'A'],
+  ['shared-corridors', 'hall'],
+  ['progressive-mixed', 'tower'],
+] as const) {
+  test(`revocation inside the outgoing group abort preserves ${preset}`, async ({ page }) => {
+    await enable(page, query.replace('edition=v1', 'edition=v2'));
+    await revokeOnGroupAbort(page);
+    // The outgoing access decision must also clear IDs saved by another tab.
+    await page.evaluate((storageKey) => {
+      const record = JSON.parse(localStorage.getItem(storageKey)!) as Record<string, unknown>;
+      localStorage.setItem(storageKey, JSON.stringify({ ...record, fixedTargets: ['returns'] }));
+    }, key);
+    await page.getByLabel('Scene preset').selectOption(preset);
+    await expect(page.getByLabel('Scene preset')).toHaveValue(preset);
+    await expect(button(page, 'Run benchmark')).toBeEnabled();
+    await waitIdle(page);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(show(page)).toHaveCount(0);
+    expect((await saved(page))!.fixedTargets).toEqual([]);
+    expect(
+      await page.evaluate((id) => {
+        const engine = window.appTrace.engine!;
+        return {
+          target: engine.interaction.getTarget(id)?.id,
+          placement: !!engine.placement,
+          camera: !!engine.getPresentedCamera(),
+          highlights: engine.highlightedTargetIds,
+        };
+      }, target),
+    ).toEqual({ target, placement: preset === 'placement', camera: true, highlights: [] });
+  });
+}
+
+test('a rejected placement cannot restore a question revoked during installation', async ({
+  page,
+}) => {
+  await enable(page);
+  const reads = countOverlayNetwork(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const open = engine.setScene.bind(engine);
+    engine.setScene = () => {
+      engine.setScene = open;
+      const revoke = [...document.querySelectorAll('button')].find(
+        (button) => button.textContent === 'Revoke access',
+      )!;
+      revoke.click();
+      throw new Error('Rejected map');
+    };
+  });
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('placement');
+  await expect(page.getByRole('alert')).toContainText('Rejected map');
+  await expect(preset).toHaveValue('overlay-regions');
+  await expect(button(page, 'Revoke access')).toBeDisabled();
+  await button(page, 'Tight').click();
+  await expect(show(page)).toHaveCount(0);
+  await expect(button(page, 'Restore access')).toBeEnabled();
+  expect(
+    await page.evaluate(() => {
+      const engine = window.appTrace.engine!;
+      return [engine.getPresentedCamera(), engine.highlightedTargetIds, engine.pyramid];
+    }),
+  ).toEqual([null, [], null]);
+  expect(reads.parts).toEqual([]);
+  expect(reads.host).toEqual([]);
+  await button(page, 'Restore access').click();
+  await expect(marker(page)).toBeVisible();
+});
+
+test('revocation inside the outgoing group abort prevents the next edition from loading', async ({
+  page,
+}) => {
+  await enable(page);
+  await revokeOnGroupAbort(page);
   const requests: string[] = [];
   page.on('request', (req) => {
     if (req.url().includes('/v2-all/')) {

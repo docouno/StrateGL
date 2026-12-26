@@ -418,41 +418,58 @@ test('rejects detached visible ground even after caching the perimeter', () => {
   expect(calls.released).toBe(1);
 });
 
-test('retires every affected contour after a failed upload or reentrant disposal', () => {
-  const snapshot = packScene(grid(100));
-  const controller = createInteractionController({ snapshot, defaultSelection: ['root'] });
-  const { backend, calls, chunks, highlights } = record(snapshot);
-  const camera: CameraView = {
-    centerU: snapshot.origin.u,
-    centerV: snapshot.origin.v + 16,
-    widthCss: 128,
-    heightCss: 128,
-    mode: 'isometric',
-    zoom: 64,
-  };
-  const visible = queryFrustumChunks(buildSpatialIndex(snapshot), camera);
-  const upload = backend.setOverlay.bind(backend);
-  backend.setOverlay = (id, overlay) => {
-    if (calls.uploads === 1) {
-      throw new Error('Second upload failed');
+test.each(['selected', 'target'] as const)(
+  'retires every affected %s contour after a failed upload or reentrant disposal',
+  (layer) => {
+    const snapshot = packScene(grid(100));
+    const controller = createInteractionController({ snapshot });
+    const { backend, calls, chunks, highlights, overlays } = record(
+      snapshot,
+      false,
+      true,
+      getControllerTargetIndex(controller)!,
+    );
+    const camera: CameraView = {
+      centerU: snapshot.origin.u,
+      centerV: snapshot.origin.v + 16,
+      widthCss: 128,
+      heightCss: 128,
+      mode: 'isometric',
+      zoom: 64,
+    };
+    const visible = queryFrustumChunks(buildSpatialIndex(snapshot), camera);
+    const upload = backend.setOverlay.bind(backend);
+    backend.setOverlay = (id, overlay) => {
+      if (calls.uploads === 1) {
+        throw new Error('Second upload failed');
+      }
+      upload(id, overlay);
+    };
+    if (layer === 'selected') {
+      controller.select('root');
+      highlights.sync(controller.getHighlights());
+    } else {
+      highlights.syncTargetHighlights(['root']);
     }
-    upload(id, overlay);
-  };
-  highlights.sync(controller.getHighlights());
-  expect(() => highlights.prepareDirect(visible, camera, 0, portTop)).toThrow(
-    'Second upload failed',
-  );
-  expect(chunks.size).toBe(0);
-  backend.setOverlay = (id, overlay) => {
-    upload(id, overlay);
-    highlights.dispose();
-  };
-  highlights.sync(controller.getHighlights());
-  highlights.prepareDirect(visible, camera, 0, portTop);
-  expect(calls.uploads).toBe(2);
-  expect(calls.created).toBe(calls.released);
-  expect(chunks.size).toBe(0);
-});
+    expect(() => highlights.prepareDirect(visible, camera, 0, portTop)).toThrow(
+      'Second upload failed',
+    );
+    expect(chunks.size).toBe(0);
+    backend.setOverlay = upload;
+    highlights.prepareDirect(visible, camera, 0, portTop);
+    expect(chunks.size).toBe(2);
+    expect([...overlays.keys()]).toEqual([...chunks.keys()]);
+    highlights.prepareDirect([], camera, 0, portTop);
+    backend.setOverlay = (id, overlay) => {
+      upload(id, overlay);
+      highlights.dispose();
+    };
+    highlights.prepareDirect(visible, camera, 0, portTop);
+    expect(calls.uploads).toBe(4);
+    expect(calls.created).toBe(calls.released);
+    expect(chunks.size).toBe(0);
+  },
+);
 
 function draw(snapshot: SceneSnapshot, targets: readonly HighlightTarget[], lod: boolean) {
   const { highlights, chunks, overlays, writes } = record(snapshot, lod);
