@@ -107,7 +107,7 @@ interface PendingDrop {
 }
 
 export interface PlacementCommands {
-  allow(this: void, nodeId: string): boolean;
+  checkMove(this: void, nodeId: string): PlacementReason | undefined;
   checkSwap(
     this: void,
     steps: readonly [PlacementStep, PlacementStep],
@@ -174,15 +174,19 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
   let setRevision: ((revision: number) => void) | null = null;
   let checking = false;
 
-  function allow(nodeId: string): boolean {
+  function checkMove(nodeId: string): PlacementReason | undefined {
     const scene = host.scene();
     if (checking || !scene?.placementOptions) {
-      return false;
+      return 'unavailable';
     }
     checking = true;
     try {
       const { canMove } = scene.placementOptions;
-      return allowed(() => canMove(nodeId)) && scene === host.scene();
+      const permitted = allowed(() => canMove(nodeId));
+      if (scene !== host.scene()) {
+        return 'unavailable';
+      }
+      return permitted ? undefined : 'denied';
     } finally {
       checking = false;
     }
@@ -343,7 +347,7 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       }
       return editor;
     },
-    allow,
+    checkMove,
     checkSwap(steps, current) {
       const scene = host.scene();
       const model = scene?.placement;

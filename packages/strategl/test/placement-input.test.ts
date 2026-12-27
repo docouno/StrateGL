@@ -129,7 +129,7 @@ function mountInput(
       regions: () => regions,
       directDetail: () => 'full',
       previewsReady: () => true,
-      allow: runtime.allow,
+      checkMove: runtime.checkMove,
       preview: { revision: 0 },
       checkSwap: runtime.checkSwap,
       swap: runtime.swap,
@@ -596,6 +596,35 @@ it.each(['drag', 'armed', 'choice', 'release'] as const)(
     if (phase !== 'release') {
       expect(events.some((p) => p && p !== 'change' && p.swap)).toBe(false);
     }
+  },
+);
+
+it.each(['canMove', 'canSwap'])(
+  'reports a press during %s as unavailable when no policy refused it',
+  (policy) => {
+    const lab = exchangeInput(() => {
+      if (policy === 'canSwap') {
+        lab.press(210, 330);
+      }
+      return true;
+    });
+    const { editor, host, input, events, press } = lab;
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    input.hover(210, 330, true);
+    host.canMove = (id) => {
+      if (policy === 'canMove' && id === 'n1') {
+        press(210, 330);
+      }
+      return true;
+    };
+    input.hover(330, 210, true);
+    expect(events.at(-2)).toMatchObject({ reason: 'unavailable', swap: null });
+    expect(events.at(-1)).toBeNull();
+    expect(input.active).toBe(false);
+    expect(editor.revision).toBe(0);
+    host.allowed = false;
+    host.canMove = undefined;
+    expect(editor.begin('n0')).toEqual({ ok: false, reason: 'denied' });
   },
 );
 
@@ -1322,7 +1351,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
         regions: () => regions,
         directDetail: () => 'full',
         previewsReady: () => true,
-        allow: runtime.allow,
+        checkMove: runtime.checkMove,
         preview: { revision: 0 },
         checkSwap: runtime.checkSwap,
         swap: runtime.swap,
@@ -1924,7 +1953,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
       regions: () => pinnedRegions,
       directDetail: () => 'full',
       previewsReady: () => true,
-      allow: pinnedRuntime.allow,
+      checkMove: pinnedRuntime.checkMove,
       preview: { revision: 0 },
       checkSwap: pinnedRuntime.checkSwap,
       swap: pinnedRuntime.swap,
@@ -2120,7 +2149,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           regions: () => undefined,
           directDetail: () => 'full',
           previewsReady: () => true,
-          allow: runtime.allow,
+          checkMove: runtime.checkMove,
           preview: { revision: 0 },
           checkSwap: runtime.checkSwap,
           swap: runtime.swap,
@@ -2359,7 +2388,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           regions: () => undefined,
           directDetail: () => 'full',
           previewsReady: () => true,
-          allow: runtime.allow,
+          checkMove: runtime.checkMove,
           preview: { revision: 0 },
           checkSwap: runtime.checkSwap,
           swap: runtime.swap,

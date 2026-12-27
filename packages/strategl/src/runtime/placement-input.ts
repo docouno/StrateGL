@@ -668,13 +668,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.x = press.clientX;
       s.y = press.clientY;
     }
-    const allowed = host.allow(nodeId);
+    const blocked = host.checkMove(nodeId);
     if (!canStart()) {
       return 'cancelled';
     }
-    if (!allowed) {
-      // A denied source remains a normal click or camera drag.
-      return 'denied';
+    if (blocked) {
+      // A blocked source remains a normal click or camera drag.
+      return blocked;
     }
     if ((!press && !input.focus()) || !canStart() || !input.canPick() || !canStart()) {
       return 'unavailable';
@@ -796,16 +796,17 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
       }
       s.phase = 'drag';
-      if (!host.allow(s.nodeId)) {
+      const blocked = host.checkMove(s.nodeId);
+      if (blocked) {
         if (current(s)) {
           s.intent = Object.freeze({
             nodeId: s.nodeId,
             from: s.from,
             target: null,
-            reason: 'denied',
+            reason: blocked,
             swap: null,
           });
-          finish(s, 'denied');
+          finish(s, blocked);
         }
         return;
       }
@@ -951,9 +952,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!stillStep()) {
         return;
       }
-      if (!initial.swap && !host.allow(s.nodeId)) {
+      const blocked = initial.swap ? undefined : host.checkMove(s.nodeId);
+      if (blocked) {
         if (current(s)) {
-          finish(s, 'denied');
+          finish(s, blocked);
         }
         return;
       }

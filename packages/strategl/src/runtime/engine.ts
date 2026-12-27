@@ -3283,7 +3283,7 @@ export function installEngine(
               }
               return true;
             },
-            allow: placement.allow,
+            checkMove: placement.checkMove,
             preview: placementPreview,
             checkSwap: placement.checkSwap,
             swap: placement.swap,
