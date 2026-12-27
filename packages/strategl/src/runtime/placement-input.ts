@@ -13,7 +13,7 @@ import { SLOT_PITCH } from '../layout/summary-partition.js';
 import { placementRegion } from '../layout/summary.js';
 import { cellPitch, unprojectView, type CameraView } from '../viewport/camera.js';
 import type { ScreenPoint } from '../viewport/geometry.js';
-import type { PointerAction, PointerMotion } from '../viewport/navigation.js';
+import type { PointerAction, PointerMotion, ReleaseHoverMode } from '../viewport/navigation.js';
 import type { AssemblyDetail } from '../world/types.js';
 import type { PlacementCommands, PlacementPreview } from './placement.js';
 import {
@@ -82,7 +82,7 @@ interface PlacementInput {
   guardMotion(
     this: void,
     handle: PointerMotion,
-    remember?: (event: PointerEvent) => boolean,
+    remember?: (event: PointerEvent) => ReleaseHoverMode,
   ): PointerMotion;
   readonly active: boolean;
   readonly token: number;
@@ -552,7 +552,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       swap: next.swap ?? null,
       reason: next.reason,
     });
-    s.intentPair = Boolean(next.swap || next.pair);
+    s.intentPair = Boolean(next.swap || next.pair || (s.resynced && s.intentPair));
     s.shown = undefined;
     preview.revision++;
     host.invalidate();
@@ -802,14 +802,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   }
 
   // A new hit at the same pointer position can come from the host moving
-  // its surface. Never turn a displayed pair into a free move this way.
+  // its surface. Never turn a displayed or refused pair into a free move this way.
   function stationaryPair(s: Gesture, x: number, y: number) {
-    return s.x === x &&
-      s.y === y &&
-      (s.shown?.swap ||
-        s.shown?.reason === 'denied' ||
-        (s.shown && s.shown === s.intent && s.intentPair))
-      ? s.shown
+    if (s.x !== x || s.y !== y) {
+      return undefined;
+    }
+    if (s.shown?.swap || s.shown?.reason === 'denied') {
+      return s.shown;
+    }
+    return s.intent &&
+      s.intentPair &&
+      (s.evaluated === s.intent || s.resynced || s.intent.reason === 'denied')
+      ? s.intent
       : undefined;
   }
 
@@ -873,7 +877,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!stillStep()) {
       return;
     }
+    const samePoint = s.x === x && s.y === y;
     const stationary = stationaryPair(s, x, y);
+    const pendingPair = !stationary && samePoint && Boolean(s.intentPair);
     s.x = x;
     s.y = y;
     s.resynced = false;
@@ -888,6 +894,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (
       (s.choice && !matches(s.choice, next)) ||
       (stationary && !matches(stationary, next)) ||
+      (pendingPair && !next.reason && !next.swap) ||
       (initial && !sameDestination(initial, next))
     ) {
       finish(s, 'cancelled');
@@ -999,8 +1006,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!stillStep()) {
         return;
       }
+      const samePoint = s.x === event.clientX && s.y === event.clientY;
       const stationary = stationaryPair(s, event.clientX, event.clientY);
-      if (stationary && !matches(stationary, initial)) {
+      if (
+        (stationary && !matches(stationary, initial)) ||
+        (!stationary && samePoint && s.intentPair && !initial.reason && !initial.swap)
+      ) {
         finish(s, 'cancelled');
         return;
       }
@@ -1008,6 +1019,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       // has returned. A free or blocked slot still checks just the source.
       s.x = event.clientX;
       s.y = event.clientY;
+      s.resynced = false;
       const proposed = propose(s, initial, pressed, stillStep);
       if (!stillStep()) {
         return;
@@ -1157,14 +1169,20 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           // coalesced reads can deliver a newer hover or end the gesture.
           if (
             event.pointerType === 'mouse' &&
-            (event.pointerId === s.pointer || (nested && s.phase === 'armed')) &&
-            (!remember || remember(event))
+            (event.pointerId === s.pointer || (nested && s.phase === 'armed'))
           ) {
-            const step = s.step;
-            s.moved = true;
-            input.remember(event.clientX, event.clientY, event);
-            if (!currentStep(s, step)) {
-              return;
+            const mode = remember ? remember(event) : 'remember';
+            if (mode !== 'skip') {
+              const step = s.step;
+              s.moved = true;
+              if (mode === 'position') {
+                input.remember(event.clientX, event.clientY, undefined, true);
+              } else {
+                input.remember(event.clientX, event.clientY, event);
+              }
+              if (!currentStep(s, step)) {
+                return;
+              }
             }
           }
           if (nested) {

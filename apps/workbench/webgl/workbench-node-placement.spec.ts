@@ -1582,7 +1582,41 @@ test('rejects a stale undo independently and preserves the record until an expli
       transaction: null,
     }),
   );
-  for (const text of [wrongBase, '{invalid', ...fixed, ...automatic]) {
+  const undoOfFixed = (
+    [
+      ['Gate', 3, 13],
+      ['Pier', 7, 13],
+    ] as const
+  ).map(([nodeId, localU, localV]) =>
+    JSON.stringify({
+      state: {
+        ...pair.state,
+        automaticSlots: [],
+        undoOf: [
+          {
+            nodeId: 'A',
+            from: {
+              slot: { explicitContainerId: 'Harbor', localU, localV },
+              pinned: false,
+            },
+          },
+          {
+            nodeId,
+            from: {
+              slot: {
+                explicitContainerId: 'Harbor',
+                localU: pair.state.patch.nodePins[0]!.localU,
+                localV: pair.state.patch.nodePins[0]!.localV,
+              },
+              pinned: false,
+            },
+          },
+        ],
+      },
+      transaction: null,
+    }),
+  );
+  for (const text of [wrongBase, '{invalid', ...fixed, ...automatic, ...undoOfFixed]) {
     await page.evaluate(
       ({ key, text }) => {
         localStorage.setItem(key, text);

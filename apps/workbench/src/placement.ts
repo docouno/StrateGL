@@ -64,7 +64,7 @@ function readPair(text: string | null): SavedPlacement | null {
   }
   const pair = value as SavedPlacement;
   if (
-    [pair.state.patch.nodePins, pair.state.automaticSlots].some((rows) =>
+    [pair.state.patch.nodePins, pair.state.automaticSlots, pair.state.undoOf ?? []].some((rows) =>
       rows.some(({ nodeId }) => !movable(nodeId)),
     )
   ) {

@@ -48,7 +48,10 @@ export interface PointerAction {
 export type PointerMotion = (event: PointerEvent) => void;
 
 interface PointerNavigation<Press> {
-  guardMotion(handle: PointerMotion, remember?: (event: PointerEvent) => boolean): PointerMotion;
+  guardMotion(
+    handle: PointerMotion,
+    remember?: (event: PointerEvent) => ReleaseHoverMode,
+  ): PointerMotion;
   /** Shared with host hover commands, pointer exits and scene resets. */
   readonly hoverRevision: number;
   readonly hoverToken: number;
@@ -318,7 +321,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   // visited by this move. Never turn that unfinished trip into a tap.
   function guardMotion(
     handle: PointerMotion,
-    remember?: (event: PointerEvent) => boolean,
+    remember?: (event: PointerEvent) => ReleaseHoverMode,
   ): PointerMotion {
     if (!pointer) {
       return handle;
@@ -365,7 +368,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       'pointermove',
       guardMotion(verify, (event) => {
         const prior = cancelHover?.get(event);
-        return !prior || prior.hoverRevision === pointer?.hoverRevision;
+        return !prior || prior.hoverRevision === pointer?.hoverRevision ? 'remember' : 'skip';
       }),
       watch,
     );
@@ -1142,11 +1145,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     'pointermove',
     guardMotion(move, (event) => {
       const prior = cancelHover?.get(event);
-      return (
-        !prior ||
-        (prior.contact === contacts[contactIndex(event.pointerId)] &&
-          prior.hoverRevision === pointer?.hoverRevision)
-      );
+      if (!prior) {
+        return 'remember';
+      }
+      if (prior.contact !== contacts[contactIndex(event.pointerId)]) {
+        return 'skip';
+      }
+      if (prior.hoverRevision === pointer?.hoverRevision) {
+        return 'remember';
+      }
+      return prior.contact.pendingMove === event &&
+        !event.defaultPrevented &&
+        acceptsSurfacePointer(event, view)
+        ? 'position'
+        : 'skip';
     }),
     options,
   );
