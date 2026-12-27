@@ -49,6 +49,7 @@ function mountInput(
     canMove: undefined as ((id: string) => boolean) | undefined,
     onView: undefined as (() => void) | undefined,
     onSample: undefined as (() => void) | undefined,
+    isExposed: undefined as ((x: number, y: number) => boolean) | undefined,
     canPick: () => true,
     focus: () => true,
     onPreview: (p: PlacementPreview | null) => {
@@ -144,7 +145,11 @@ function mountInput(
       canPick: () => host.canPick(),
       shapeRevision: () => 1,
       exposed: (view, x, y) =>
-        x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
+        x >= 0 &&
+        y >= 0 &&
+        x < view.widthCss &&
+        y < view.heightCss &&
+        (host.isExposed?.(x, y) ?? true)
           ? { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, marginX: 1 / 16, marginY: 1 / 16 }
           : null,
       sample: pick,
@@ -3867,6 +3872,39 @@ it('reuses the active swap pair on coalesced samples inside the same target', ()
   drag.release(330, 210, true, drag.captureRelease());
   expect(editor.revision).toBe(0);
   expect(input.active).toBe(false);
+
+  // A denied choice also reuses the cached physical swap across coalesced samples
+  // while keeping the public preview free of swap steps.
+  const denied = exchangeInput(() => false);
+  expect(denied.editor.begin('n0')).toEqual({ ok: true });
+  denied.input.hover(330, 210, true);
+  expect(denied.frame()).toBe(10);
+  const choice = denied.press(330, 210)!;
+  expect(denied.events.at(-1)).toMatchObject({ reason: 'denied', swap: null });
+  const deniedSpy = vi.spyOn(denied.scene.placement!, 'exchange');
+  choice.move(330, 210, false, samples);
+  expect(deniedSpy).not.toHaveBeenCalled();
+  choice.release(330, 210, false, choice.captureRelease());
+  expect(denied.editor.revision).toBe(0);
+  expect(denied.input.active).toBe(false);
+});
+
+it('rejects a swap when the pointer pixel itself is occluded in the drawing buffer', () => {
+  const { press, editor, input, frame, events, host } = exchangeInput();
+  let hidePointerPixel = false;
+  host.isExposed = (x, y) =>
+    !(hidePointerPixel && Math.abs(x - 330) < 0.5 && Math.abs(y - 210) < 0.5);
+  const drag = press(210, 210)!;
+  drag.move(330, 210, true);
+  expect(frame()).toBe(16);
+  // Hide only the exact pointer pixel while leaving the rest of n1 exposed.
+  hidePointerPixel = true;
+  expect(frame()).toBe(0);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
+  expect(events.at(-1)).toBeNull();
+  drag.release(330, 210, true, drag.captureRelease());
+  expect(editor.revision).toBe(0);
+  expect(input.active).toBe(false);
 });
 
 it('finishes an invalidated gesture synchronously on release before flush', () => {
@@ -3900,10 +3938,19 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     landmarks: [],
     edges: [],
   });
+  const previews: (PlacementPreview | null)[] = [];
+  let canSwapCalls = 0;
+  let onCanSwap: (() => void) | undefined;
   const scene = prepareScene(packScene(layout), world, 'capture-throw-and-child-cover', {
     placement: {
       baseKey: 'capture-throw-and-child-cover',
       canMove: () => true,
+      canSwap: () => {
+        canSwapCalls++;
+        onCanSwap?.();
+        return true;
+      },
+      onPreview: (value) => previews.push(value),
     },
   });
   const camera = createViewportCamera({
@@ -4033,6 +4080,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     },
   });
   runtime.install();
+  const invalidate = vi.fn();
   const runtimeInput = attachRuntimeInput(
     surface as unknown as HTMLElement,
     camera,
@@ -4049,7 +4097,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         checkSwap: runtime.checkSwap,
         swap: runtime.swap,
         move: runtime.move,
-        invalidate: vi.fn(),
+        invalidate,
       },
       size: () => ({ width: 600, height: 600 }),
       scale: () => ({ x: 1, y: 1 }),
@@ -4102,10 +4150,14 @@ it('interrupts active edits when capture release throws and rejects child DOM co
 
   try {
     const p0 = pt('n0');
-    // Opaque child div inside surface blocks placement start even though it is not a control.
-    doc.hitTarget = childCover;
-    dispatch('pointerdown', p0.x, p0.y, 1);
-    expect(runtimeInput.placement.active).toBe(false);
+    const p1 = pt('n1');
+    // Opaque child div inside surface AND clipped canvas exposing surface itself
+    // must both block placement start even though neither is a control.
+    for (const target of [childCover, surface]) {
+      doc.hitTarget = target;
+      dispatch('pointerdown', p0.x, p0.y, 1);
+      expect(runtimeInput.placement.active).toBe(false);
+    }
 
     // Canvas target is accepted, and a throwing releasePointerCapture still cancels the edit.
     doc.hitTarget = canvas;
@@ -4127,6 +4179,69 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       expect(runtimeInput.placement.active, mode).toBe(false);
       Reflect.deleteProperty(surface, 'releasePointerCapture');
     }
+
+    // editor.cancel() with a throwing releasePointerCapture still invalidates and delivers onPreview(null).
+    dispatch('pointerdown', p0.x, p0.y, 20);
+    dispatch('pointermove', p1.x, p1.y, 20);
+    expect(previews.at(-1)?.swap).not.toBeNull();
+    const invBefore = invalidate.mock.calls.length;
+    const cancelError = new Error('release-editor-cancel');
+    surface.releasePointerCapture = () => {
+      throw cancelError;
+    };
+    expect(() => runtime.editor!.cancel()).toThrow(cancelError);
+    Reflect.deleteProperty(surface, 'releasePointerCapture');
+    expect(runtimeInput.placement.active).toBe(false);
+    expect(invalidate.mock.calls.length).toBeGreaterThan(invBefore);
+    expect(previews.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
+    expect(previews.at(-1)).toBeNull();
+
+    // pointercancel where releasePointerCapture calls editor.cancel() alone still clears hover.
+    controller.setHover('n1', 'programmatic');
+    dispatch('pointerdown', p0.x, p0.y, 21);
+    surface.releasePointerCapture = () => {
+      runtime.editor!.cancel();
+    };
+    dispatch('pointercancel', p0.x, p0.y, 21);
+    Reflect.deleteProperty(surface, 'releasePointerCapture');
+    expect(controller.hoveredId).toBeNull();
+
+    // Host setHover inside canSwap during choice pointerdown must not be overwritten by input.remember.
+    expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+    onCanSwap = () => controller.setHover('n0', 'programmatic');
+    canSwapCalls = 0;
+    dispatch('pointerdown', p1.x, p1.y, 22);
+    onCanSwap = undefined;
+    expect(canSwapCalls).toBeGreaterThan(0);
+    expect(controller.hoveredId).toBe('n0');
+    expect(runtimeInput.hoverPending).toBe(false);
+    dispatch('pointercancel', p1.x, p1.y, 22);
+
+    // Adding a second contact inside getCoalescedEvents during read-only pan must not single-pan.
+    const panBefore = camera.centerU;
+    dispatch('pointerdown', 20, 20, 30);
+    const panMove = Object.assign(new Event('pointermove', { cancelable: true }), {
+      pointerId: 30,
+      pointerType: 'touch',
+      isPrimary: true,
+      button: 0,
+      buttons: 1,
+      clientX: 80,
+      clientY: 20,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      composedPath: () => [canvas, surface],
+      getCoalescedEvents: () => {
+        dispatch('pointerdown', 120, 20, 31);
+        return [];
+      },
+    });
+    surface.dispatchEvent(panMove);
+    expect(camera.centerU).toBe(panBefore);
+    dispatch('pointercancel', 80, 20, 30);
+    dispatch('pointercancel', 120, 20, 31);
   } finally {
     runtimeInput.dispose();
   }

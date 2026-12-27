@@ -140,7 +140,8 @@ export function attachRuntimeInput(
       }
       node = inner;
     }
-    if (!node || (node !== surface && node !== options.canvas)) {
+    const owner = options.canvas ?? surface;
+    if (!node || node !== owner) {
       return false;
     }
     elements.length = 0;
@@ -307,7 +308,7 @@ export function attachRuntimeInput(
     return accepted;
   }
 
-  function remember(x: number, y: number, event?: PointerEvent): number {
+  function remember(x: number, y: number, event?: PointerEvent, silent = false): number {
     // The pending-capture check and the surface can see the same move.
     // A host hover set between them already owns this sample.
     if (event) {
@@ -324,6 +325,13 @@ export function attachRuntimeInput(
     if (index?.view === null && !isResident(index.snapshot)) {
       return hoverSample;
     }
+    if (silent) {
+      if (pointerKnown) {
+        pointerX = x;
+        pointerY = y;
+      }
+      return hoverSample;
+    }
     hoverSample++;
     pointerKnown = true;
     pointerX = x;
@@ -337,6 +345,8 @@ export function attachRuntimeInput(
   }
 
   function startTap(event: PointerEvent, expectedToken?: number): Press | null {
+    const hoverRevision = hover.revision;
+    const sample = hoverSample;
     const { x, y } = local;
     if (
       !options.canResolve() ||
@@ -359,7 +369,13 @@ export function attachRuntimeInput(
       return null;
     }
     const id = targetId(hit);
-    const action = placement.press(event, hit, x, y);
+    const action = placement.press(
+      event,
+      hit,
+      x,
+      y,
+      () => hover.revision === hoverRevision && hoverSample === sample,
+    );
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
     return {

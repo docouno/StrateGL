@@ -66,7 +66,7 @@ interface SurfaceInput {
     detail?: AssemblyDetail,
   ): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
-  remember(x: number, y: number, event?: PointerEvent): number;
+  remember(x: number, y: number, event?: PointerEvent, silent?: boolean): number;
   preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
@@ -83,7 +83,13 @@ interface PlacementInput {
   readonly active: boolean;
   readonly token: number;
   begin(nodeId: string): PlacementReason | null;
-  press(event: MousePress, hit: PickResult, x: number, y: number): PointerAction | undefined;
+  press(
+    event: MousePress,
+    hit: PickResult,
+    x: number,
+    y: number,
+    keepHover?: () => boolean,
+  ): PointerAction | undefined;
   cancel(this: void): boolean;
   detach(): Notice;
   release(renderer: MarkerBackend): void;
@@ -130,6 +136,7 @@ interface Gesture {
   moved?: boolean;
   resynced?: boolean;
   choice?: Destination;
+  choiceSwap?: PlacementPreview['swap'] | undefined;
   intent?: PlacementPreview;
   reported?: PlacementPreview;
   shown: PlacementPreview | undefined;
@@ -318,6 +325,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return (
       over?.hit.kind === 'node' &&
       over.hit.id === pair[1].nodeId &&
+      input.exposed(s.camera, over.x, over.y, candidate, over.rect) !== null &&
+      stillCurrent() &&
       participantVisible(
         input,
         s,
@@ -389,7 +398,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             ? s.intent.swap
             : s.shown?.swap?.[1].nodeId === hit.id
               ? s.shown.swap
-              : model.exchange(nodeId, hit.id);
+              : s.choiceSwap?.[1].nodeId === hit.id
+                ? s.choiceSwap
+                : model.exchange(nodeId, hit.id);
         if (typeof swap === 'string') {
           return { target, reason: swap };
         }
@@ -491,7 +502,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       input.preview(() => notify(next));
     } catch (error) {
       if (gesture === s) {
-        const cleanup = detach();
+        let cleanup: Notice;
+        try {
+          cleanup = detach();
+        } catch {
+          // detach already invalidated and delivered cleanup; keep the primary callback error.
+        }
         host.invalidate();
         try {
           cleanup?.();
@@ -540,44 +556,57 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     gesture = prepared = invalid = undefined;
     preparedIntent = undefined;
     const token = s.intent ? ++preview.revision : preview.revision;
-    if (s.pointer !== undefined) {
-      input.abandon(s.pointer);
-    }
     const notify = s.scene.placementOptions!.onPreview;
-    if (!s.intent || !notify) {
-      return;
-    }
     const final =
-      reason && reason !== s.reported?.reason
+      s.intent && notify && reason && reason !== s.reported?.reason
         ? Object.freeze({ ...s.intent, reason, swap: null })
         : undefined;
-    return () => {
-      if (token !== preview.revision) {
-        return;
-      }
-      let failed = false;
-      let primary: unknown;
-      try {
-        if (final) {
-          input.preview(() => notify(final));
-        }
-      } catch (error) {
-        failed = true;
-        primary = error;
-      }
-      if (token === preview.revision) {
-        try {
-          input.preview(() => notify(null));
-        } catch (error) {
-          if (!failed) {
-            throw error;
+    const deliver: Notice =
+      s.intent && notify
+        ? () => {
+            if (token !== preview.revision) {
+              return;
+            }
+            let failed = false;
+            let primary: unknown;
+            try {
+              if (final) {
+                input.preview(() => notify(final));
+              }
+            } catch (error) {
+              failed = true;
+              primary = error;
+            }
+            if (token === preview.revision) {
+              try {
+                input.preview(() => notify(null));
+              } catch (error) {
+                if (!failed) {
+                  throw error;
+                }
+              }
+            }
+            if (failed) {
+              throw primary;
+            }
           }
+        : undefined;
+    if (s.pointer !== undefined) {
+      try {
+        input.abandon(s.pointer);
+      } catch (error) {
+        if (s.intent || s.moved) {
+          host.invalidate();
         }
+        try {
+          deliver?.();
+        } catch {
+          // Preserve the primary failure from capture release.
+        }
+        throw error;
       }
-      if (failed) {
-        throw primary;
-      }
-    };
+    }
+    return deliver;
   }
 
   function finish(s: Gesture, reason: PlacementReason): void {
@@ -913,6 +942,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     hit: PickResult,
     x: number,
     y: number,
+    keepHover: () => boolean = () => true,
   ): PointerAction | undefined {
     if (event.pointerType !== 'mouse' || !event.isPrimary || event.shiftKey) {
       if (gesture) {
@@ -961,7 +991,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!stillStep()) {
         return;
       }
-      input.remember(event.clientX, event.clientY);
+      if (keepHover()) {
+        input.remember(event.clientX, event.clientY);
+      }
       const over = sample(s, event.clientX, event.clientY);
       if (!stillStep()) {
         return;
@@ -979,6 +1011,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return;
       }
       s.choice = s.intent!;
+      s.choiceSwap = initial.swap;
     } else {
       if (hit.kind !== 'node' || !host.scene()?.placement) {
         return;
@@ -1009,15 +1042,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         return current(s);
       },
-      captureRelease(unclassified = false) {
+      captureRelease() {
         return {
           token: s.token,
           step: s.step,
           revision: preview.revision,
-          shown: !unclassified && moving !== s && !!s.intent?.swap && s.shown === s.intent,
+          shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
         };
       },
-      release(x, y, dragging, admission, rememberHover = true, unclassified = false) {
+      release(x, y, dragging, admission, hoverMode = 'remember', unclassified = false) {
         if (gesture !== s || s.phase === 'released') {
           return undefined;
         }
@@ -1044,7 +1077,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return undefined;
         }
         s.moved = true;
-        const remembered = rememberHover ? input.remember(x, y) : undefined;
+        let remembered: number | undefined;
+        if (hoverMode === 'remember') {
+          remembered = input.remember(x, y);
+        } else if (hoverMode === 'position') {
+          input.remember(x, y, undefined, true);
+        }
         let sampled: ReturnType<typeof travel>;
         try {
           sampled = travel(s, x, y, dragging, true);
@@ -1060,7 +1098,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         if (
           s.intent!.swap &&
-          (!admission?.shown ||
+          (unclassified ||
+            !admission?.shown ||
             before !== s.intent ||
             admission.revision !== preview.revision ||
             s.shown !== before)

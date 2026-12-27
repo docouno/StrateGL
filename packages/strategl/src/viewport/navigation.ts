@@ -28,17 +28,19 @@ interface ReleaseSnapshot {
 
 /** A surface action may claim the whole contact or just its drag.
  * The tap can expire over a different face before travel reaches the threshold. */
+export type ReleaseHoverMode = 'remember' | 'position' | 'skip';
+
 export interface PointerAction {
   readonly blocksTap: boolean;
   move(x: number, y: number, dragging: boolean, samples?: readonly PointerEvent[]): void;
   missMove(): boolean;
-  captureRelease(unclassified?: boolean): ReleaseSnapshot;
+  captureRelease(): ReleaseSnapshot;
   release(
     x: number,
     y: number,
     dragging: boolean,
     admission?: ReleaseSnapshot,
-    rememberHover?: boolean,
+    hoverMode?: ReleaseHoverMode,
     unclassified?: boolean,
   ): number | undefined;
 }
@@ -127,7 +129,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let startingId: number | undefined;
   let secondaryDown: WeakSet<PointerEvent> | undefined;
   let armedDown: WeakMap<PointerEvent, number> | undefined;
-  let releases: WeakMap<PointerEvent, { contact: Contact; admission: ReleaseSnapshot }> | undefined;
+  let releases:
+    | WeakMap<
+        PointerEvent,
+        {
+          contact: Contact;
+          admission: ReleaseSnapshot;
+          hoverRevision: number;
+          hoverSample: number;
+        }
+      >
+    | undefined;
+  let cancelHover:
+    WeakMap<PointerEvent, { hoverRevision: number; hoverSample: number }> | undefined;
   let press: Press | null = null;
   let checkingTravel: Press | null = null;
   let pinch: Pinch | null = null;
@@ -317,12 +331,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     function verify(event: PointerEvent): void {
       if (event.pointerId !== id) {
         return;
-      }
-      if (event.type === 'pointermove') {
-        const contact = contacts[contactIndex(id)];
-        if (contact && contact.pendingMove === undefined) {
-          contact.pendingMove = event;
-        }
       }
       if (!surface.hasPointerCapture(id)) {
         cancel(event);
@@ -569,7 +577,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       sy = scaleY;
     if (contacts.length === 1) {
       const samples = !dragging || c.action ? event.getCoalescedEvents?.() : undefined;
-      if (contacts[0] !== c) {
+      if (contacts.length !== 1 || contacts[0] !== c) {
         return;
       }
       const movedNested = c.x !== event.clientX || c.y !== event.clientY;
@@ -695,12 +703,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function up(event: PointerEvent): void {
-    const intent = pointer?.hoverRevision;
-    let sample = pointer?.hoverSample;
     const captured = releases?.get(event);
     if (captured) {
       releases!.delete(event);
     }
+    const intent = captured ? captured.hoverRevision : pointer?.hoverRevision;
+    let sample = captured ? captured.hoverSample : pointer?.hoverSample;
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index < 0) {
@@ -710,7 +718,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     const contact = contacts[index]!;
-    const unclassified = contact.pendingMove !== undefined;
+    let unclassified = contact.pendingMove !== undefined;
     if (captured) {
       if (captured.contact !== contact) {
         return;
@@ -738,6 +746,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const blocked = (press !== null || !!contact.action) && !acceptsSurfacePointer(event, view);
     const accepted =
       usablePoint && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey;
+    unclassified ||= contact.pendingMove !== undefined;
     const tap =
       press !== null &&
       press !== checkingTravel &&
@@ -745,9 +754,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       !crossed &&
       accepted &&
       !blocked &&
-      pointer!.checkTap(press, x, y, rect)
+      pointer!.checkTap(press, x, y, rect) &&
+      contact.pendingMove === undefined
         ? press
         : null;
+    unclassified ||= contact.pendingMove !== undefined;
     const live = contacts.indexOf(contact);
     if (live < 0) {
       return;
@@ -770,6 +781,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       throw error;
     }
+    unclassified ||= contact.pendingMove !== undefined;
     if (disposed || owner !== pointer?.gestureToken) {
       return;
     }
@@ -790,12 +802,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         pointer!.interrupt();
       } else {
+        const hoverMode: ReleaseHoverMode = currentHover(intent, sample)
+          ? 'remember'
+          : pointer?.hoverSample === sample
+            ? 'position'
+            : 'skip';
         const releasedSample = contact.action.release(
           x,
           y,
           travel,
           captured?.admission,
-          currentHover(intent, sample),
+          hoverMode,
           unclassified,
         );
         if (releasedSample !== undefined) {
@@ -862,17 +879,27 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function cancel(event: PointerEvent): void {
+    const prior = cancelHover?.get(event);
+    if (prior) {
+      cancelHover!.delete(event);
+    }
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index >= 0) {
       const action = contacts[index]!.action;
       const owner = pointer?.gestureToken;
-      const intent = pointer?.hoverRevision;
-      const sample = pointer?.hoverSample;
+      const intent = prior ? prior.hoverRevision : pointer?.hoverRevision;
+      const sample = prior ? prior.hoverSample : pointer?.hoverSample;
       runBoth(
         () => end(index),
         () => {
-          if (disposed || owner !== pointer?.gestureToken) {
+          if (disposed) {
+            return;
+          }
+          if (owner !== pointer?.gestureToken) {
+            if (!pointer?.active && contacts[0] === undefined && currentHover(intent, sample)) {
+              pointer?.clearHover();
+            }
             return;
           }
           if (action) {
@@ -1045,6 +1072,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       options,
     );
     surface.addEventListener('keyup', pointer.keys.release, { ...options, capture: true });
+    // Track any capture-phase move on an active edit contact so a parent
+    // listener cannot swallow an off-target trip before it reaches surface.
+    view.addEventListener(
+      'pointermove',
+      (event) => {
+        const contact = contacts[contactIndex(event.pointerId)];
+        if (contact?.action && contact.pendingMove === undefined) {
+          contact.pendingMove = event;
+        }
+      },
+      { ...options, capture: true, passive: true },
+    );
     // Record a negative result too. Even the pending-capture check can run
     // host code and submit a new frame before the surface receives this up.
     view.addEventListener(
@@ -1053,8 +1092,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const contact = contacts[contactIndex(event.pointerId)];
         if (contact?.action && !contact.releasing) {
           contact.releasing = true;
-          const admission = contact.action.captureRelease(contact.pendingMove !== undefined);
-          (releases ??= new WeakMap()).set(event, { contact, admission });
+          const admission = contact.action.captureRelease();
+          (releases ??= new WeakMap()).set(event, {
+            contact,
+            admission,
+            hoverRevision: pointer.hoverRevision,
+            hoverSample: pointer.hoverSample,
+          });
+        }
+      },
+      { ...options, capture: true, passive: true },
+    );
+    view.addEventListener(
+      'pointercancel',
+      (event) => {
+        const contact = contacts[contactIndex(event.pointerId)];
+        if (contact?.action) {
+          (cancelHover ??= new WeakMap()).set(event, {
+            hoverRevision: pointer.hoverRevision,
+            hoverSample: pointer.hoverSample,
+          });
         }
       },
       { ...options, capture: true, passive: true },
