@@ -512,7 +512,13 @@ export function attachRuntimeInput(
     return isCurrentPointer(sample) && hoverToken === hover.revision - generation;
   }
 
-  function exitHover(notifyPlacement: boolean, hoverToken: number, sample: number): void {
+  function exitHover(
+    notifyPlacement: boolean,
+    hoverToken: number,
+    sample: number,
+    x: number,
+    y: number,
+  ): void {
     if (isCurrentHoverIntent(hoverToken, sample)) {
       hover.pending = true;
     }
@@ -520,7 +526,7 @@ export function attachRuntimeInput(
     let primary: unknown;
     if (notifyPlacement) {
       try {
-        placement.hover(0, 0, false);
+        placement.hover(x, y, false);
       } catch (error) {
         failed = true;
         primary = error;
@@ -650,7 +656,7 @@ export function attachRuntimeInput(
     }
     const active = gesture !== 0 && gesture === placement.token;
     if (!accepted) {
-      exitHover(active, hoverToken, sample);
+      exitHover(active, hoverToken, sample, event ? x : NaN, event ? y : NaN);
       return;
     }
     const afterView = hover.revision;

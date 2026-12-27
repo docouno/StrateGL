@@ -141,6 +141,7 @@ interface Gesture {
   y?: number | undefined;
   moved?: boolean;
   resynced?: boolean;
+  exited?: boolean;
   choice?: Destination;
   choiceSwap?: PlacementPreview['swap'] | undefined;
   intent?: PlacementPreview;
@@ -530,14 +531,17 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return true;
   }
 
-  function show(s: Gesture, next: Destination, over?: SurfaceSample | null): boolean {
+  function show(
+    s: Gesture,
+    next: Destination,
+    over?: SurfaceSample | null,
+    keepPair = Boolean(s.resynced),
+  ): boolean {
     if (!current(s)) {
       return false;
     }
     if (sameDestination(s.intent, next)) {
-      if (next.swap || next.pair) {
-        s.intentPair = true;
-      }
+      s.intentPair = Boolean(next.swap || next.pair || (keepPair && s.intentPair));
       // Captured moves bypass normal hover handling. Different objects can
       // produce the same refusal and thus no new preview to draw.
       if (over !== undefined && s.phase !== 'armed' && input.needsHover(over?.hit ?? null)) {
@@ -552,7 +556,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       swap: next.swap ?? null,
       reason: next.reason,
     });
-    s.intentPair = Boolean(next.swap || next.pair || (s.resynced && s.intentPair));
+    s.intentPair = Boolean(next.swap || next.pair || (keepPair && s.intentPair));
     s.shown = undefined;
     preview.revision++;
     host.invalidate();
@@ -802,7 +806,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   }
 
   // A new hit at the same pointer position can come from the host moving
-  // its surface. Never turn a displayed or refused pair into a free move this way.
+  // its surface. Never replace a displayed or refused pair without pointer
+  // travel, except when an unrendered unavailable frame becomes ready on the same pair.
   function stationaryPair(s: Gesture, x: number, y: number) {
     if (s.x !== x || s.y !== y) {
       return undefined;
@@ -810,11 +815,20 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (s.shown?.swap || s.shown?.reason === 'denied') {
       return s.shown;
     }
-    return s.intent &&
-      s.intentPair &&
-      (s.evaluated === s.intent || s.resynced || s.intent.reason === 'denied')
-      ? s.intent
-      : undefined;
+    return s.intent && s.intentPair ? s.intent : undefined;
+  }
+
+  function readyRecovery(
+    stationary: PlacementPreview,
+    next: Destination,
+    unrendered: boolean,
+  ): boolean {
+    return Boolean(
+      unrendered &&
+      stationary.reason === 'unavailable' &&
+      next.swap &&
+      (!stationary.target || (next.target && sameSlot(stationary.target, next.target))),
+    );
   }
 
   function travel(
@@ -879,10 +893,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const samePoint = s.x === x && s.y === y;
     const stationary = stationaryPair(s, x, y);
-    const pendingPair = !stationary && samePoint && Boolean(s.intentPair);
+    const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
     s.x = x;
     s.y = y;
     s.resynced = false;
+    s.exited = false;
     const over = sample(s, x, y);
     if (!stillStep()) {
       return;
@@ -893,8 +908,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     if (
       (s.choice && !matches(s.choice, next)) ||
-      (stationary && !matches(stationary, next)) ||
-      (pendingPair && !next.reason && !next.swap) ||
+      (stationary && !matches(stationary, next) && !readyRecovery(stationary, next, unrendered)) ||
       (initial && !sameDestination(initial, next))
     ) {
       finish(s, 'cancelled');
@@ -919,7 +933,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!stillStep()) {
       return;
     }
-    const notified = show(s, proposed, over);
+    const notified = show(s, proposed, over, samePoint);
     return stillStep() ? { over, notified, step } : undefined;
   }
 
@@ -1008,9 +1022,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       const samePoint = s.x === event.clientX && s.y === event.clientY;
       const stationary = stationaryPair(s, event.clientX, event.clientY);
+      const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
       if (
-        (stationary && !matches(stationary, initial)) ||
-        (!stationary && samePoint && s.intentPair && !initial.reason && !initial.swap)
+        stationary &&
+        !matches(stationary, initial) &&
+        !readyRecovery(stationary, initial, unrendered)
       ) {
         finish(s, 'cancelled');
         return;
@@ -1020,6 +1036,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.x = event.clientX;
       s.y = event.clientY;
       s.resynced = false;
+      s.exited = false;
       const proposed = propose(s, initial, pressed, stillStep);
       if (!stillStep()) {
         return;
@@ -1049,7 +1066,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, 'cancelled');
         return;
       }
-      show(s, proposed, over);
+      show(s, proposed, over, samePoint);
       if (!stillStep()) {
         return;
       }
@@ -1171,9 +1188,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             event.pointerType === 'mouse' &&
             (event.pointerId === s.pointer || (nested && s.phase === 'armed'))
           ) {
+            const step = s.step;
             const mode = remember ? remember(event) : 'remember';
+            if (!currentStep(s, step)) {
+              return;
+            }
             if (mode !== 'skip') {
-              const step = s.step;
               s.moved = true;
               if (mode === 'position') {
                 input.remember(event.clientX, event.clientY, undefined, true);
@@ -1226,9 +1246,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
         } else {
           s.step++;
-          s.x = s.y = undefined;
+          const samePoint = Boolean(s.intentPair) && s.x === x && s.y === y;
+          if (!samePoint) {
+            s.x = s.y = undefined;
+          }
+          s.exited = samePoint;
           s.resynced = false;
-          show(s, OUTSIDE);
+          show(s, OUTSIDE, undefined, samePoint);
         }
       }
       return undefined;
@@ -1311,7 +1335,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         // without pointer travel. Losing a valid target ends this attempt,
         // while a blocked or outside preview resyncs to what is visible now.
         const intent = s.intent;
-        if (s.phase !== 'released' && s.x !== undefined && s.y !== undefined) {
+        if (s.phase !== 'released' && !s.exited && s.x !== undefined && s.y !== undefined) {
           const step = s.step;
           const over = sample(s, s.x, s.y);
           const hit = locate(s, over, () => currentStep(s, step) && s.intent === intent);

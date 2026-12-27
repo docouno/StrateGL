@@ -1193,6 +1193,18 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
   expect(split.events.at(-1)).toMatchObject({ reason: 'denied' });
   expect(split.frame(Infinity, rightRegion)).toBe(4);
   expect(split.events.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
+  // Moving explicitly to another slot inside the same SUMMARY terminal clears the prior
+  // pair refusal so reopening to FULL resyncs to free slot (17, 3) instead of cancelling.
+  split.input.hover(450, 310, true);
+  expect(split.frame(Infinity, rightRegion)).toBe(4);
+  expect(split.frame()).toBe(4);
+  expect(split.input.active).toBe(true);
+  expect(split.events.at(-1)).toMatchObject({
+    reason: null,
+    swap: null,
+    target: { localU: 17, localV: 3 },
+  });
+  expect(split.frame()).toBe(8);
   expect(split.editor.cancel()).toBe(true);
 
   // Oscillating onPreview coverage (e.g. a panel growing on denial and shrinking on unavailable) cancels in <= 2 frames.
@@ -4236,6 +4248,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       readonly capture?: boolean;
       readonly prevented?: boolean;
       readonly buttons?: number;
+      readonly onPath?: () => void;
     } = {},
   ) => {
     let stopped = false;
@@ -4251,7 +4264,10 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       ctrlKey: false,
       metaKey: false,
       shiftKey: false,
-      composedPath: () => [doc.hitTarget, surface],
+      composedPath: () => {
+        extra.onPath?.();
+        return [doc.hitTarget, surface];
+      },
       stopPropagation() {
         stopped = true;
       },
@@ -4459,23 +4475,115 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     }
 
     // Armed mode with budget < 10 (refused pair evaluated but unshown) must still reject a
-    // stationary click after surface shift onto free slot (1, 3) instead of turning into a move.
+    // stationary click after surface shift onto free slot (1, 3) OR onto a different node n2.
     for (const kind of ['denied', 'unavailable'] as const) {
+      for (const shiftTarget of ['free', 'otherNode'] as const) {
+        const id = shiftId++;
+        allowSwap = kind !== 'denied';
+        hideArrowNear = kind === 'unavailable' ? p0 : undefined;
+        expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+        dispatch('pointermove', p0.x, p0.y, id, { capture: true, buttons: 0 });
+        expect(showFrame(9), `armed-budget9-${kind}-${shiftTarget}`).toBe(0);
+        if (shiftTarget === 'otherNode') {
+          allowSwap = true;
+          hideArrowNear = undefined;
+          surface.getBoundingClientRect = () =>
+            ({
+              left: -120,
+              top: -120,
+              right: 480,
+              bottom: 480,
+              width: 600,
+              height: 600,
+            }) as DOMRect;
+        } else {
+          surface.getBoundingClientRect = () =>
+            ({ left: 0, top: -120, right: 600, bottom: 480, width: 600, height: 600 }) as DOMRect;
+        }
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        expect(runtimeInput.placement.active, `armed-budget9-down-${kind}-${shiftTarget}`).toBe(
+          false,
+        );
+        showFrame();
+        dispatch('pointerup', p0.x, p0.y, id, { capture: true });
+        showFrame();
+        runtimeInput.placement.flush();
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        expect(runtimeInput.placement.active, `armed-budget9-${kind}-${shiftTarget}`).toBe(false);
+        expect(runtime.editor!.revision, `armed-budget9-${kind}-${shiftTarget}`).toBe(0);
+        allowSwap = true;
+        hideArrowNear = undefined;
+      }
+    }
+
+    // Before a pair frame renders, a stationary pointermove after a surface shift onto outside
+    // or another node n2 must cancel immediately rather than wipe intentPair for a later free move.
+    for (const gestureKind of ['drag', 'armed'] as const) {
+      for (const pairKind of ['unavailable', 'swap', 'shiftOtherNode'] as const) {
+        const id = shiftId++;
+        hideArrowNear = pairKind !== 'swap' ? p0 : undefined;
+        if (gestureKind === 'drag') {
+          dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+          dispatch('pointermove', p0.x, p0.y, id, { capture: true });
+        } else {
+          expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+          dispatch('pointermove', p0.x, p0.y, id, { capture: true, buttons: 0 });
+        }
+        if (pairKind === 'shiftOtherNode') {
+          hideArrowNear = undefined;
+          surface.getBoundingClientRect = () =>
+            ({
+              left: -120,
+              top: -120,
+              right: 480,
+              bottom: 480,
+              width: 600,
+              height: 600,
+            }) as DOMRect;
+        } else {
+          surface.getBoundingClientRect = () =>
+            ({ left: 0, top: -60, right: 600, bottom: 540, width: 600, height: 600 }) as DOMRect;
+        }
+        dispatch('pointermove', p0.x, p0.y, id, {
+          capture: true,
+          buttons: gestureKind === 'drag' ? 1 : 0,
+        });
+        expect(runtimeInput.placement.active, `unrendered-${gestureKind}-${pairKind}`).toBe(false);
+        surface.getBoundingClientRect = () =>
+          ({ left: 0, top: -120, right: 600, bottom: 480, width: 600, height: 600 }) as DOMRect;
+        if (gestureKind === 'armed') {
+          dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        }
+        dispatch('pointerup', p0.x, p0.y, id, { capture: true });
+        showFrame();
+        runtimeInput.placement.flush();
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        expect(runtime.editor!.revision, `unrendered-${gestureKind}-${pairKind}`).toBe(0);
+        hideArrowNear = undefined;
+      }
+    }
+
+    // In armed mode, a prevented stationary pointermove over a refused or shown pair must keep
+    // the stationary-shift guard intact so a click at the same point after a shift cannot move.
+    for (const kind of ['denied', 'unavailable', 'swap'] as const) {
       const id = shiftId++;
       allowSwap = kind !== 'denied';
       hideArrowNear = kind === 'unavailable' ? p0 : undefined;
       expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
       dispatch('pointermove', p0.x, p0.y, id, { capture: true, buttons: 0 });
-      expect(showFrame(9), `armed-budget9-${kind}`).toBe(0);
+      expect(showFrame(kind === 'swap' ? Infinity : 9), `armed-prevented-${kind}`).toBe(
+        kind === 'swap' ? 16 : 0,
+      );
       surface.getBoundingClientRect = () =>
         ({ left: 0, top: -120, right: 600, bottom: 480, width: 600, height: 600 }) as DOMRect;
+      dispatch('pointermove', p0.x, p0.y, id, { capture: true, buttons: 0, prevented: true });
       dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
       dispatch('pointerup', p0.x, p0.y, id, { capture: true });
-      showFrame();
+      showFrame(kind === 'swap' ? Infinity : 9);
       runtimeInput.placement.flush();
       Reflect.deleteProperty(surface, 'getBoundingClientRect');
-      expect(runtimeInput.placement.active, `armed-budget9-${kind}`).toBe(false);
-      expect(runtime.editor!.revision, `armed-budget9-${kind}`).toBe(0);
+      expect(runtimeInput.placement.active, `armed-prevented-${kind}`).toBe(false);
+      expect(runtime.editor!.revision, `armed-prevented-${kind}`).toBe(0);
       allowSwap = true;
       hideArrowNear = undefined;
     }
@@ -4655,19 +4763,71 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     }
 
     // An early window-capture setHover during an intact drag from n0 to n1 must preserve
-    // n2 on the unchanged frame while still updating physical pointer coordinates to n1.
-    const setEarlyDragHover = () => {
-      win.removeEventListener('pointermove', setEarlyDragHover);
-      controller.setHover('n2', 'programmatic');
-    };
-    win.addEventListener('pointermove', setEarlyDragHover, { capture: true });
-    dispatch('pointerdown', p0.x, p0.y, 58, { capture: true, trusted: true });
-    dispatch('pointermove', p1.x, p1.y, 58, { capture: true, trusted: true });
-    expect(controller.hoveredId).toBe('n2');
-    expect(runtimeInput.hoverPending).toBe(false);
-    const repicked = runtimeInput.prepareHover(camera, 'full', false);
-    expect(repicked && 'id' in repicked ? repicked.id : null).toBe('n1');
-    expect(runtime.editor!.cancel()).toBe(true);
+    // n2 on the unchanged frame while still updating physical pointer coordinates to n1,
+    // even after a prior stopped move, without resurrecting stale coordinates on reentrancy.
+    for (const [idx, priorStopped] of ([false, true] as const).entries()) {
+      const id = 130 + idx;
+      dispatch('pointerdown', p0.x, p0.y, id, { capture: true, trusted: true });
+      if (priorStopped) {
+        const stopFirst = (event: Event) => {
+          win.removeEventListener('pointermove', stopFirst);
+          event.stopPropagation();
+        };
+        win.addEventListener('pointermove', stopFirst, { capture: true });
+        dispatch('pointermove', p0.x + 1, p0.y, id, { capture: true, trusted: true });
+      }
+      const setEarlyDragHover = () => {
+        win.removeEventListener('pointermove', setEarlyDragHover);
+        controller.setHover('n2', 'programmatic');
+      };
+      win.addEventListener('pointermove', setEarlyDragHover, { capture: true });
+      dispatch('pointermove', p1.x, p1.y, id, { capture: true, trusted: true });
+      expect(controller.hoveredId, `early-drag-${priorStopped}`).toBe('n2');
+      expect(runtimeInput.hoverPending, `early-drag-${priorStopped}`).toBe(false);
+      const repicked = runtimeInput.prepareHover(camera, 'full', false);
+      expect(repicked && 'id' in repicked ? repicked.id : null, `early-drag-${priorStopped}`).toBe(
+        'n1',
+      );
+      expect(runtime.editor!.cancel()).toBe(true);
+    }
+
+    // Reentrancy inside acceptsSurfacePointer (composedPath) during early capture setHover must
+    // neither resurrect pointerKnown after blur nor overwrite a newer nested pointermove.
+    for (const [idx, hook] of (['blur', 'nestedMove'] as const).entries()) {
+      const id = 132 + idx;
+      dispatch('pointerdown', p0.x, p0.y, id, { capture: true, trusted: true });
+      const setEarlyHover = () => {
+        win.removeEventListener('pointermove', setEarlyHover);
+        controller.setHover('n2', 'programmatic');
+      };
+      win.addEventListener('pointermove', setEarlyHover, { capture: true });
+      let fired = false;
+      dispatch('pointermove', p1.x, p1.y, id, {
+        capture: true,
+        trusted: true,
+        onPath: () => {
+          if (fired) {
+            return;
+          }
+          fired = true;
+          if (hook === 'blur') {
+            surface.dispatchEvent(new Event('blur'));
+          } else {
+            dispatch('pointermove', p2.x, p2.y, id, { capture: true, trusted: true });
+          }
+        },
+      });
+      expect(fired, `early-reentrant-${hook}`).toBe(true);
+      const repicked = runtimeInput.prepareHover(camera, 'full', true);
+      if (hook === 'blur') {
+        expect(repicked, 'early-reentrant-blur').toBeUndefined();
+      } else {
+        expect(repicked && 'id' in repicked ? repicked.id : null, 'early-reentrant-nested').toBe(
+          'n2',
+        );
+        expect(runtime.editor!.cancel()).toBe(true);
+      }
+    }
 
     // pointerup where releasePointerCapture, capture-phase listener, or getBoundingClientRect
     // calls only editor.cancel() clears hover on prevented release and refreshes hover otherwise.
@@ -4804,6 +4964,25 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     dispatch('pointerdown', p1.x, p1.y, 69, { capture: true });
     dispatch('pointerup', p1.x, p1.y, 69, { capture: true });
     expect(runtime.editor!.revision).toBe(2);
+
+    // Explicit pointer travel from a flush-resynced outside point onto a different outside point
+    // clears inherited intentPair so releasing directly onto free slot (1, 3) succeeds.
+    allowSwap = false;
+    dispatch('pointerdown', p1.x, p1.y, 140, { capture: true });
+    dispatch('pointermove', p0.x, p0.y, 140, { capture: true });
+    expect(showFrame()).toBe(10);
+    surface.getBoundingClientRect = () =>
+      ({ left: 0, top: -60, right: 600, bottom: 540, width: 600, height: 600 }) as DOMRect;
+    runtimeInput.placement.flush();
+    expect(showFrame()).toBe(4);
+    runtimeInput.placement.flush();
+    Reflect.deleteProperty(surface, 'getBoundingClientRect');
+    dispatch('pointermove', p0.x, p0.y + 60, 140, { capture: true });
+    dispatch('pointerup', p0.x, p0.y + 120, 140, { capture: true });
+    showFrame();
+    runtimeInput.placement.flush();
+    allowSwap = true;
+    expect(runtime.editor!.revision).toBe(3);
   } finally {
     runtimeInput.dispose();
   }

@@ -16,6 +16,7 @@ interface Contact {
   readonly action: PointerAction | undefined;
   readonly pendingCapture: AbortController | undefined;
   pendingMove: PointerEvent | null | undefined;
+  lastMove: PointerEvent | undefined;
   releasing?: boolean;
 }
 
@@ -501,6 +502,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       pendingCapture:
         tap?.action && event.isTrusted ? watchPendingCapture(event.pointerId) : undefined,
       pendingMove: undefined,
+      lastMove: undefined,
     };
     contacts.push(contact);
     dragging = contacts.length > 1;
@@ -1154,9 +1156,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (prior.hoverRevision === pointer?.hoverRevision) {
         return 'remember';
       }
-      return prior.contact.pendingMove === event &&
+      if (prior.contact.lastMove !== event || event.defaultPrevented) {
+        return 'skip';
+      }
+      const sample = pointer?.hoverSample;
+      return acceptsSurfacePointer(event, view) &&
         !event.defaultPrevented &&
-        acceptsSurfacePointer(event, view)
+        prior.contact === contacts[contactIndex(event.pointerId)] &&
+        prior.contact.lastMove === event &&
+        pointer?.hoverSample === sample
         ? 'position'
         : 'skip';
     }),
@@ -1216,6 +1224,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             contact.pendingMove = contact.pendingMove === undefined ? event : null;
           }
           if (contact.action) {
+            contact.lastMove = event;
             (cancelHover ??= new WeakMap()).set(event, {
               contact,
               hoverRevision: pointer.hoverRevision,
