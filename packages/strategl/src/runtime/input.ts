@@ -626,7 +626,7 @@ export function attachRuntimeInput(
     abandon: (id) => navigation.abandon(id),
   });
 
-  function updateHover(event?: PointerEvent, held = false): void {
+  function updateHover(event?: PointerEvent, held = false, leaveX = NaN, leaveY = NaN): void {
     if (disposed) {
       return;
     }
@@ -656,7 +656,7 @@ export function attachRuntimeInput(
     }
     const active = gesture !== 0 && gesture === placement.token;
     if (!accepted) {
-      exitHover(active, hoverToken, sample, event ? x : NaN, event ? y : NaN);
+      exitHover(active, hoverToken, sample, event ? x : leaveX, event ? y : leaveY);
       return;
     }
     const afterView = hover.revision;
@@ -724,7 +724,9 @@ export function attachRuntimeInput(
       drain();
     },
     hover: updateHover,
-    clearHover: updateHover,
+    clearHover(x?: number, y?: number) {
+      updateHover(undefined, false, x, y);
+    },
   });
 
   return {

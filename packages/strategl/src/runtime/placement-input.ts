@@ -162,11 +162,18 @@ function sameDestination(a: Destination | undefined, b: Destination): boolean {
   if (!a.swap || !b.swap) {
     return !a.swap && !b.swap;
   }
-  const pair = b.swap;
-  return a.swap.every(({ nodeId, from, to }, i) => {
-    const other = pair[i]!;
-    return nodeId === other.nodeId && samePlace(from, other.from) && samePlace(to, other.to);
-  });
+  for (let i = 0; i < a.swap.length; i++) {
+    const left = a.swap[i]!;
+    const right = b.swap[i]!;
+    if (
+      left.nodeId !== right.nodeId ||
+      !samePlace(left.from, right.from) ||
+      !samePlace(left.to, right.to)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sameCamera(a: CameraView, b: CameraView): boolean {
@@ -827,7 +834,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       unrendered &&
       stationary.reason === 'unavailable' &&
       next.swap &&
-      (!stationary.target || (next.target && sameSlot(stationary.target, next.target))),
+      stationary.target &&
+      next.target &&
+      sameSlot(stationary.target, next.target),
     );
   }
 
@@ -894,9 +903,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     const samePoint = s.x === x && s.y === y;
     const stationary = stationaryPair(s, x, y);
     const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
+    const previousIntent = s.intent;
     s.x = x;
     s.y = y;
-    s.resynced = false;
+    if (!samePoint) {
+      s.resynced = false;
+    }
     s.exited = false;
     const over = sample(s, x, y);
     if (!stillStep()) {
@@ -934,7 +946,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return;
     }
     const notified = show(s, proposed, over, samePoint);
-    return stillStep() ? { over, notified, step } : undefined;
+    if (!stillStep()) {
+      return;
+    }
+    if (s.intent !== previousIntent) {
+      s.resynced = false;
+    }
+    return { over, notified, step };
   }
 
   function motion(
@@ -1035,7 +1053,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       // has returned. A free or blocked slot still checks just the source.
       s.x = event.clientX;
       s.y = event.clientY;
-      s.resynced = false;
+      if (!samePoint) {
+        s.resynced = false;
+      }
       s.exited = false;
       const proposed = propose(s, initial, pressed, stillStep);
       if (!stillStep()) {

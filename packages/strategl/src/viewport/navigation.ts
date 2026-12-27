@@ -74,7 +74,7 @@ interface PointerNavigation<Press> {
   hover(event: PointerEvent, held?: boolean): void;
   rejectMotion(): number;
   clearPointer(): void;
-  clearHover(): void;
+  clearHover(x?: number, y?: number): void;
 }
 
 interface Pinch {
@@ -369,7 +369,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       'pointermove',
       guardMotion(verify, (event) => {
         const prior = cancelHover?.get(event);
-        return !prior || prior.hoverRevision === pointer?.hoverRevision ? 'remember' : 'skip';
+        if (!prior) {
+          return 'remember';
+        }
+        return prior.contact === contacts[contactIndex(event.pointerId)] &&
+          prior.contact.lastMove === event &&
+          prior.hoverRevision === pointer?.hoverRevision
+          ? 'remember'
+          : 'skip';
       }),
       watch,
     );
@@ -596,8 +603,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     const c = contacts[index]!;
-    if (prior && prior.contact !== c) {
-      return;
+    if (prior) {
+      if (prior.contact !== c) {
+        return;
+      }
+      if (c.lastMove !== event) {
+        if (c.pendingMove !== undefined) {
+          press = null;
+          c.action?.missMove();
+        }
+        return;
+      }
     }
     if (c.pendingMove === event) {
       c.pendingMove = undefined;
@@ -616,7 +632,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const rect = surface.getBoundingClientRect();
     const valid = usable(rect);
     index = contacts.indexOf(c);
-    if (index < 0) {
+    if (index < 0 || (prior && c.lastMove !== event)) {
       return;
     }
     const oldX = c.x,
@@ -634,7 +650,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     updateScale(rect);
     index = contacts.indexOf(c);
-    if (index < 0 || index > 1) {
+    if (index < 0 || index > 1 || (prior && c.lastMove !== event)) {
       return;
     }
     const sx = scaleX,
@@ -644,7 +660,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (contacts.length !== 1 || contacts[0] !== c) {
         return;
       }
-      const movedNested = c.x !== event.clientX || c.y !== event.clientY;
+      const movedNested =
+        c.x !== event.clientX ||
+        c.y !== event.clientY ||
+        (prior !== undefined && c.lastMove !== event);
       if (!dragging) {
         // A short trip across a target boundary and back still cancels a tap,
         // even when a nested move already replaced the latest position.
@@ -963,7 +982,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     );
   }
 
-  function clearIfCurrent(hoverToken: number | undefined, hoverSample: number | undefined): void {
+  function clearIfCurrent(
+    hoverToken: number | undefined,
+    hoverSample: number | undefined,
+    x?: number,
+    y?: number,
+  ): void {
     if (
       !disposed &&
       pointer &&
@@ -971,7 +995,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       pointer.hoverToken === hoverToken &&
       pointer.hoverSample === hoverSample
     ) {
-      pointer.clearHover();
+      pointer.clearHover(x, y);
     }
   }
 
@@ -1150,13 +1174,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (!prior) {
         return 'remember';
       }
-      if (prior.contact !== contacts[contactIndex(event.pointerId)]) {
+      if (
+        prior.contact !== contacts[contactIndex(event.pointerId)] ||
+        prior.contact.lastMove !== event
+      ) {
         return 'skip';
       }
       if (prior.hoverRevision === pointer?.hoverRevision) {
         return 'remember';
       }
-      if (prior.contact.lastMove !== event || event.defaultPrevented) {
+      if (event.defaultPrevented) {
         return 'skip';
       }
       const sample = pointer?.hoverSample;
@@ -1185,7 +1212,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         () => interruptStart(event.pointerId),
         () => {
           if (contacts.length === 0 && event.pointerType !== 'touch') {
-            clearIfCurrent(hoverToken, hoverSample);
+            clearIfCurrent(
+              hoverToken,
+              hoverSample,
+              event.pointerType === 'mouse' ? event.clientX : undefined,
+              event.pointerType === 'mouse' ? event.clientY : undefined,
+            );
           }
         },
       );
