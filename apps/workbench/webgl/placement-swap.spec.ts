@@ -764,6 +764,50 @@ test('keeps the last undo on policy refusal and stops at the callback replacing 
   expect(result.after).toEqual(result.before);
 });
 
+test('keeps the next frame when onChange runs a pending frame during publication', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  const result = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const nested: number[] = [];
+    engine.setScene(scene, {
+      placement: { ...options, onChange: () => nested.push(step().frameId) },
+    });
+    const before = step().frameId;
+    const editor = engine.placement!;
+    const sample = () => {
+      const { frameId, idle } = step();
+      const p = engine.project(1.5, 1.5, 0, { x: 0, y: 0 });
+      const hit = engine.pickPresented(frameId, p.x, p.y);
+      return [frameId - before, idle, hit?.kind === 'node' ? hit.id : null];
+    };
+    engine.setDebug({});
+    const swap = editor.swap('n0', 'n1', 0);
+    if (!swap.ok) {
+      throw Error(swap.reason);
+    }
+    const after = sample();
+    engine.setDebug({});
+    const undo = editor.undo(swap.transaction);
+    return {
+      nested: nested.map((id) => id - before),
+      after,
+      undo: undo.ok,
+      restored: sample(),
+      idle: sample(),
+    };
+  });
+  expect(result).toEqual({
+    nested: [0, 1],
+    after: [1, true, 'n1'],
+    undo: true,
+    restored: [2, true, 'n0'],
+    idle: [2, true, 'n0'],
+  });
+});
+
 test('does not clear a newer preview after the callback reopens a cleared scene', async ({
   page,
 }) => {

@@ -1559,6 +1559,12 @@ export function installEngine(
   }
 
   function frame(now: number): void {
+    // A previously requested frame can run from a publication callback.
+    // The outer mutation will schedule it once the pages are drawable.
+    if (mutationDepth) {
+      frameStatus = 'pending';
+      return;
+    }
     let failed = false;
     let primary: unknown;
     try {
