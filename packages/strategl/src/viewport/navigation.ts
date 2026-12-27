@@ -15,7 +15,7 @@ interface Contact {
   valid: boolean;
   readonly action: PointerAction | undefined;
   readonly pendingCapture: AbortController | undefined;
-  pendingMove?: PointerEvent | undefined;
+  pendingMove?: PointerEvent | null | undefined;
   releasing?: boolean;
 }
 
@@ -64,6 +64,7 @@ interface PointerNavigation<Press> {
   /** A null press still allows a drag. */
   startTap(event: PointerEvent, expectedToken?: number): Press | null;
   interrupt(): void;
+  missMove(): void;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
   hover(event: PointerEvent, held?: boolean): void;
@@ -141,7 +142,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       >
     | undefined;
   let cancelHover:
-    WeakMap<PointerEvent, { hoverRevision: number; hoverSample: number }> | undefined;
+    | WeakMap<
+        PointerEvent,
+        {
+          readonly contact: Contact;
+          readonly hoverRevision: number;
+          hoverSample: number;
+        }
+      >
+    | undefined;
+  let ending: Contact | undefined;
+  let armedMove: PointerEvent | null | undefined;
+  let armedToken: number | undefined;
   let press: Press | null = null;
   let checkingTravel: Press | null = null;
   let pinch: Pinch | null = null;
@@ -332,8 +344,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (event.pointerId !== id) {
         return;
       }
+      const fallbackIntent = pointer?.hoverRevision;
+      const fallbackSample = pointer?.hoverSample;
       if (!surface.hasPointerCapture(id)) {
-        cancel(event);
+        if (event.type === 'pointermove' && fallbackSample !== undefined) {
+          const prior = cancelHover?.get(event);
+          if (prior) {
+            prior.hoverSample = fallbackSample;
+          }
+        }
+        cancel(event, fallbackIntent, fallbackSample);
       } else if (event.isTrusted) {
         pending.abort();
       }
@@ -409,6 +429,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     // Suppress native focus even if a hit getter hands focus to a control.
     event.preventDefault();
+    if (contacts.length === 0) {
+      flushArmedMove();
+    }
     const intent = pointer?.hoverRevision;
     // A hit getter can end the gesture before capture. A host hover
     // command supersedes only the hover report, not the press or pan.
@@ -523,21 +546,46 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
+  function flushArmedMove(event?: PointerEvent): void {
+    if (!pointer?.active || armedToken !== pointer.gestureToken) {
+      armedMove = undefined;
+      armedToken = undefined;
+      return;
+    }
+    if (event && armedMove === event) {
+      armedMove = undefined;
+      return;
+    }
+    if (armedMove !== undefined) {
+      armedMove = undefined;
+      pointer.missMove();
+    }
+  }
+
   function move(event: PointerEvent): void {
-    const intent = pointer?.hoverRevision;
-    const sample = pointer?.hoverSample;
+    const prior = cancelHover?.get(event);
+    if (prior) {
+      cancelHover!.delete(event);
+    }
+    const cancelled = prior && prior.hoverSample !== -1 ? prior : undefined;
+    const intent = cancelled ? cancelled.hoverRevision : pointer?.hoverRevision;
+    const sample = cancelled ? cancelled.hoverSample : pointer?.hoverSample;
     interruptStart(event.pointerId);
     let index = contactIndex(event.pointerId);
     if (index < 0) {
+      flushArmedMove(event);
       if (currentHover(intent, sample)) {
         reportHover(event);
       }
       return;
     }
     const c = contacts[index]!;
+    if (cancelled && cancelled.contact !== c) {
+      return;
+    }
     if (c.pendingMove === event) {
       c.pendingMove = undefined;
-    } else if (c.pendingMove) {
+    } else if (c.pendingMove !== undefined) {
       // A capture-phase move never reached the surface before this event.
       c.pendingMove = undefined;
       press = null;
@@ -699,7 +747,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (index < 2) {
       pinch = null;
     }
-    release(contact.id, contact.pendingCapture);
+    const previous = ending;
+    ending = contact;
+    try {
+      release(contact.id, contact.pendingCapture);
+    } finally {
+      ending = previous;
+    }
   }
 
   function up(event: PointerEvent): void {
@@ -782,7 +836,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       throw error;
     }
     unclassified ||= contact.pendingMove !== undefined;
-    if (disposed || owner !== pointer?.gestureToken) {
+    if (disposed) {
+      return;
+    }
+    if (owner !== pointer?.gestureToken) {
+      if (!pointer?.active && contacts[0] === undefined && currentHover(intent, sample)) {
+        if (blocked || event.defaultPrevented) {
+          pointer?.clearHover();
+        } else {
+          reportHover(event);
+        }
+      }
       return;
     }
     if (live !== index) {
@@ -823,7 +887,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (pan && (panDx || panDy) && !event.defaultPrevented) {
       camera.panBy(panDx, panDy);
     }
-    if (tap !== null && !event.defaultPrevented) {
+    if (tap !== null && !unclassified && !event.defaultPrevented) {
       pointer!.tap(tap, x, y, event.shiftKey);
     }
     // A hit getter or selection callback may already have moved the
@@ -878,18 +942,24 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function cancel(event: PointerEvent): void {
-    const prior = cancelHover?.get(event);
-    if (prior) {
+  function cancel(event: PointerEvent, fallbackIntent?: number, fallbackSample?: number): void {
+    const releasePrior = releases?.get(event);
+    const cancelPrior = releasePrior ? undefined : cancelHover?.get(event);
+    if (cancelPrior && event.type !== 'pointermove') {
       cancelHover!.delete(event);
     }
+    const prior = releasePrior ?? cancelPrior;
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index >= 0) {
-      const action = contacts[index]!.action;
+      const contact = contacts[index]!;
+      if (prior && prior.contact !== contact) {
+        return;
+      }
+      const action = contact.action;
       const owner = pointer?.gestureToken;
-      const intent = prior ? prior.hoverRevision : pointer?.hoverRevision;
-      const sample = prior ? prior.hoverSample : pointer?.hoverSample;
+      const intent = prior ? prior.hoverRevision : (fallbackIntent ?? pointer?.hoverRevision);
+      const sample = prior ? prior.hoverSample : (fallbackSample ?? pointer?.hoverSample);
       runBoth(
         () => end(index),
         () => {
@@ -915,6 +985,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
         },
       );
+    } else if (prior && !pointer?.active && contacts[0] === undefined) {
+      if (currentHover(prior.hoverRevision, prior.hoverSample)) {
+        pointer?.clearHover();
+      }
     }
   }
 
@@ -922,6 +996,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   // methods. Only release the contacts that belonged to the old scene.
   function detachContacts(): (() => void) | undefined {
     startingId = undefined;
+    armedMove = undefined;
+    armedToken = undefined;
     pinch = null;
     press = null;
     dragging = false;
@@ -1077,9 +1153,31 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     view.addEventListener(
       'pointermove',
       (event) => {
-        const contact = contacts[contactIndex(event.pointerId)];
-        if (contact?.action && contact.pendingMove === undefined) {
-          contact.pendingMove = event;
+        if (startingId === event.pointerId) {
+          interruptStart(event.pointerId);
+          return;
+        }
+        const contact =
+          contacts[contactIndex(event.pointerId)] ??
+          (ending?.id === event.pointerId ? ending : undefined);
+        if (contact) {
+          if (contact.action || press !== null || contact === ending) {
+            contact.pendingMove = contact.pendingMove === undefined ? event : null;
+          }
+          if (contact.action && contact.pendingCapture && !contact.pendingCapture.signal.aborted) {
+            (cancelHover ??= new WeakMap()).set(event, {
+              contact,
+              hoverRevision: pointer.hoverRevision,
+              hoverSample: -1,
+            });
+          }
+        } else if (contacts.length === 0 && pointer.active && event.pointerType === 'mouse') {
+          const token = pointer.gestureToken;
+          if (armedToken !== token) {
+            armedToken = token;
+            armedMove = undefined;
+          }
+          armedMove = armedMove === undefined ? event : null;
         }
       },
       { ...options, capture: true, passive: true },
@@ -1103,19 +1201,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       },
       { ...options, capture: true, passive: true },
     );
-    view.addEventListener(
-      'pointercancel',
-      (event) => {
-        const contact = contacts[contactIndex(event.pointerId)];
-        if (contact?.action) {
-          (cancelHover ??= new WeakMap()).set(event, {
-            hoverRevision: pointer.hoverRevision,
-            hoverSample: pointer.hoverSample,
-          });
-        }
-      },
-      { ...options, capture: true, passive: true },
-    );
+    const captureCancel = (event: PointerEvent): void => {
+      const contact = contacts[contactIndex(event.pointerId)];
+      if (contact?.action) {
+        (cancelHover ??= new WeakMap()).set(event, {
+          contact,
+          hoverRevision: pointer.hoverRevision,
+          hoverSample: pointer.hoverSample,
+        });
+      }
+    };
+    view.addEventListener('pointercancel', captureCancel, {
+      ...options,
+      capture: true,
+      passive: true,
+    });
+    view.addEventListener('lostpointercapture', captureCancel, {
+      ...options,
+      capture: true,
+      passive: true,
+    });
     view.addEventListener(
       'pointerdown',
       (event) => {

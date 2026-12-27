@@ -370,21 +370,37 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
     expect(hovered, kind).toBe(kind === 'move' ? 'n2' : kind === 'setHover' ? 'n3' : null);
     expect(await snapshot(page), kind).toMatchObject({ ...original, preview: null });
   }
-  // Host setHover during window-phase hasPointerCapture on refused pointerup or pointercancel
-  // must survive surface completion.
-  for (const type of ['pointerup', 'pointercancel'] as const) {
+  // Host setHover during window-phase hasPointerCapture on refused pointerup, pointercancel,
+  // or lost pending capture (pointerup / pointermove) must survive surface completion.
+  for (const type of ['pointerup', 'pointercancel', 'lostUp', 'lostMove'] as const) {
     await page.evaluate(() => {
       window.placementLab.allowed = true;
     });
     await begin(page);
     await page.mouse.move(to.x, to.y);
     await step(page);
+    const lostPending = type === 'lostUp' || type === 'lostMove';
+    if (lostPending) {
+      await page.evaluate(() => {
+        const { host, canvas } = window.runtimeLab;
+        host.addEventListener(
+          'pointerdown',
+          (event) => {
+            event.stopPropagation();
+            canvas.parentElement!.releasePointerCapture(event.pointerId);
+          },
+          { once: true },
+        );
+      });
+    }
     await page.mouse.down();
     const trace = await page.evaluateHandle((type) => {
       const { canvas, engine } = window.runtimeLab;
       const surface = canvas.parentElement!;
       const result = { fired: false };
-      window.placementLab.allowed = false;
+      if (type === 'pointerup' || type === 'pointercancel') {
+        window.placementLab.allowed = false;
+      }
       const has = surface.hasPointerCapture.bind(surface);
       surface.hasPointerCapture = (id: number) => {
         surface.hasPointerCapture = has;
@@ -405,7 +421,9 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
       }
       return result;
     }, type);
-    if (type === 'pointerup') {
+    if (type === 'lostMove') {
+      await page.mouse.move(to.x + 1, to.y);
+    } else if (type !== 'pointercancel') {
       await page.mouse.up();
     }
     expect(await trace.jsonValue(), type).toEqual({ fired: true });
@@ -414,7 +432,7 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
     expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId), type).toBe(
       'n3',
     );
-    if (type === 'pointercancel') {
+    if (type === 'pointercancel' || type === 'lostMove') {
       await page.mouse.up();
     }
   }
@@ -423,10 +441,30 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
 test('resolves actual release point after accepted swap when releasePointerCapture sets hover', async ({
   page,
 }) => {
-  await placementPage(page, { count: 4, swap: true });
-  const from = await point(page, 1.5, 1.5);
-  const to = await point(page, 3.5, 1.5);
-  await drag(page, from, to);
+  await placementPage(page, { mode: 'isometric', count: 4, swap: true });
+  const from = await point(page, 3.5, 1.5, 0.5);
+  const lastMove = await point(page, 1.5, 1.5, 1.45);
+  const releaseAt = await point(page, 1.5, 1.5, 0.5);
+  // Both points hit taller n0 before the swap; after swapping with shorter n1,
+  // lastMove misses above n1 while releaseAt lands on n1.
+  const prePick = await page.evaluate(
+    ({ lastMove, releaseAt }) => {
+      const { engine, canvas } = window.runtimeLab;
+      const rect = canvas.getBoundingClientRect();
+      const pick = (p: { x: number; y: number }) => {
+        const hit = engine.pickPresented(
+          engine.getStats().frameId,
+          ((p.x - rect.left) * canvas.clientWidth) / rect.width,
+          ((p.y - rect.top) * canvas.clientHeight) / rect.height,
+        );
+        return hit && 'id' in hit ? hit.id : null;
+      };
+      return { lastMove: pick(lastMove), releaseAt: pick(releaseAt) };
+    },
+    { lastMove, releaseAt },
+  );
+  expect(prePick).toEqual({ lastMove: 'n0', releaseAt: 'n0' });
+  await drag(page, from, lastMove);
   await step(page);
   const trace = await page.evaluateHandle(() => {
     const { canvas, engine } = window.runtimeLab;
@@ -441,12 +479,44 @@ test('resolves actual release point after accepted swap when releasePointerCaptu
     };
     return result;
   });
-  await page.mouse.up();
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: releaseAt.x,
+      y: releaseAt.y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+  } finally {
+    await cdp.detach();
+  }
   expect(await trace.jsonValue()).toEqual({ fired: true });
   await trace.dispose();
-  expect(await snapshot(page)).toMatchObject(swapped);
+  expect((await snapshot(page)).revision).toBe(1);
   await step(page);
-  expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n0');
+  const postPick = await page.evaluate(
+    ({ lastMove, releaseAt }) => {
+      const { engine, canvas } = window.runtimeLab;
+      const rect = canvas.getBoundingClientRect();
+      const pick = (p: { x: number; y: number }) => {
+        const hit = engine.pickPresented(
+          engine.getStats().frameId,
+          ((p.x - rect.left) * canvas.clientWidth) / rect.width,
+          ((p.y - rect.top) * canvas.clientHeight) / rect.height,
+        );
+        return hit && 'id' in hit ? hit.id : null;
+      };
+      return {
+        lastMove: pick(lastMove),
+        releaseAt: pick(releaseAt),
+        hovered: engine.interaction.hoveredId,
+      };
+    },
+    { lastMove, releaseAt },
+  );
+  expect(postPick).toEqual({ lastMove: null, releaseAt: 'n1', hovered: 'n1' });
 });
 
 test('cancels a choice when a capture-phase move never reaches the surface', async ({ page }) => {
@@ -455,17 +525,51 @@ test('cancels a choice when a capture-phase move never reaches the surface', asy
     const edge = await point(page, 3, 1.5);
     const to = { ...edge, x: edge.x + 1 };
     const outside = { ...edge, x: edge.x - 1 };
-    for (const mode of ['stopPropagation', 'nestedUp', 'control'] as const) {
+    for (const mode of [
+      'stopPropagation',
+      'nestedStopped',
+      'nestedUp',
+      'armedStop',
+      'control',
+    ] as const) {
       await begin(page);
       await page.mouse.move(to.x, to.y);
       await step(page);
       expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+      if (mode === 'armedStop') {
+        const armedTrace = await page.evaluateHandle(() => {
+          const result = { seen: false };
+          document.body.addEventListener(
+            'pointermove',
+            (event) => {
+              result.seen = true;
+              event.stopPropagation();
+            },
+            { capture: true, once: true },
+          );
+          return result;
+        });
+        await page.mouse.move(outside.x, to.y);
+        expect(await armedTrace.jsonValue(), `${mode} afterFirst=${afterFirst}`).toEqual({
+          seen: true,
+        });
+        await armedTrace.dispose();
+        await page.mouse.move(to.x, to.y);
+        await page.mouse.down();
+        await page.mouse.up();
+        await step(page);
+        expect(await snapshot(page), `${mode} afterFirst=${afterFirst}`).toMatchObject({
+          ...original,
+          preview: null,
+        });
+        continue;
+      }
       await page.mouse.down();
       if (afterFirst) {
         await page.mouse.move(to.x + 1, to.y);
       }
       const trace = await page.evaluateHandle(
-        ({ mode, to }) => {
+        ({ mode, to, outside }) => {
           const result = { seen: mode === 'control' };
           if (mode === 'control') {
             return result;
@@ -475,6 +579,24 @@ test('cancels a choice when a capture-phase move never reaches the surface', asy
             result.seen = true;
             if (mode === 'stopPropagation') {
               event.stopPropagation();
+            } else if (mode === 'nestedStopped') {
+              document.body.addEventListener('pointermove', (nested) => nested.stopPropagation(), {
+                capture: true,
+                once: true,
+              });
+              surface.dispatchEvent(
+                new PointerEvent('pointermove', {
+                  bubbles: true,
+                  composed: true,
+                  cancelable: true,
+                  pointerType: 'mouse',
+                  pointerId: event.pointerId,
+                  isPrimary: true,
+                  clientX: outside.x,
+                  clientY: outside.y,
+                  buttons: 1,
+                }),
+              );
             } else {
               surface.dispatchEvent(
                 new PointerEvent('pointerup', {
@@ -495,9 +617,12 @@ test('cancels a choice when a capture-phase move never reaches the surface', asy
           document.body.addEventListener('pointermove', onMove, { capture: true, once: true });
           return result;
         },
-        { mode, to },
+        { mode, to, outside },
       );
-      await page.mouse.move(mode === 'control' ? to.x + 2 : outside.x, to.y);
+      await page.mouse.move(
+        mode === 'control' || mode === 'nestedStopped' ? to.x + 2 : outside.x,
+        to.y,
+      );
       expect(await trace.jsonValue(), `${mode} afterFirst=${afterFirst}`).toEqual({ seen: true });
       await trace.dispose();
       await page.mouse.move(to.x, to.y);
@@ -516,62 +641,79 @@ test('rejects a swap when a stopped pointermove arrives during pointerup', async
   const to = await point(page, 3.5, 1.5);
   const outside = await point(page, 5.5, 1.5);
   for (const gesture of ['drag', 'choice'] as const) {
-    if (gesture === 'drag') {
-      await drag(page, from, to);
-    } else {
-      await begin(page);
-      await page.mouse.move(to.x, to.y);
-    }
-    await step(page);
-    expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
-    if (gesture === 'choice') {
-      await page.mouse.down();
-    }
-    const trace = await page.evaluateHandle(
-      ({ outside }) => {
-        const surface = window.runtimeLab.canvas.parentElement!;
-        const result = { stopped: false };
-        const origRect = surface.getBoundingClientRect.bind(surface);
-        const stopMove = (event: PointerEvent) => {
-          result.stopped = true;
-          event.stopPropagation();
-        };
-        surface.addEventListener(
-          'pointerup',
-          () => {
-            surface.getBoundingClientRect = () => {
-              surface.getBoundingClientRect = origRect;
-              document.body.addEventListener('pointermove', stopMove, {
-                capture: true,
-                once: true,
-              });
-              surface.dispatchEvent(
-                new PointerEvent('pointermove', {
-                  bubbles: true,
-                  composed: true,
-                  cancelable: true,
-                  pointerType: 'mouse',
-                  pointerId: 1,
-                  isPrimary: true,
-                  clientX: outside.x,
-                  clientY: outside.y,
-                  buttons: 1,
-                }),
-              );
-              return origRect();
+    for (const hook of ['rect', 'releaseCapture'] as const) {
+      if (gesture === 'drag') {
+        await drag(page, from, to);
+      } else {
+        await begin(page);
+        await page.mouse.move(to.x, to.y);
+      }
+      await step(page);
+      expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+      if (gesture === 'choice') {
+        await page.mouse.down();
+      }
+      const trace = await page.evaluateHandle(
+        ({ outside, hook }) => {
+          const surface = window.runtimeLab.canvas.parentElement!;
+          const result = { stopped: false };
+          const stopMove = (event: PointerEvent) => {
+            result.stopped = true;
+            event.stopPropagation();
+          };
+          const dispatchNested = () => {
+            document.body.addEventListener('pointermove', stopMove, {
+              capture: true,
+              once: true,
+            });
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                composed: true,
+                cancelable: true,
+                pointerType: 'mouse',
+                pointerId: 1,
+                isPrimary: true,
+                clientX: outside.x,
+                clientY: outside.y,
+                buttons: 1,
+              }),
+            );
+          };
+          if (hook === 'rect') {
+            const origRect = surface.getBoundingClientRect.bind(surface);
+            surface.addEventListener(
+              'pointerup',
+              () => {
+                surface.getBoundingClientRect = () => {
+                  surface.getBoundingClientRect = origRect;
+                  dispatchNested();
+                  return origRect();
+                };
+              },
+              { capture: true, once: true },
+            );
+          } else {
+            const origRelease = surface.releasePointerCapture.bind(surface);
+            surface.releasePointerCapture = (id: number) => {
+              surface.releasePointerCapture = origRelease;
+              origRelease(id);
+              dispatchNested();
             };
-          },
-          { capture: true, once: true },
-        );
-        return result;
-      },
-      { outside },
-    );
-    await page.mouse.up();
-    expect(await trace.jsonValue(), gesture).toEqual({ stopped: true });
-    await trace.dispose();
-    await step(page);
-    expect(await snapshot(page), gesture).toMatchObject({ ...original, preview: null });
+          }
+          return result;
+        },
+        { outside, hook },
+      );
+      await page.mouse.up();
+      expect(await trace.jsonValue(), `${gesture}/${hook}`).toEqual({ stopped: true });
+      await trace.dispose();
+      await step(page);
+      expect(await snapshot(page), `${gesture}/${hook}`).toMatchObject({
+        ...original,
+        preview: null,
+      });
+    }
   }
 });
 
@@ -1114,6 +1256,53 @@ for (const [dpr, transform, zoom, allowed] of [
       await step(page);
       expect(await snapshot(page)).toMatchObject(
         allowed ? swapped : { ...original, preview: null },
+      );
+    });
+  });
+}
+
+for (const [dpr, allowed] of [
+  [0.75, false],
+  [1, true],
+] as const) {
+  test.describe(`preview gap on source at DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+    test('blocks drag start through a CSS gap that closes in the drawing buffer', async ({
+      page,
+    }) => {
+      await placementPage(page, { count: 4, swap: true });
+      const center = await point(page, 1.5, 1.5);
+      const to = await point(page, 3.5, 1.5);
+      const gap = await page.evaluate((center) => {
+        const { engine, canvas, step } = window.runtimeLab;
+        const rect = canvas.getBoundingClientRect();
+        const localX = Math.floor(center.x - rect.left);
+        const gapX = localX - ((localX - 2 + 4) % 4);
+        const gapY = Math.floor(center.y - rect.top);
+        const specimenId = engine.specimens[0]!.id;
+        engine.setPreviews([
+          {
+            key: 'left',
+            specimenId,
+            mode: 'plan',
+            rectCss: { x: gapX - 4, y: gapY - 2, width: 4, height: 4 },
+          },
+          {
+            key: 'right',
+            specimenId,
+            mode: 'plan',
+            rectCss: { x: gapX + 1, y: gapY - 2, width: 4, height: 4 },
+          },
+        ]);
+        step();
+        return { x: rect.left + gapX, y: rect.top + gapY };
+      }, center);
+      await drag(page, gap, to);
+      await step(page);
+      await page.mouse.up();
+      await step(page);
+      expect(await snapshot(page)).toMatchObject(
+        allowed ? swapped : { ...original, preview: undefined },
       );
     });
   });

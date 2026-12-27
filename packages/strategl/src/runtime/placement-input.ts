@@ -91,6 +91,7 @@ interface PlacementInput {
     keepHover?: () => boolean,
   ): PointerAction | undefined;
   cancel(this: void): boolean;
+  missMove(this: void): void;
   detach(): Notice;
   release(renderer: MarkerBackend): void;
   hover(
@@ -404,6 +405,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (typeof swap === 'string') {
           return { target, reason: swap };
         }
+        if (s.phase === 'choice' && !s.choice) {
+          s.choiceSwap = swap;
+        }
         const detail = host.directDetail();
         if (
           !participantVisible(input, s, s.camera, view, detail, stillCurrent) ||
@@ -692,6 +696,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.revision === s.model.revision &&
       s.shape === input.shapeRevision();
     if (
+      (pressPoint && input.exposed(camera, pressPoint.x, pressPoint.y, false) === null) ||
+      !canStart() ||
       !participantVisible(input, s, camera, host.regions(), host.directDetail(), canStart) ||
       !input.canPick() ||
       !canStart()
@@ -816,6 +822,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (
         original?.hit.kind !== 'node' ||
         original.hit.id !== s.nodeId ||
+        input.exposed(s.camera, original.x, original.y, false, original.rect) === null ||
+        !stillStep() ||
         !participantVisible(input, s, s.camera, host.regions(), host.directDetail(), stillStep)
       ) {
         if (stillStep()) {
@@ -904,6 +912,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return probe(s, samples, x, y) ? travel(s, x, y, dragging) : undefined;
   }
 
+  function revokeSwap(s: Gesture): void {
+    if (s.shown?.swap) {
+      s.shown = s.evaluated = undefined;
+      preview.revision++;
+      host.invalidate();
+    }
+  }
+
   function probe(
     s: Gesture,
     samples: readonly PointerEvent[] | undefined,
@@ -928,9 +944,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return false;
       }
       if (s.shown?.swap && !sameDestination(s.shown, hit)) {
-        s.shown = s.evaluated = undefined;
-        preview.revision++;
-        host.invalidate();
+        revokeSwap(s);
         return stillStep();
       }
     }
@@ -1011,7 +1025,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return;
       }
       s.choice = s.intent!;
-      s.choiceSwap = initial.swap;
     } else {
       if (hit.kind !== 'node' || !host.scene()?.placement) {
         return;
@@ -1035,11 +1048,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           finish(s, 'cancelled');
           return false;
         }
-        if (s.shown?.swap) {
-          s.shown = s.evaluated = undefined;
-          preview.revision++;
-          host.invalidate();
-        }
+        revokeSwap(s);
         return current(s);
       },
       captureRelease() {
@@ -1161,6 +1170,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     begin,
     press,
     cancel,
+    missMove() {
+      if (gesture && gesture.phase === 'armed' && current(gesture)) {
+        revokeSwap(gesture);
+      }
+    },
     detach: () => detach('cancelled'),
     release(renderer: MarkerBackend) {
       overlay?.(renderer);

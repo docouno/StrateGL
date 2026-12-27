@@ -326,10 +326,9 @@ export function attachRuntimeInput(
       return hoverSample;
     }
     if (silent) {
-      if (pointerKnown) {
-        pointerX = x;
-        pointerY = y;
-      }
+      pointerKnown = true;
+      pointerX = x;
+      pointerY = y;
       return hoverSample;
     }
     hoverSample++;
@@ -691,6 +690,7 @@ export function attachRuntimeInput(
     allowsPoint,
     startTap,
     interrupt: placement.cancel,
+    missMove: placement.missMove,
     guardMotion: placement.guardMotion,
     get active() {
       return placement.active;
