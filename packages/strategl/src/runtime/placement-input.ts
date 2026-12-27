@@ -1302,7 +1302,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           if (currentStep(s, step)) {
             if (!matches(intent, hit)) {
-              if (!intent.reason || s.choice || s.resynced) {
+              if (!intent.reason || (s.intentPair && !hit.reason) || s.choice || s.resynced) {
                 finish(s, 'cancelled');
               } else {
                 s.resynced = true;

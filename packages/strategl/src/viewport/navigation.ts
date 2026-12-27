@@ -579,7 +579,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       cancelHover!.delete(event);
     }
     const cancelled = prior && prior.hoverSample !== -1 ? prior : undefined;
-    const intent = cancelled ? cancelled.hoverRevision : pointer?.hoverRevision;
+    const intent = prior ? prior.hoverRevision : pointer?.hoverRevision;
     const sample = cancelled ? cancelled.hoverSample : pointer?.hoverSample;
     interruptStart(event.pointerId);
     let index = contactIndex(event.pointerId);
@@ -591,7 +591,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     const c = contacts[index]!;
-    if (cancelled && cancelled.contact !== c) {
+    if (prior && prior.contact !== c) {
       return;
     }
     if (c.pendingMove === event) {
@@ -643,7 +643,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (!dragging) {
         // A short trip across a target boundary and back still cancels a tap,
         // even when a nested move already replaced the latest position.
-        if (samples) {
+        if (samples && (c.action || !exceedsRadius(event.clientX, event.clientY))) {
           for (const { clientX, clientY } of samples) {
             if (clientX !== event.clientX || clientY !== event.clientY) {
               trackTravel(clientX, clientY, rect);
@@ -1144,8 +1144,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const prior = cancelHover?.get(event);
       return (
         !prior ||
-        prior.hoverSample === -1 ||
-        prior.contact === contacts[contactIndex(event.pointerId)]
+        (prior.contact === contacts[contactIndex(event.pointerId)] &&
+          prior.hoverRevision === pointer?.hoverRevision)
       );
     }),
     options,
@@ -1203,7 +1203,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           if (contact.action || press !== null || contact === ending) {
             contact.pendingMove = contact.pendingMove === undefined ? event : null;
           }
-          if (contact.action && contact.pendingCapture && !contact.pendingCapture.signal.aborted) {
+          if (contact.action) {
             (cancelHover ??= new WeakMap()).set(event, {
               contact,
               hoverRevision: pointer.hoverRevision,

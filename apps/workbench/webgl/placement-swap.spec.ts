@@ -371,14 +371,15 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
     expect(await snapshot(page), kind).toMatchObject({ ...original, preview: null });
   }
   // Host setHover during window-phase hasPointerCapture on refused pointerup, pointercancel,
-  // or lost pending capture (pointerup / pointermove, including window capture registered
-  // before pointerdown) must survive surface completion and the next frame.
+  // or lost/intact pending capture (including window capture registered before pointerdown)
+  // must survive surface completion and the next frame.
   for (const type of [
     'pointerup',
     'pointercancel',
     'lostUp',
     'lostMove',
     'lostMoveCapture',
+    'intactMoveCapture',
   ] as const) {
     await page.evaluate(() => {
       window.placementLab.allowed = true;
@@ -387,22 +388,22 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
     await page.mouse.move(to.x, to.y);
     await step(page);
     const lostPending = type === 'lostUp' || type === 'lostMove' || type === 'lostMoveCapture';
-    const captureTrace =
-      type === 'lostMoveCapture'
-        ? await page.evaluateHandle(() => {
-            const { engine } = window.runtimeLab;
-            const result = { fired: false };
-            window.addEventListener(
-              'pointermove',
-              () => {
-                result.fired = true;
-                engine.interaction.setHover('n3');
-              },
-              { capture: true, once: true },
-            );
-            return result;
-          })
-        : null;
+    const captureMove = type === 'lostMoveCapture' || type === 'intactMoveCapture';
+    const captureTrace = captureMove
+      ? await page.evaluateHandle(() => {
+          const { engine } = window.runtimeLab;
+          const result = { fired: false };
+          window.addEventListener(
+            'pointermove',
+            () => {
+              result.fired = true;
+              engine.interaction.setHover('n3');
+            },
+            { capture: true, once: true },
+          );
+          return result;
+        })
+      : null;
     if (lostPending) {
       await page.evaluate(() => {
         const { host, canvas } = window.runtimeLab;
@@ -446,7 +447,7 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
         }
         return result;
       }, type));
-    if (type === 'lostMove' || type === 'lostMoveCapture') {
+    if (type === 'lostMove' || captureMove) {
       await page.mouse.move(to.x + 1, to.y);
     } else if (type !== 'pointercancel') {
       await page.mouse.up();
@@ -457,7 +458,10 @@ test('keeps a newer hover from releasePointerCapture when pointerup refuses a sw
     expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId), type).toBe(
       'n3',
     );
-    if (type === 'pointercancel' || type === 'lostMove' || type === 'lostMoveCapture') {
+    if (type === 'intactMoveCapture') {
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.cancel())).toBe(true);
+    }
+    if (type === 'pointercancel' || type === 'lostMove' || captureMove) {
       await page.mouse.up();
     }
   }
