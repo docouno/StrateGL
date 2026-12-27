@@ -903,7 +903,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     const samePoint = s.x === x && s.y === y;
     const stationary = stationaryPair(s, x, y);
     const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
-    const previousIntent = s.intent;
     s.x = x;
     s.y = y;
     if (!samePoint) {
@@ -945,14 +944,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!stillStep()) {
       return;
     }
-    const notified = show(s, proposed, over, samePoint);
-    if (!stillStep()) {
-      return;
-    }
-    if (s.intent !== previousIntent) {
+    if (s.resynced && !sameDestination(s.intent, proposed)) {
       s.resynced = false;
     }
-    return { over, notified, step };
+    const notified = show(s, proposed, over, samePoint);
+    return stillStep() ? { over, notified, step } : undefined;
   }
 
   function motion(
@@ -1012,7 +1008,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     hit: PickResult,
     x: number,
     y: number,
-    keepHover: () => boolean = () => true,
+    keepHover?: () => boolean,
   ): PointerAction | undefined {
     if (event.pointerType !== 'mouse' || !event.isPrimary || event.shiftKey) {
       if (gesture) {
@@ -1071,7 +1067,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!stillStep()) {
         return;
       }
-      if (keepHover()) {
+      if (!keepHover || keepHover()) {
         input.remember(event.clientX, event.clientY);
       }
       const over = sample(s, event.clientX, event.clientY);

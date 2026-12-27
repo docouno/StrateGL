@@ -35,7 +35,7 @@ for (const enabled of [false, true]) {
       await page.mouse.move(from.x, from.y);
       await page.mouse.down();
       const ran = await page.evaluate(
-        ({ from, to, phase }) => {
+        ({ from, to, phase, enabled }) => {
           const surface = window.runtimeLab.canvas.parentElement!;
           const event = (p: typeof to, up = false) =>
             new PointerEvent(up ? 'pointerup' : 'pointermove', {
@@ -56,7 +56,8 @@ for (const enabled of [false, true]) {
               surface.dispatchEvent(event(from, phase !== 'nestedMove'));
             }
           };
-          const move = event(phase === 'return' ? from : to);
+          const inside = { x: from.x + 2, y: from.y };
+          const move = event(phase === 'return' ? from : phase === 'rect' || enabled ? to : inside);
           if (phase === 'rect') {
             const rect = surface.getBoundingClientRect.bind(surface);
             surface.getBoundingClientRect = () => {
@@ -67,7 +68,7 @@ for (const enabled of [false, true]) {
             Object.defineProperty(move, 'getCoalescedEvents', {
               value: () => {
                 release();
-                return phase === 'nestedMove' ? [] : [event(to), move];
+                return phase === 'nestedMove' && enabled ? [] : [event(to), move];
               },
             });
           }
@@ -80,7 +81,7 @@ for (const enabled of [false, true]) {
             }
           }
         },
-        { from, to, phase },
+        { from, to, phase, enabled },
       );
       expect(ran, phase).toBe(true);
       await page.mouse.up();

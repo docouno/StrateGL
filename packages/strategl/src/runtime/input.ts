@@ -373,7 +373,9 @@ export function attachRuntimeInput(
       hit,
       x,
       y,
-      () => hover.revision === hoverRevision && hoverSample === sample,
+      placement.active
+        ? () => hover.revision === hoverRevision && hoverSample === sample
+        : undefined,
     );
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
@@ -626,7 +628,13 @@ export function attachRuntimeInput(
     abandon: (id) => navigation.abandon(id),
   });
 
-  function updateHover(event?: PointerEvent, held = false, leaveX = NaN, leaveY = NaN): void {
+  function updateHover(
+    event?: PointerEvent,
+    held = false,
+    leaveX = NaN,
+    leaveY = NaN,
+    notifyPlacement = true,
+  ): void {
     if (disposed) {
       return;
     }
@@ -647,7 +655,13 @@ export function attachRuntimeInput(
     const sample = hoverSample;
     // The host can set its own highlight while we read the event or the
     // view. Only a newer pointer sample or gesture supersedes the trip.
-    const gesture = !event || event.pointerType === 'mouse' ? placement.token : 0;
+    const gesture = event
+      ? event.pointerType === 'mouse'
+        ? placement.token
+        : 0
+      : notifyPlacement
+        ? placement.token
+        : 0;
     const samples =
       gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
     const accepted = event && acceptsHover(event, sample);
@@ -724,8 +738,8 @@ export function attachRuntimeInput(
       drain();
     },
     hover: updateHover,
-    clearHover(x?: number, y?: number) {
-      updateHover(undefined, false, x, y);
+    clearHover(x?: number, y?: number, notifyPlacement = true) {
+      updateHover(undefined, false, x, y, notifyPlacement);
     },
   });
 
