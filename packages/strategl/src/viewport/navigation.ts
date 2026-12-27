@@ -54,13 +54,7 @@ interface PointerNavigation<Press> {
   interrupt(): void;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
-  hover(
-    x: number,
-    y: number,
-    accepted: boolean,
-    mouse: boolean,
-    samples?: readonly PointerEvent[],
-  ): void;
+  hover(event: PointerEvent, held?: boolean): void;
   clearPointer(): void;
   clearHover(): void;
 }
@@ -446,7 +440,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       pointer?.clearHover();
     } else if (contacts[0] === contact && !dragging && event.pointerType !== 'touch') {
       // The mouse can press without moving after blur cleared its position.
-      pointer?.hover(contact.x, contact.y, true, event.pointerType === 'mouse');
+      pointer?.hover(event);
     }
   }
 
@@ -456,22 +450,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       (held || (contacts.length === 0 && event.buttons === 0)) &&
       event.pointerType !== 'touch'
     ) {
-      const mouse = event.pointerType === 'mouse';
-      let samples: readonly PointerEvent[] | undefined;
-      if (mouse && !held && pointer?.active && event.type === 'pointermove') {
-        const { hoverRevision, hoverSample } = pointer;
-        samples = event.getCoalescedEvents?.();
-        if (!currentHover(hoverRevision, hoverSample)) {
-          return;
-        }
-      }
-      pointer?.hover(
-        event.clientX,
-        event.clientY,
-        !event.defaultPrevented && !pathHasControl(event.composedPath(), view),
-        mouse,
-        samples,
-      );
+      pointer?.hover(event, held);
     }
   }
 

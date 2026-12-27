@@ -66,7 +66,7 @@ interface SurfaceInput {
     detail?: AssemblyDetail,
   ): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
-  remember(x: number, y: number): number;
+  remember(x: number, y: number, accepted?: boolean): number;
   preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
@@ -1071,11 +1071,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           // Neither move may reach the usual hover path once we release
           // capture. Retain the newest position before notifying the host.
           if (
-            !event.defaultPrevented &&
             event.pointerType === 'mouse' &&
             (s.phase === 'armed' || event.pointerId === s.pointer)
           ) {
-            input.remember(event.clientX, event.clientY);
+            input.remember(event.clientX, event.clientY, !event.defaultPrevented);
           }
           finish(s, 'cancelled');
           return;

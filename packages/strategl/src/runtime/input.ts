@@ -290,18 +290,23 @@ export function attachRuntimeInput(
     }
   }
 
-  function deferHover(x: number, y: number): void {
+  function remember(x: number, y: number, accepted = true): number {
+    if (!accepted) {
+      clearPointerLocation();
+      return hoverSample;
+    }
     // A new graph starts without a pointer. Explicit scenes retain the
     // pointer across replacements, including a move or exit before draw.
     const index = getControllerTargetIndex(controller);
     if (index?.view === null && !isResident(index.snapshot)) {
-      return;
+      return hoverSample;
     }
     hoverSample++;
     pointerKnown = true;
     pointerX = x;
     pointerY = y;
     hover.pending = true;
+    return hoverSample;
   }
 
   function startTap(event: PointerEvent, expectedToken?: number): Press | null {
@@ -457,15 +462,20 @@ export function attachRuntimeInput(
     }
   }
 
+  function isCurrentPointer(sample: number): boolean {
+    return !disposed && sample === hoverSample;
+  }
+
   function isCurrentHoverIntent(hoverToken: number, sample: number): boolean {
-    return !disposed && hoverToken === hover.revision - generation && sample === hoverSample;
+    return isCurrentPointer(sample) && hoverToken === hover.revision - generation;
   }
 
   function exitHover(notifyPlacement: boolean, hoverToken: number, sample: number): void {
-    hover.pending = true;
+    if (isCurrentHoverIntent(hoverToken, sample)) {
+      hover.pending = true;
+    }
     let failed = false;
     let primary: unknown;
-    const hadPlacement = notifyPlacement && placement.active;
     if (notifyPlacement) {
       try {
         placement.hover(0, 0, false);
@@ -476,7 +486,7 @@ export function attachRuntimeInput(
     }
     if (
       isCurrentHoverIntent(hoverToken, sample) &&
-      (!hadPlacement || (options.view() && isCurrentHoverIntent(hoverToken, sample)))
+      (!notifyPlacement || (options.view() && isCurrentHoverIntent(hoverToken, sample)))
     ) {
       try {
         publishHover(null, sample);
@@ -553,10 +563,7 @@ export function attachRuntimeInput(
         local.y === sample.y
       );
     },
-    remember(x, y) {
-      deferHover(x, y);
-      return hoverSample;
-    },
+    remember,
     preview(deliver) {
       const previous = previewSample;
       previewSample = hoverSample;
@@ -570,6 +577,57 @@ export function attachRuntimeInput(
     focus: () => navigation.focus(),
     abandon: (id) => navigation.abandon(id),
   });
+
+  function updateHover(event?: PointerEvent, held = false): void {
+    if (disposed) {
+      return;
+    }
+    const hoverToken = ++hover.revision - generation;
+    const x = event?.clientX ?? 0;
+    const y = event?.clientY ?? 0;
+    const sample = remember(x, y, !!event);
+    // The host can set its own highlight while we read the event or the
+    // view. Only a newer pointer sample or gesture supersedes the trip.
+    const gesture = !event || event.pointerType === 'mouse' ? placement.token : 0;
+    const samples =
+      gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
+    // Navigation has already admitted the press and prevented native focus.
+    const accepted =
+      event &&
+      (event.type === 'pointerdown' ||
+        (!event.defaultPrevented && !pathHasControl(event.composedPath(), view)));
+    if (!isCurrentPointer(sample)) {
+      return;
+    }
+    if (!accepted) {
+      pointerKnown = false;
+    }
+    if (!options.view() || !isCurrentPointer(sample)) {
+      return;
+    }
+    const active = gesture !== 0 && gesture === placement.token;
+    if (!accepted) {
+      exitHover(active, hoverToken, sample);
+      return;
+    }
+    const afterView = hover.revision;
+    const sampled = active ? placement.hover(x, y, true, samples) : undefined;
+    if (!isCurrentHoverIntent(hoverToken, sample) || afterView !== hover.revision) {
+      return;
+    }
+    if (sampled !== undefined) {
+      if (
+        options.canResolve() &&
+        !disposed &&
+        afterView === hover.revision &&
+        sample === hoverSample
+      ) {
+        publishHover(sampled, sample);
+      }
+    } else {
+      refreshHover();
+    }
+  }
 
   const navigation = attachNavigation<Press>(surface, camera, view, {
     get hoverRevision() {
@@ -609,58 +667,8 @@ export function attachRuntimeInput(
       taps.push({ press, x, y, toggle });
       drain();
     },
-    hover(x, y, accepted, mouse, samples) {
-      if (disposed) {
-        return;
-      }
-      const intent = ++hover.revision;
-      const hoverToken = intent - generation;
-      if (!accepted) {
-        clearPointerLocation();
-      } else {
-        deferHover(x, y);
-      }
-      const sample = hoverSample;
-      if (!options.view() || !isCurrentHoverIntent(hoverToken, sample)) {
-        return;
-      }
-      if (!accepted) {
-        exitHover(mouse, hoverToken, sample);
-        return;
-      }
-      const afterView = hover.revision;
-      const sampled = mouse ? placement.hover(x, y, true, samples) : undefined;
-      if (disposed || afterView !== hover.revision || sample !== hoverSample) {
-        return;
-      }
-      if (sampled !== undefined) {
-        if (
-          options.canResolve() &&
-          !disposed &&
-          afterView === hover.revision &&
-          sample === hoverSample
-        ) {
-          publishHover(sampled, sample);
-        }
-      } else {
-        refreshHover();
-      }
-    },
-    clearHover() {
-      if (disposed) {
-        return;
-      }
-      const intent = ++hover.revision;
-      const hoverToken = intent - generation;
-      clearPointerLocation();
-      const sample = hoverSample;
-      if (!options.view()) {
-        return;
-      }
-      if (isCurrentHoverIntent(hoverToken, sample)) {
-        exitHover(true, hoverToken, sample);
-      }
-    },
+    hover: updateHover,
+    clearHover: updateHover,
   });
 
   return {

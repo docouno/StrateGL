@@ -163,8 +163,15 @@ for (const hook of [
   });
 }
 
-for (const gesture of ['drag', 'armed', 'choice'] as const) {
-  test(`processes intermediate samples in one ${gesture} pointermove before release`, async ({
+for (const scenario of [
+  'drag',
+  'armed',
+  'choice',
+  'host hover',
+  'view hover',
+  'consumed',
+] as const) {
+  test(`processes intermediate samples in one pointermove before release (${scenario})`, async ({
     page,
   }) => {
     await placementPage(page, { count: 4, swap: true });
@@ -178,7 +185,7 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
       [{ ...edge, x: edge.x - 1 }, false],
       [{ ...edge, x: edge.x + 2 }, true],
     ] as const) {
-      if (gesture === 'drag') {
+      if (scenario === 'drag') {
         await drag(page, from, to);
       } else {
         await begin(page);
@@ -186,18 +193,20 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
       }
       await step(page);
       expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
-      if (gesture === 'choice') {
+      if (scenario === 'choice') {
         await page.mouse.down();
       }
-      await page.evaluate(
-        ({ to, via, held }) => {
-          const { canvas } = window.runtimeLab;
+      const held = scenario === 'drag' || scenario === 'choice';
+      const hover = await page.evaluate(
+        ({ to, via, held, scenario }) => {
+          const { canvas, engine, gl } = window.runtimeLab;
           const sample = ({ x, y }: typeof to) =>
             new PointerEvent('pointermove', {
               clientX: x,
               clientY: y,
               bubbles: true,
               composed: true,
+              cancelable: true,
               pointerType: 'mouse',
               isPrimary: true,
               pointerId: 1,
@@ -205,19 +214,44 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
             });
           const event = sample(to);
           Object.defineProperty(event, 'getCoalescedEvents', {
-            value: () => [sample(via), sample(to)],
+            value() {
+              // An explicit highlight may supersede native hover without
+              // removing any samples from the trip through the scene.
+              if (scenario === 'consumed') {
+                event.preventDefault();
+              } else if (scenario === 'host hover') {
+                engine.interaction.setHover('n2');
+              } else if (scenario === 'view hover') {
+                const lost = gl.isContextLost.bind(gl);
+                Object.defineProperty(gl, 'isContextLost', {
+                  configurable: true,
+                  value() {
+                    Reflect.deleteProperty(gl, 'isContextLost');
+                    engine.interaction.setHover('n2');
+                    return lost();
+                  },
+                });
+              }
+              return [sample(via), sample(to)];
+            },
           });
           canvas.parentElement!.dispatchEvent(event);
+          return engine.interaction.hoveredId;
         },
-        { to, via, held: gesture !== 'armed' },
+        { to, via, held, scenario },
       );
-      if (gesture === 'armed') {
+      if (scenario === 'host hover' || scenario === 'view hover') {
+        expect(hover).toBe('n2');
+      } else if (scenario === 'consumed') {
+        expect(hover).toBeNull();
+      }
+      if (!held) {
         await page.mouse.down();
       }
       await page.mouse.up();
       await step(page);
       expect(await snapshot(page), JSON.stringify(via)).toMatchObject(
-        accept ? swapped : { ...original, preview: null },
+        accept && scenario !== 'consumed' ? swapped : { ...original, preview: null },
       );
     }
   });
@@ -237,9 +271,12 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
     'press',
     'repeat',
     'hover',
+    'prevented drag',
+    'prevented hover',
   ] as const) {
-    const repeat = phase === 'repeat' || phase === 'hover';
-    const held = phase !== 'press' && phase !== 'hover';
+    const prevented = phase === 'prevented drag' || phase === 'prevented hover';
+    const repeat = phase === 'repeat' || phase === 'hover' || prevented;
+    const held = phase !== 'press' && phase !== 'hover' && phase !== 'prevented hover';
     if (phase === 'capture') {
       await begin(page);
       await page.mouse.move(to.x, to.y);
@@ -254,12 +291,13 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
     await step(page);
     expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
     const invoked = await page.evaluate(
-      ({ phase, to, via, held, repeat }) => {
+      ({ phase, to, via, held, repeat, prevented }) => {
         const target = window.runtimeLab.canvas.parentElement!;
         const pointer = (type: string, p: typeof to, buttons: number) =>
           new PointerEvent(type, {
             bubbles: true,
             composed: true,
+            cancelable: true,
             pointerType: 'mouse',
             pointerId: 1,
             isPrimary: true,
@@ -276,7 +314,11 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
           }
           ran = true;
           if (phase === 'move' || repeat) {
-            target.dispatchEvent(move(repeat ? via : to));
+            const event = move(repeat ? via : to);
+            if (prevented) {
+              event.preventDefault();
+            }
+            target.dispatchEvent(event);
           } else {
             if (!held) {
               target.dispatchEvent(pointer('pointerdown', to, 1));
@@ -316,14 +358,14 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
           target.hasPointerCapture = capture;
         }
       },
-      { phase, via, to, held, repeat },
+      { phase, via, to, held, repeat, prevented },
     );
     expect(invoked, phase).toBe(true);
     if (repeat) {
-      // The nested move ended on the third node. Check before another
-      // event can refresh the pointer.
+      // Preserve the nested move or its rejection until the next event.
       await step(page);
-      expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n2');
+      const hover = await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId);
+      expect(hover, phase).toBe(prevented ? null : 'n2');
     }
     if (held) {
       await page.mouse.up();
