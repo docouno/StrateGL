@@ -71,6 +71,7 @@ vi.mock('../src/runtime/input.js', () => ({
       revision: 0,
       cancel: () => false,
       prepare() {},
+      commit() {},
       release() {},
     },
     detach() {},

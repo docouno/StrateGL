@@ -2095,6 +2095,9 @@ export function installEngine(
       directDetail = detail;
       const committedInput = input!;
       const committedPresentation = presentation!;
+      // A release can reenter at the first context or surface check below.
+      // Its admission must already reflect the markers in this frame.
+      committedInput.placement.commit();
       committedPresentation.commit();
       committedFrame = true;
       pendingFrameFlush = true;

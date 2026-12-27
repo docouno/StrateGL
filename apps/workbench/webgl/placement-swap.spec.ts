@@ -381,7 +381,12 @@ test('rejects a covered arrow even when both nodes and the release pixel stay ex
   await placementPage(page, { count: 4, swap: true });
   const from = await point(page, 1.5, 1.5);
   const to = await point(page, 3.5, 1.5);
-  for (const x of [from.x - 7, to.x + 7]) {
+  for (const [phase, x] of [
+    ['release', from.x - 7],
+    ['release', to.x + 7],
+    ['frame', to.x + 7],
+    ['clear', to.x + 100],
+  ] as const) {
     await drag(page, from, to);
     await step(page);
     expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
@@ -402,13 +407,48 @@ test('rejects a covered arrow even when both nodes and the release pixel stay ex
       },
       { x, y: to.y },
     );
+    if (phase !== 'release') {
+      // Remove the cover and release at the first context check after the
+      // new frame becomes observable. Only the arrows in that frame count.
+      const dropped = await cover.evaluate((node, to) => {
+        const { engine, canvas, gl, step } = window.runtimeLab;
+        const { frameId, submittedInstances } = engine.getStats();
+        const lost = gl.isContextLost.bind(gl);
+        let removed: number | undefined;
+        engine.setDebug({});
+        gl.isContextLost = () => {
+          const stats = engine.getStats();
+          if (stats.frameId !== frameId && removed === undefined) {
+            removed = submittedInstances - stats.submittedInstances;
+            node.remove();
+            canvas.parentElement!.dispatchEvent(
+              new PointerEvent('pointerup', {
+                bubbles: true,
+                composed: true,
+                pointerType: 'mouse',
+                pointerId: 1,
+                isPrimary: true,
+                clientX: to.x,
+                clientY: to.y,
+              }),
+            );
+          }
+          return lost();
+        };
+        try {
+          step();
+          return removed;
+        } finally {
+          Reflect.deleteProperty(gl, 'isContextLost');
+        }
+      }, to);
+      expect(dropped, phase).toBe(phase === 'clear' ? 0 : 16);
+    }
     await page.mouse.up();
     await step(page);
-    expect(await snapshot(page)).toMatchObject({
-      ...original,
-      preview: null,
-      last: { swap: null },
-    });
+    expect(await snapshot(page), phase).toMatchObject(
+      phase === 'clear' ? swapped : { ...original, preview: null, last: { swap: null } },
+    );
     await cover.evaluate((node) => node.remove());
     await cover.dispose();
   }

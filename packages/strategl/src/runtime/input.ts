@@ -797,7 +797,6 @@ export function attachRuntimeInput(
       preparedHoverSample = -1;
     },
     commit(): void {
-      placement.commit();
       navigation.recheck();
       if (taps.length) {
         const wasDraining = draining;
