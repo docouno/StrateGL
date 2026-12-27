@@ -813,8 +813,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   }
 
   // A new hit at the same pointer position can come from the host moving
-  // its surface. Never replace a displayed or refused pair without pointer
-  // travel, except when an unrendered unavailable frame becomes ready on the same pair.
+  // its surface. Never replace a displayed destination or refused pair without
+  // pointer travel, except when an unrendered unavailable frame becomes ready
+  // on the same pair.
   function stationaryPair(s: Gesture, x: number, y: number) {
     if (s.x !== x || s.y !== y) {
       return undefined;
@@ -822,7 +823,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (s.shown?.swap || s.shown?.reason === 'denied') {
       return s.shown;
     }
-    return s.intent && s.intentPair ? s.intent : undefined;
+    return s.intent && (s.intentPair || (s.intent.target && !s.intent.reason))
+      ? s.intent
+      : undefined;
   }
 
   function readyRecovery(
@@ -919,7 +922,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     if (
       (s.choice && !matches(s.choice, next)) ||
-      (stationary && !matches(stationary, next) && !readyRecovery(stationary, next, unrendered)) ||
+      (stationary &&
+        !matches(stationary, next) &&
+        !readyRecovery(stationary, next, unrendered) &&
+        !(releasing && !stationary.swap && !stationary.reason && next.reason)) ||
       (initial && !sameDestination(initial, next))
     ) {
       finish(s, 'cancelled');
@@ -1360,7 +1366,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           if (currentStep(s, step)) {
             if (!matches(intent, hit)) {
-              if (!intent.reason || (s.intentPair && !hit.reason) || s.choice || s.resynced) {
+              if (
+                !intent.reason ||
+                (s.intentPair && !hit.reason) ||
+                s.phase === 'choice' ||
+                s.resynced
+              ) {
                 finish(s, 'cancelled');
               } else {
                 s.resynced = true;

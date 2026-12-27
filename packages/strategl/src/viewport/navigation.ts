@@ -590,6 +590,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       armedMove = undefined;
       return;
     }
+    if (!event) {
+      armedLastMove = undefined;
+    }
     if (armedMove !== undefined) {
       armedMove = undefined;
       pointer.missMove();
@@ -606,17 +609,21 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const sample = cancelled ? cancelled.hoverSample : pointer?.hoverSample;
     interruptStart(event.pointerId);
     let index = contactIndex(event.pointerId);
-    if (index < 0) {
-      const armedPrior = armedMoves?.get(event);
-      if (armedPrior !== undefined) {
-        armedMoves!.delete(event);
-        if (armedLastMove !== event || (pointer?.active && armedPrior !== pointer.gestureToken)) {
-          if (pointer?.active && armedPrior === pointer.gestureToken) {
-            flushArmedMove();
-          }
-          return;
+    const armedPrior = armedMoves?.get(event);
+    if (armedPrior !== undefined) {
+      armedMoves!.delete(event);
+      if (
+        index >= 0 ||
+        armedLastMove !== event ||
+        (pointer?.active && armedPrior !== pointer.gestureToken)
+      ) {
+        if (index < 0 && pointer?.active && armedPrior === pointer.gestureToken) {
+          flushArmedMove();
         }
+        return;
       }
+    }
+    if (index < 0) {
       flushArmedMove(event);
       if (currentHover(intent, sample)) {
         reportHover(event);
@@ -682,7 +689,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       sy = scaleY;
     if (contacts.length === 1) {
       const samples =
-        !superseded && (c.action || (!dragging && !exceedsRadius(event.clientX, event.clientY)))
+        (!superseded && c.action) ||
+        (!dragging && !c.action?.blocksTap && !exceedsRadius(event.clientX, event.clientY))
           ? event.getCoalescedEvents?.()
           : undefined;
       if (contacts.length !== 1 || contacts[0] !== c) {
@@ -1209,6 +1217,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   surface.addEventListener(
     'pointermove',
     guardMotion(move, (event) => {
+      const armedPrior = armedMoves?.get(event);
+      if (
+        armedPrior !== undefined &&
+        (contacts.length > 0 ||
+          armedLastMove !== event ||
+          (pointer?.active && armedPrior !== pointer.gestureToken))
+      ) {
+        return 'skip';
+      }
       const prior = cancelHover?.get(event);
       if (!prior) {
         return 'remember';

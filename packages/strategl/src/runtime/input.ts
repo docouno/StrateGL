@@ -343,6 +343,10 @@ export function attachRuntimeInput(
     return sample;
   }
 
+  function keepHoverAt(revision: number, sample: number): () => boolean {
+    return () => hover.revision === revision && hoverSample === sample;
+  }
+
   function startTap(event: PointerEvent, expectedToken?: number): Press | null {
     const hoverRevision = hover.revision;
     const sample = hoverSample;
@@ -373,9 +377,7 @@ export function attachRuntimeInput(
       hit,
       x,
       y,
-      placement.active
-        ? () => hover.revision === hoverRevision && hoverSample === sample
-        : undefined,
+      placement.active ? keepHoverAt(hoverRevision, sample) : undefined,
     );
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
