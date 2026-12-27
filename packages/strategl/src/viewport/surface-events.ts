@@ -54,6 +54,15 @@ export function pathHasControl(path: EventTarget[], view: BrowserWindow): boolea
   return origin?.isContentEditable === true || origin instanceof view.HTMLDetailsElement;
 }
 
+/** Inspect the event path before trusting the host's final decision.
+ * Even a control's DOM accessors may cancel the current event. */
+export function acceptsSurfacePointer(event: PointerEvent, view: BrowserWindow): boolean {
+  if (event.defaultPrevented) {
+    return false;
+  }
+  return !pathHasControl(event.composedPath(), view) && !event.defaultPrevented;
+}
+
 export function acceptsSurfaceKey(
   event: KeyboardEvent,
   surface: HTMLElement,

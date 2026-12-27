@@ -8,7 +8,11 @@ import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { attachNavigation, type PointerAction } from '../viewport/navigation.js';
-import { pathHasControl, type SurfaceKeys } from '../viewport/surface-events.js';
+import {
+  acceptsSurfacePointer,
+  pathHasControl,
+  type SurfaceKeys,
+} from '../viewport/surface-events.js';
 import type { AssemblyDetail } from '../world/types.js';
 import { createPlacementInput, type PlacementHost } from './placement-input.js';
 import type { Previews } from './previews.js';
@@ -93,6 +97,8 @@ export function attachRuntimeInput(
   let generation = 0;
   let draining = false;
   let pointerKnown = false;
+  let captureMoves: WeakSet<PointerEvent> | undefined;
+  let motionToken = -1;
   let pointerX = 0;
   let pointerY = 0;
   const native = getNativeInput(controller);
@@ -290,10 +296,25 @@ export function attachRuntimeInput(
     }
   }
 
-  function remember(x: number, y: number, accepted = true): number {
-    if (!accepted) {
-      clearPointerLocation();
-      return hoverSample;
+  function acceptsHover(event: PointerEvent, sample: number): boolean {
+    // Navigation has already admitted the press and prevented native focus.
+    const accepted = event.type === 'pointerdown' || acceptsSurfacePointer(event, view);
+    if (!accepted && isCurrentPointer(sample)) {
+      pointerKnown = false;
+    }
+    return accepted;
+  }
+
+  function remember(x: number, y: number, event?: PointerEvent): number {
+    // The pending-capture check and the surface can see the same move.
+    // A host hover set between them already owns this sample.
+    if (event) {
+      if (event.currentTarget === view) {
+        (captureMoves ??= new WeakSet()).add(event);
+      } else if (captureMoves?.delete(event)) {
+        return hoverSample;
+      }
+      motionToken = hover.revision - generation;
     }
     // A new graph starts without a pointer. Explicit scenes retain the
     // pointer across replacements, including a move or exit before draw.
@@ -306,7 +327,11 @@ export function attachRuntimeInput(
     pointerX = x;
     pointerY = y;
     hover.pending = true;
-    return hoverSample;
+    const sample = hoverSample;
+    if (event) {
+      acceptsHover(event, sample);
+    }
+    return sample;
   }
 
   function startTap(event: PointerEvent, expectedToken?: number): Press | null {
@@ -582,27 +607,28 @@ export function attachRuntimeInput(
     if (disposed) {
       return;
     }
+    // A held edit below the drag threshold already has a sample. Its
+    // capture check may have settled hover before navigation even ran.
+    const captured = held && placement.active;
+    if (captured && motionToken !== hover.revision - generation) {
+      return;
+    }
     const hoverToken = ++hover.revision - generation;
     const x = event?.clientX ?? 0;
     const y = event?.clientY ?? 0;
-    const sample = remember(x, y, !!event);
+    if (!event) {
+      clearPointerLocation();
+    } else if (!captured) {
+      remember(x, y);
+    }
+    const sample = hoverSample;
     // The host can set its own highlight while we read the event or the
     // view. Only a newer pointer sample or gesture supersedes the trip.
     const gesture = !event || event.pointerType === 'mouse' ? placement.token : 0;
     const samples =
       gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
-    // Navigation has already admitted the press and prevented native focus.
-    const accepted =
-      event &&
-      (event.type === 'pointerdown' ||
-        (!event.defaultPrevented && !pathHasControl(event.composedPath(), view)));
-    if (!isCurrentPointer(sample)) {
-      return;
-    }
-    if (!accepted) {
-      pointerKnown = false;
-    }
-    if (!options.view() || !isCurrentPointer(sample)) {
+    const accepted = event && acceptsHover(event, sample);
+    if (!isCurrentPointer(sample) || !options.view() || !isCurrentPointer(sample)) {
       return;
     }
     const active = gesture !== 0 && gesture === placement.token;
@@ -653,6 +679,12 @@ export function attachRuntimeInput(
     },
     get gestureToken() {
       return placement.token;
+    },
+    rejectMotion() {
+      // Consumption revokes the location. Only the original hover
+      // intent can still publish an exit for this sample.
+      pointerKnown = false;
+      return motionToken;
     },
     clearPointer() {
       if (!disposed) {

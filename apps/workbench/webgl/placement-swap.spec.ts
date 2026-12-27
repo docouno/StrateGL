@@ -163,6 +163,69 @@ for (const hook of [
   });
 }
 
+test('honors cancellation while reading a choice event or releasing capture', async ({ page }) => {
+  await placementPage(page, { count: 4, swap: true });
+  const to = await point(page, 3.5, 1.5);
+  for (const [type, hook] of [
+    ['pointerdown', 'composedPath'],
+    ['pointerdown', 'getBoundingClientRect'],
+    ['pointerup', 'composedPath'],
+    ['pointerup', 'releasePointerCapture'],
+  ] as const) {
+    await begin(page);
+    await page.mouse.move(to.x, to.y);
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+    const trace = await page.evaluateHandle(
+      ({ type, hook }) => {
+        const surface = window.runtimeLab.canvas.parentElement!;
+        const result = { cancelled: false };
+        surface.addEventListener(
+          type,
+          (event) => {
+            const owner = hook === 'composedPath' ? event : surface;
+            const original =
+              hook === 'composedPath'
+                ? event.composedPath.bind(event)
+                : surface[hook].bind(surface);
+            Object.defineProperty(owner, hook, {
+              configurable: true,
+              value: (id: number) => {
+                Reflect.deleteProperty(owner, hook);
+                event.preventDefault();
+                result.cancelled = event.defaultPrevented;
+                const value = original(id);
+                const { engine } = window.runtimeLab;
+                if (hook === 'releasePointerCapture') {
+                  engine.placement!.cancel();
+                  engine.placement!.begin('n3');
+                } else if (type === 'pointerup') {
+                  engine.interaction.setHover('n3');
+                }
+                return value;
+              },
+            });
+          },
+          { capture: true, once: true },
+        );
+        return result;
+      },
+      { type, hook },
+    );
+    await page.mouse.click(to.x, to.y);
+    await step(page);
+    expect(await trace.jsonValue(), type + ' ' + hook).toEqual({ cancelled: true });
+    await trace.dispose();
+    if (hook === 'releasePointerCapture') {
+      expect((await snapshot(page)).preview?.nodeId).toBe('n3');
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.cancel())).toBe(true);
+    } else if (type === 'pointerup') {
+      expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n3');
+    }
+    expect(await snapshot(page), type + ' ' + hook).toMatchObject({ ...original, preview: null });
+  }
+});
+
 for (const scenario of [
   'drag',
   'armed',
@@ -170,6 +233,7 @@ for (const scenario of [
   'host hover',
   'view hover',
   'consumed',
+  'consumed path',
 ] as const) {
   test(`processes intermediate samples in one pointermove before release (${scenario})`, async ({
     page,
@@ -213,6 +277,13 @@ for (const scenario of [
               buttons: held ? 1 : 0,
             });
           const event = sample(to);
+          if (scenario === 'consumed path') {
+            const path = event.composedPath.bind(event);
+            event.composedPath = () => {
+              event.preventDefault();
+              return path();
+            };
+          }
           Object.defineProperty(event, 'getCoalescedEvents', {
             value() {
               // An explicit highlight may supersede native hover without
@@ -242,7 +313,7 @@ for (const scenario of [
       );
       if (scenario === 'host hover' || scenario === 'view hover') {
         expect(hover).toBe('n2');
-      } else if (scenario === 'consumed') {
+      } else if (scenario.startsWith('consumed')) {
         expect(hover).toBeNull();
       }
       if (!held) {
@@ -251,9 +322,99 @@ for (const scenario of [
       await page.mouse.up();
       await step(page);
       expect(await snapshot(page), JSON.stringify(via)).toMatchObject(
-        accept && scenario !== 'consumed' ? swapped : { ...original, preview: null },
+        accept && !scenario.startsWith('consumed') ? swapped : { ...original, preview: null },
       );
     }
+  });
+}
+
+for (const [mode, phases] of [
+  ['press', ['capture']],
+  ['drag', ['samples', 'rect']],
+  ['choice', ['samples', 'rect']],
+  ['consumed drag', ['consume']],
+  ['consumed press', ['sync']],
+] as const) {
+  test(`respects an explicit hover while reading captured movement in ${mode}`, async ({
+    page,
+  }) => {
+    const tap = mode.endsWith('press');
+    await placementPage(page, { count: 4, swap: true, controlledHover: mode === 'consumed press' });
+    const from = await point(page, 1.5, 1.5);
+    const to = tap ? from : await point(page, 3.5, 1.5);
+    if (mode === 'choice') {
+      await begin(page);
+      await page.mouse.move(to.x, to.y);
+      await step(page);
+      await page.mouse.down();
+    } else {
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      if (!tap) {
+        await page.mouse.move(to.x, to.y);
+        await step(page);
+      }
+    }
+    for (const [i, phase] of phases.entries()) {
+      await page.evaluate((phase) => {
+        const { canvas, engine } = window.runtimeLab;
+        const surface = canvas.parentElement!;
+        if (phase !== 'sync') {
+          engine.interaction.setHover('n1');
+        }
+        window.placementLab.hovers.length = 0;
+        if (phase === 'rect' || phase === 'capture') {
+          const key = phase === 'rect' ? 'getBoundingClientRect' : 'hasPointerCapture';
+          const original = surface[key].bind(surface);
+          Object.defineProperty(surface, key, {
+            configurable: true,
+            value: (id: number) => {
+              Reflect.deleteProperty(surface, key);
+              engine.interaction.setHover('n3');
+              return original(id);
+            },
+          });
+        } else {
+          surface.addEventListener(
+            'pointermove',
+            (event) => {
+              Object.defineProperty(event, 'getCoalescedEvents', {
+                value: () => {
+                  if (phase === 'consume' || phase === 'sync') {
+                    event.preventDefault();
+                  }
+                  if (phase === 'sync') {
+                    engine.interaction.sync({ hover: 'n3' });
+                  } else {
+                    engine.interaction.setHover('n3');
+                  }
+                  return [event];
+                },
+              });
+            },
+            { capture: true, once: true },
+          );
+        }
+      }, phase);
+      await page.mouse.move(to.x + 1 + i, to.y);
+      await step(page);
+      await step(page);
+      const result = await page.evaluate(() => ({
+        id: window.runtimeLab.engine.interaction.hoveredId,
+        events: window.placementLab.hovers.map((e) => e.next?.id ?? null),
+      }));
+      // A late sync for a pending proposal rechecks the latest position.
+      // A consumed move leaves no position to propose.
+      expect(result, phase).toEqual({ id: 'n3', events: [phase === 'sync' ? null : 'n3'] });
+    }
+    await page.mouse.up();
+    await step(page);
+    const expected = tap
+      ? { ...original, selections: 1 }
+      : mode === 'consumed drag'
+        ? original
+        : swapped;
+    expect(await snapshot(page)).toMatchObject(expected);
   });
 }
 
@@ -273,10 +434,13 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
     'hover',
     'prevented drag',
     'prevented hover',
+    'button drag',
+    'button hover',
   ] as const) {
-    const prevented = phase === 'prevented drag' || phase === 'prevented hover';
-    const repeat = phase === 'repeat' || phase === 'hover' || prevented;
-    const held = phase !== 'press' && phase !== 'hover' && phase !== 'prevented hover';
+    const button = phase.startsWith('button');
+    const prevented = phase.startsWith('prevented');
+    const repeat = phase === 'repeat' || phase === 'hover' || prevented || button;
+    const held = phase !== 'press' && !phase.endsWith('hover');
     if (phase === 'capture') {
       await begin(page);
       await page.mouse.move(to.x, to.y);
@@ -291,7 +455,7 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
     await step(page);
     expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
     const invoked = await page.evaluate(
-      ({ phase, to, via, held, repeat, prevented }) => {
+      ({ phase, to, via, held, repeat, prevented, button }) => {
         const target = window.runtimeLab.canvas.parentElement!;
         const pointer = (type: string, p: typeof to, buttons: number) =>
           new PointerEvent(type, {
@@ -318,7 +482,14 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
             if (prevented) {
               event.preventDefault();
             }
-            target.dispatchEvent(event);
+            if (button) {
+              const control = document.createElement('button');
+              target.append(control);
+              control.dispatchEvent(event);
+              control.remove();
+            } else {
+              target.dispatchEvent(event);
+            }
           } else {
             if (!held) {
               target.dispatchEvent(pointer('pointerdown', to, 1));
@@ -358,14 +529,14 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
           target.hasPointerCapture = capture;
         }
       },
-      { phase, via, to, held, repeat, prevented },
+      { phase, via, to, held, repeat, prevented, button },
     );
     expect(invoked, phase).toBe(true);
     if (repeat) {
       // Preserve the nested move or its rejection until the next event.
       await step(page);
       const hover = await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId);
-      expect(hover, phase).toBe(prevented ? null : 'n2');
+      expect(hover, phase).toBe(prevented || button ? null : 'n2');
     }
     if (held) {
       await page.mouse.up();

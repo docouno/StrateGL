@@ -26,6 +26,75 @@ const automatic = { slot: slot(1, 1), pinned: false };
 const original = { place: automatic, revision: 0, changes: [], proposals: 0 };
 const moved = { slot: slot(1, 19), pinned: true };
 
+for (const enabled of [false, true]) {
+  test(`never taps during unclassified pointer travel, placement=${enabled}`, async ({ page }) => {
+    await placementPage(page, { count: 4, enabled, swap: true });
+    const from = await point(page, 1.5, 1.5);
+    const to = await point(page, 3.5, 1.5);
+    for (const phase of ['rect', 'samples', 'return'] as const) {
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      const ran = await page.evaluate(
+        ({ from, to, phase }) => {
+          const surface = window.runtimeLab.canvas.parentElement!;
+          const event = (p: typeof to, up = false) =>
+            new PointerEvent(up ? 'pointerup' : 'pointermove', {
+              bubbles: true,
+              composed: true,
+              cancelable: true,
+              pointerType: 'mouse',
+              pointerId: 1,
+              isPrimary: true,
+              clientX: p.x,
+              clientY: p.y,
+              buttons: up ? 0 : 1,
+            });
+          let released = false;
+          const release = () => {
+            if (!released) {
+              released = true;
+              surface.dispatchEvent(event(from, true));
+            }
+          };
+          const move = event(phase === 'return' ? from : to);
+          if (phase === 'rect') {
+            const rect = surface.getBoundingClientRect.bind(surface);
+            surface.getBoundingClientRect = () => {
+              release();
+              return rect();
+            };
+          } else {
+            Object.defineProperty(move, 'getCoalescedEvents', {
+              value: () => {
+                release();
+                return [event(to), move];
+              },
+            });
+          }
+          try {
+            surface.dispatchEvent(move);
+            return released;
+          } finally {
+            if (phase === 'rect') {
+              Reflect.deleteProperty(surface, 'getBoundingClientRect');
+            }
+          }
+        },
+        { from, to, phase },
+      );
+      expect(ran, phase).toBe(true);
+      await page.mouse.up();
+      await step(page);
+      expect(await state(page), phase).toMatchObject({ proposals: 0, changes: [] });
+    }
+    // A fully classified trip at the inclusive radius is still a tap.
+    await drag(page, from, { ...from, x: from.x + 4 });
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject({ selection: ['n0'], proposals: 1, changes: [] });
+  });
+}
+
 for (const mode of ['plan', 'isometric'] as const) {
   for (const adaptive of [false, true]) {
     test(`moves directly and by pointing in ${mode} with adaptive=${adaptive}`, async ({

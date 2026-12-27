@@ -66,7 +66,7 @@ interface SurfaceInput {
     detail?: AssemblyDetail,
   ): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
-  remember(x: number, y: number, accepted?: boolean): number;
+  remember(x: number, y: number, event?: PointerEvent): number;
   preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
@@ -867,12 +867,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!current(s) || s.phase === 'released') {
       return;
     }
-    // A captured choice can end on an intermediate sample. Preserve the
-    // last position for hover even if we never reach the final hit test.
-    if (s.phase !== 'armed') {
-      s.moved = true;
-      input.remember(x, y);
-    }
     return probe(s, samples, x, y) ? travel(s, x, y, dragging) : undefined;
   }
 
@@ -1067,20 +1061,26 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return handle(event);
         }
         const previous = moving;
-        if (previous === s && (s.phase === 'choice' || s.intent?.swap)) {
-          // Neither move may reach the usual hover path once we release
-          // capture. Retain the newest position before notifying the host.
-          if (
-            event.pointerType === 'mouse' &&
-            (s.phase === 'armed' || event.pointerId === s.pointer)
-          ) {
-            input.remember(event.clientX, event.clientY, !event.defaultPrevented);
-          }
-          finish(s, 'cancelled');
-          return;
-        }
+        const nested = previous === s && (s.phase === 'choice' || s.intent?.swap);
         moving = s;
         try {
+          // Register the physical sample before capture, geometry or
+          // coalesced reads can deliver a newer hover or end the gesture.
+          if (
+            event.pointerType === 'mouse' &&
+            (event.pointerId === s.pointer || (nested && s.phase === 'armed'))
+          ) {
+            const step = s.step;
+            s.moved = true;
+            input.remember(event.clientX, event.clientY, event);
+            if (!currentStep(s, step)) {
+              return;
+            }
+          }
+          if (nested) {
+            finish(s, 'cancelled');
+            return;
+          }
           handle(event);
         } catch (error) {
           fail(s, error);
