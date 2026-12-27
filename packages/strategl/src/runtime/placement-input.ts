@@ -79,7 +79,11 @@ type MousePress = Pick<
 >;
 
 interface PlacementInput {
-  guardMotion(this: void, handle: PointerMotion): PointerMotion;
+  guardMotion(
+    this: void,
+    handle: PointerMotion,
+    remember?: (event: PointerEvent) => boolean,
+  ): PointerMotion;
   readonly active: boolean;
   readonly token: number;
   begin(nodeId: string): PlacementReason | null;
@@ -113,6 +117,7 @@ interface PlacementInput {
 
 interface Destination {
   readonly swap?: PlacementPreview['swap'];
+  readonly pair?: boolean;
   readonly target: NodeSlot | null;
   readonly reason: PlacementReason | null;
 }
@@ -139,6 +144,7 @@ interface Gesture {
   choice?: Destination;
   choiceSwap?: PlacementPreview['swap'] | undefined;
   intent?: PlacementPreview;
+  intentPair?: boolean;
   reported?: PlacementPreview;
   shown: PlacementPreview | undefined;
   evaluated?: PlacementPreview | undefined;
@@ -413,7 +419,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           !participantVisible(input, s, s.camera, view, detail, stillCurrent) ||
           !pairVisible(s, swap, stillCurrent, view, detail, false, sample)
         ) {
-          return { target, reason: 'unavailable' };
+          return { target, reason: 'unavailable', pair: true };
         }
         return { target, reason: null, swap };
       }
@@ -471,7 +477,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (lost && stillCurrent()) {
       finish(s, 'cancelled');
     }
-    return reason ? { target: next.target, reason } : next;
+    return reason ? { target: next.target, reason, pair: true } : next;
   }
 
   function matches(intent: Destination, hit: Destination) {
@@ -529,6 +535,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return false;
     }
     if (sameDestination(s.intent, next)) {
+      if (next.swap || next.pair) {
+        s.intentPair = true;
+      }
       // Captured moves bypass normal hover handling. Different objects can
       // produce the same refusal and thus no new preview to draw.
       if (over !== undefined && s.phase !== 'armed' && input.needsHover(over?.hit ?? null)) {
@@ -543,6 +552,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       swap: next.swap ?? null,
       reason: next.reason,
     });
+    s.intentPair = Boolean(next.swap || next.pair);
     s.shown = undefined;
     preview.revision++;
     host.invalidate();
@@ -794,7 +804,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   // A new hit at the same pointer position can come from the host moving
   // its surface. Never turn a displayed pair into a free move this way.
   function stationaryPair(s: Gesture, x: number, y: number) {
-    return s.x === x && s.y === y && (s.shown?.swap || s.shown?.reason === 'denied')
+    return s.x === x &&
+      s.y === y &&
+      (s.shown?.swap ||
+        s.shown?.reason === 'denied' ||
+        (s.shown && s.shown === s.intent && s.intentPair))
       ? s.shown
       : undefined;
   }
@@ -879,7 +893,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       finish(s, 'cancelled');
       return;
     }
-    if (releasing && (s.intent?.swap || s.intent?.reason === 'denied' || next.swap)) {
+    if (
+      releasing &&
+      (s.intent?.swap || s.intentPair || s.intent?.reason === 'denied' || next.swap)
+    ) {
       // Neither a new exchange nor a free move may replace the displayed
       // exchange during release. Preserve the refusal if permission was denied.
       if (!s.intent || !matches(s.intent, next)) {
@@ -1126,7 +1143,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   return {
     // Capture checks, layout and coalesced events can all dispatch another
     // input before we know whether this trip left the displayed pair.
-    guardMotion(handle) {
+    guardMotion(handle, remember) {
       return (event) => {
         const s = gesture;
         if (!s) {
@@ -1140,7 +1157,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           // coalesced reads can deliver a newer hover or end the gesture.
           if (
             event.pointerType === 'mouse' &&
-            (event.pointerId === s.pointer || (nested && s.phase === 'armed'))
+            (event.pointerId === s.pointer || (nested && s.phase === 'armed')) &&
+            (!remember || remember(event))
           ) {
             const step = s.step;
             s.moved = true;

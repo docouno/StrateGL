@@ -15,7 +15,7 @@ interface Contact {
   valid: boolean;
   readonly action: PointerAction | undefined;
   readonly pendingCapture: AbortController | undefined;
-  pendingMove?: PointerEvent | null | undefined;
+  pendingMove: PointerEvent | null | undefined;
   releasing?: boolean;
 }
 
@@ -48,7 +48,7 @@ export interface PointerAction {
 export type PointerMotion = (event: PointerEvent) => void;
 
 interface PointerNavigation<Press> {
-  guardMotion(handle: PointerMotion): PointerMotion;
+  guardMotion(handle: PointerMotion, remember?: (event: PointerEvent) => boolean): PointerMotion;
   /** Shared with host hover commands, pointer exits and scene resets. */
   readonly hoverRevision: number;
   readonly hoverToken: number;
@@ -316,11 +316,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
 
   // A release can reenter before we know the distance or the targets
   // visited by this move. Never turn that unfinished trip into a tap.
-  function guardMotion(handle: PointerMotion): PointerMotion {
+  function guardMotion(
+    handle: PointerMotion,
+    remember?: (event: PointerEvent) => boolean,
+  ): PointerMotion {
     if (!pointer) {
       return handle;
     }
-    const receive = pointer.guardMotion(handle);
+    const receive = pointer.guardMotion(handle, remember);
     return (event) => {
       if (press === null || contacts[0]?.id !== event.pointerId) {
         return receive(event);
@@ -358,7 +361,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         pending.abort();
       }
     }
-    view.addEventListener('pointermove', guardMotion(verify), watch);
+    view.addEventListener(
+      'pointermove',
+      guardMotion(verify, (event) => {
+        const prior = cancelHover?.get(event);
+        return !prior || prior.hoverRevision === pointer?.hoverRevision;
+      }),
+      watch,
+    );
     view.addEventListener('pointerup', verify, watch);
     view.addEventListener('pointercancel', verify, watch);
     return pending;
@@ -479,7 +489,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     startingId = undefined;
     const sample = pointer?.hoverSample;
-    const contact = {
+    const contact: Contact = {
       id: event.pointerId,
       x,
       y,
@@ -487,6 +497,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       action: tap?.action,
       pendingCapture:
         tap?.action && event.isTrusted ? watchPendingCapture(event.pointerId) : undefined,
+      pendingMove: undefined,
     };
     contacts.push(contact);
     dragging = contacts.length > 1;
@@ -756,6 +767,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
+  function settleReleaseHover(
+    event: PointerEvent,
+    intent: number | undefined,
+    sample: number | undefined,
+    blocked: boolean,
+  ): void {
+    if (
+      !disposed &&
+      !pointer?.active &&
+      contacts[0] === undefined &&
+      currentHover(intent, sample)
+    ) {
+      if (blocked || event.defaultPrevented) {
+        pointer?.clearHover();
+      } else {
+        reportHover(event);
+      }
+    }
+  }
+
   function up(event: PointerEvent): void {
     const captured = releases?.get(event);
     if (captured) {
@@ -766,7 +797,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index < 0) {
-      if (!captured && currentHover(intent, sample)) {
+      if (captured) {
+        settleReleaseHover(event, intent, sample, !acceptsSurfacePointer(event, view));
+      } else if (currentHover(intent, sample)) {
         reportHover(event);
       }
       return;
@@ -815,6 +848,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     unclassified ||= contact.pendingMove !== undefined;
     const live = contacts.indexOf(contact);
     if (live < 0) {
+      settleReleaseHover(event, intent, sample, blocked);
       return;
     }
     // Releasing capture can start a different edit, even in a new scene.
@@ -840,13 +874,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     if (owner !== pointer?.gestureToken) {
-      if (!pointer?.active && contacts[0] === undefined && currentHover(intent, sample)) {
-        if (blocked || event.defaultPrevented) {
-          pointer?.clearHover();
-        } else {
-          reportHover(event);
-        }
-      }
+      settleReleaseHover(event, intent, sample, blocked);
       return;
     }
     if (live !== index) {
@@ -945,7 +973,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   function cancel(event: PointerEvent, fallbackIntent?: number, fallbackSample?: number): void {
     const releasePrior = releases?.get(event);
     const cancelPrior = releasePrior ? undefined : cancelHover?.get(event);
-    if (cancelPrior && event.type !== 'pointermove') {
+    if (cancelPrior && fallbackIntent === undefined) {
       cancelHover!.delete(event);
     }
     const prior = releasePrior ?? cancelPrior;
@@ -1110,7 +1138,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   surface.addEventListener('pointerdown', down, options);
-  surface.addEventListener('pointermove', guardMotion(move), options);
+  surface.addEventListener(
+    'pointermove',
+    guardMotion(move, (event) => {
+      const prior = cancelHover?.get(event);
+      return (
+        !prior ||
+        prior.hoverSample === -1 ||
+        prior.contact === contacts[contactIndex(event.pointerId)]
+      );
+    }),
+    options,
+  );
   surface.addEventListener('pointerup', up, options);
   surface.addEventListener('pointercancel', cancel, options);
   surface.addEventListener('lostpointercapture', cancel, options);

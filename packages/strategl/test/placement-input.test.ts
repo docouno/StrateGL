@@ -3921,13 +3921,13 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
 
   // Occluding the pressed pixel after pointerdown blocks the pressed -> drag transition.
   hiddenPoint = undefined;
+  events.length = 0;
   const blockedDrag = press(210, 210)!;
   expect(input.active).toBe(true);
   hiddenPoint = { x: 210, y: 210 };
   blockedDrag.move(330, 210, true);
   expect(input.active).toBe(false);
-  expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
-  expect(events.at(-1)).toBeNull();
+  expect(events).toEqual([]);
 
   // Hide only the exact pointer pixel over n1 while leaving the rest of n1 exposed.
   hiddenPoint = undefined;
@@ -3941,6 +3941,31 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
   drag.release(330, 210, true, drag.captureRelease());
   expect(editor.revision).toBe(0);
   expect(input.active).toBe(false);
+
+  // Moving onto a visually unavailable physical swap pair and releasing directly
+  // onto a nearby free slot must not turn the refused pair into a free move.
+  hiddenPoint = undefined;
+  const occludedPair = press(210, 210)!;
+  occludedPair.move(330, 210, true);
+  expect(frame()).toBe(16);
+  hiddenPoint = { x: 331, y: 210 };
+  occludedPair.move(331, 210, true);
+  expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
+  occludedPair.release(330, 330, true, occludedPair.captureRelease());
+  expect(frame()).toBe(0);
+  expect(input.active).toBe(false);
+  expect(editor.revision).toBe(0);
+
+  // Control: explicitly moving onto the free slot before release still allows a free move.
+  hiddenPoint = { x: 331, y: 210 };
+  const freeAfterPair = press(210, 210)!;
+  freeAfterPair.move(331, 210, true);
+  expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
+  freeAfterPair.move(330, 330, true);
+  expect(events.at(-1)).toMatchObject({ reason: null, swap: null });
+  freeAfterPair.release(330, 330, true, freeAfterPair.captureRelease());
+  expect(frame()).toBe(8);
+  expect(editor.revision).toBe(1);
 });
 
 it('finishes an invalidated gesture synchronously on release before flush', () => {
@@ -3978,6 +4003,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
   const previews: (PlacementPreview | null)[] = [];
   let canSwapCalls = 0;
   let onCanSwap: (() => void) | undefined;
+  let onPreviewHook: ((value: PlacementPreview | null) => void) | undefined;
   const scene = prepareScene(packScene(layout), world, 'capture-throw-and-child-cover', {
     placement: {
       baseKey: 'capture-throw-and-child-cover',
@@ -3987,7 +4013,10 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         onCanSwap?.();
         return true;
       },
-      onPreview: (value) => previews.push(value),
+      onPreview: (value) => {
+        previews.push(value);
+        onPreviewHook?.(value);
+      },
     },
   });
   const camera = createViewportCamera({
@@ -4197,6 +4226,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       readonly trusted?: boolean;
       readonly capture?: boolean;
       readonly prevented?: boolean;
+      readonly buttons?: number;
     } = {},
   ) => {
     let stopped = false;
@@ -4205,7 +4235,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       pointerType: 'mouse',
       isPrimary: true,
       button: 0,
-      buttons: type === 'pointerup' || type === 'pointercancel' ? 0 : 1,
+      buttons: extra.buttons ?? (type === 'pointerup' || type === 'pointercancel' ? 0 : 1),
       clientX: x,
       clientY: y,
       altKey: false,
@@ -4236,8 +4266,9 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       setChunk() {},
       setOverlay() {},
     };
-    runtimeInput.placement.prepare(renderer, camera, undefined, 100, 'full');
+    const overlay = runtimeInput.placement.prepare(renderer, camera, undefined, 100, 'full');
     runtimeInput.placement.commit();
+    return overlay?.cost ?? 0;
   };
 
   try {
@@ -4343,13 +4374,15 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     ) => {
       if (type === 'choice') {
         expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
-        dispatch('pointermove', p1.x, p1.y, pointerId, { capture: true });
-        showFrame();
+        dispatch('pointermove', p1.x, p1.y, pointerId, { capture: true, buttons: 0 });
+        expect(showFrame(), `${type}/${mode}`).toBe(16);
+        expect(previews.at(-1)?.swap, `${type}/${mode}`).not.toBeNull();
         dispatch('pointerdown', p1.x, p1.y, pointerId, { capture: true });
       } else {
         dispatch('pointerdown', p0.x, p0.y, pointerId, { capture: true });
         dispatch('pointermove', p1.x, p1.y, pointerId, { capture: true });
-        showFrame();
+        expect(showFrame(), `${type}/${mode}`).toBe(16);
+        expect(previews.at(-1)?.swap, `${type}/${mode}`).not.toBeNull();
       }
       if (mode === 'nestedStopped') {
         let nestedFired = false;
@@ -4393,31 +4426,75 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     runCapturedMove('choice', 42, 'duringRelease');
     runCapturedMove('drag', 43, 'duringRelease');
 
-    // A stopped move during armed choice must revoke the prior swap frame until redrawn.
-    expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
-    dispatch('pointermove', p1.x, p1.y, 44, { capture: true });
-    showFrame();
-    const stopArmed = (event: Event) => {
-      win.removeEventListener('pointermove', stopArmed);
-      event.stopPropagation();
+    // A move dispatched inside releasePointerCapture also suppresses an ordinary tap.
+    controller.clearSelection('programmatic');
+    dispatch('pointerdown', p0.x, p0.y, 44, { capture: true });
+    surface.releasePointerCapture = (id: number) => {
+      Reflect.deleteProperty(surface, 'releasePointerCapture');
+      surface.captured.delete(id);
+      const stopMove = (event: Event) => {
+        win.removeEventListener('pointermove', stopMove);
+        event.stopPropagation();
+      };
+      win.addEventListener('pointermove', stopMove, { capture: true });
+      dispatch('pointermove', p1.x, p1.y, id, { capture: true });
     };
-    win.addEventListener('pointermove', stopArmed, { capture: true });
-    dispatch('pointermove', p2.x, p2.y, 44, { capture: true });
-    dispatch('pointermove', p1.x, p1.y, 44, { capture: true });
-    dispatch('pointerdown', p1.x, p1.y, 44, { capture: true });
-    dispatch('pointerup', p1.x, p1.y, 44, { capture: true });
-    expect(runtime.editor!.revision).toBe(0);
-    expect(runtimeInput.placement.active).toBe(false);
+    dispatch('pointerup', p0.x, p0.y, 44, { capture: true });
+    expect([...controller.selection]).toEqual([]);
+    // Positive control: normal click without nested move selects n0.
+    dispatch('pointerdown', p0.x, p0.y, 45, { capture: true });
+    dispatch('pointerup', p0.x, p0.y, 45, { capture: true });
+    expect([...controller.selection]).toEqual(['n0']);
+    controller.clearSelection('programmatic');
 
-    // Lost pending capture on pointerup or first pointermove and lostpointercapture
-    // must preserve a newer host setHover('n2'), while clearing hover when untouched.
+    // A stopped move during armed choice revokes the prior swap frame until redrawn,
+    // both with a return pointermove and on direct pointerdown without return motion.
+    for (const [idx, returnMove] of ([true, false] as const).entries()) {
+      const id = 46 + idx;
+      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+      dispatch('pointermove', p1.x, p1.y, id, { capture: true, buttons: 0 });
+      expect(showFrame(), `armed-${returnMove}`).toBe(16);
+      expect(previews.at(-1)?.swap, `armed-${returnMove}`).not.toBeNull();
+      const stopArmed = (event: Event) => {
+        win.removeEventListener('pointermove', stopArmed);
+        event.stopPropagation();
+      };
+      win.addEventListener('pointermove', stopArmed, { capture: true });
+      dispatch('pointermove', p2.x, p2.y, id, { capture: true, buttons: 0 });
+      if (returnMove) {
+        dispatch('pointermove', p1.x, p1.y, id, { capture: true, buttons: 0 });
+      }
+      dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+      dispatch('pointerup', p1.x, p1.y, id, { capture: true });
+      expect(runtime.editor!.revision, `armed-${returnMove}`).toBe(0);
+      expect(runtimeInput.placement.active, `armed-${returnMove}`).toBe(false);
+    }
+
+    // Lost pending capture on pointerup or first pointermove (with window capture registered
+    // BEFORE pointerdown OR inside hasPointerCapture) and lostpointercapture must preserve
+    // a newer host setHover('n2') across the next frame, while clearing hover when untouched.
     for (const [idx, kind] of (
-      ['pointerup', 'pointermove', 'lostpointercapture', 'untouched'] as const
+      [
+        'pointerup-before',
+        'pointermove-before',
+        'pointerup-hasCapture',
+        'pointermove-hasCapture',
+        'lostpointercapture',
+        'untouched',
+      ] as const
     ).entries()) {
       const id = 50 + idx;
       expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
-      dispatch('pointermove', p1.x, p1.y, id, { capture: true });
-      showFrame();
+      dispatch('pointermove', p1.x, p1.y, id, { capture: true, buttons: 0 });
+      expect(showFrame(), kind).toBe(16);
+      if (kind === 'pointerup-before' || kind === 'pointermove-before') {
+        const eventType = kind === 'pointermove-before' ? 'pointermove' : 'pointerup';
+        const setHover = () => {
+          win.removeEventListener(eventType, setHover);
+          controller.setHover('n2', 'programmatic');
+        };
+        win.addEventListener(eventType, setHover, { capture: true });
+      }
       dispatch('pointerdown', p1.x, p1.y, id, { capture: true, trusted: true });
       if (kind === 'lostpointercapture') {
         const setHover = () => {
@@ -4427,27 +4504,33 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         win.addEventListener('lostpointercapture', setHover, { capture: true });
         dispatch('lostpointercapture', p1.x, p1.y, id, { capture: true, trusted: true });
         expect(controller.hoveredId, kind).toBe('n2');
+        expect(runtimeInput.hoverPending, kind).toBe(false);
         expect(runtimeInput.placement.active, kind).toBe(false);
         continue;
       }
       surface.captured.delete(id);
-      if (kind !== 'untouched') {
-        const eventType = kind;
-        const setHover = () => {
-          win.removeEventListener(eventType, setHover);
+      if (kind === 'pointerup-hasCapture' || kind === 'pointermove-hasCapture') {
+        surface.hasPointerCapture = (capturedId: number) => {
+          Reflect.deleteProperty(surface, 'hasPointerCapture');
           controller.setHover('n2', 'programmatic');
+          return surface.captured.has(capturedId);
         };
-        win.addEventListener(eventType, setHover, { capture: true });
       }
-      dispatch(kind === 'pointermove' ? 'pointermove' : 'pointerup', p1.x, p1.y, id, {
+      const eventType = kind.startsWith('pointermove') ? 'pointermove' : 'pointerup';
+      dispatch(eventType, p1.x, p1.y, id, {
         capture: true,
         trusted: true,
       });
+      Reflect.deleteProperty(surface, 'hasPointerCapture');
       expect(runtimeInput.placement.active, kind).toBe(false);
       expect(controller.hoveredId, kind).toBe(kind === 'untouched' ? null : 'n2');
+      if (kind !== 'untouched') {
+        expect(runtimeInput.hoverPending, kind).toBe(false);
+      }
     }
 
-    // pointerup where releasePointerCapture calls only editor.cancel() clears hover on prevented release.
+    // pointerup where releasePointerCapture or capture-phase listener calls only editor.cancel()
+    // clears hover on prevented release and refreshes hover on normal release.
     controller.setHover('n1', 'programmatic');
     dispatch('pointerdown', p0.x, p0.y, 60, { capture: true });
     surface.releasePointerCapture = () => {
@@ -4457,52 +4540,94 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     dispatch('pointerup', p0.x, p0.y, 60, { capture: true, prevented: true });
     expect(controller.hoveredId).toBeNull();
 
+    for (const [idx, prevented] of ([true, false] as const).entries()) {
+      const id = 61 + idx;
+      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+      dispatch('pointermove', p1.x, p1.y, id, { capture: true, buttons: 0 });
+      expect(showFrame()).toBe(16);
+      dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+      const cancelUp = () => {
+        win.removeEventListener('pointerup', cancelUp);
+        runtime.editor!.cancel();
+      };
+      win.addEventListener('pointerup', cancelUp, { capture: true });
+      dispatch('pointerup', p2.x, p2.y, id, { capture: true, prevented });
+      expect(controller.hoveredId, `captureUp-${prevented}`).toBe(prevented ? null : 'n2');
+    }
+
     // Capture-phase pointercancel calling editor.cancel() clears stale hover and does not
-    // cancel a newly started contact that reuses the same pointerId.
+    // cancel a newly started contact that reuses the same pointerId (even after lost pending capture).
     expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
-    dispatch('pointermove', p1.x, p1.y, 61, { capture: true });
-    showFrame();
-    dispatch('pointerdown', p1.x, p1.y, 61, { capture: true });
+    dispatch('pointermove', p1.x, p1.y, 64, { capture: true, buttons: 0 });
+    expect(showFrame()).toBe(16);
+    dispatch('pointerdown', p1.x, p1.y, 64, { capture: true });
     const cancelOnly = () => {
       win.removeEventListener('pointercancel', cancelOnly);
       runtime.editor!.cancel();
     };
     win.addEventListener('pointercancel', cancelOnly, { capture: true });
-    dispatch('pointercancel', p1.x, p1.y, 61, { capture: true });
+    dispatch('pointercancel', p1.x, p1.y, 64, { capture: true });
     expect(controller.hoveredId).toBeNull();
 
-    expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
-    dispatch('pointermove', p1.x, p1.y, 62, { capture: true });
-    showFrame();
-    dispatch('pointerdown', p1.x, p1.y, 62, { capture: true });
-    const restartInCancel = () => {
-      win.removeEventListener('pointercancel', restartInCancel);
-      runtime.editor!.cancel();
-      expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
-      dispatch('pointerdown', p0.x, p0.y, 62, { capture: true });
-    };
-    win.addEventListener('pointercancel', restartInCancel, { capture: true });
-    dispatch('pointercancel', p1.x, p1.y, 62, { capture: true });
-    expect(runtimeInput.placement.active).toBe(true);
-    expect(runtime.editor!.cancel()).toBe(true);
+    for (const [idx, lostPending] of ([false, true] as const).entries()) {
+      const id = 65 + idx;
+      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+      dispatch('pointermove', p1.x, p1.y, id, { capture: true, buttons: 0 });
+      expect(showFrame()).toBe(16);
+      dispatch('pointerdown', p1.x, p1.y, id, { capture: true, trusted: lostPending });
+      if (lostPending) {
+        surface.captured.delete(id);
+        onPreviewHook = (value) => {
+          if (value === null) {
+            onPreviewHook = undefined;
+            expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+            dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+          }
+        };
+      } else {
+        const restartInCancel = () => {
+          win.removeEventListener('pointercancel', restartInCancel);
+          runtime.editor!.cancel();
+          expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+          dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        };
+        win.addEventListener('pointercancel', restartInCancel, { capture: true });
+      }
+      dispatch('pointercancel', p1.x, p1.y, id, { capture: true, trusted: lostPending });
+      onPreviewHook = undefined;
+      expect(runtimeInput.placement.active, `restart-${lostPending}`).toBe(true);
+      expect(runtime.editor!.cancel()).toBe(true);
+    }
 
     // After blur clears pointerKnown, an accepted choice with host setHover in pointerup capture
     // still records the physical release point so prepareHover resolves the swapped node.
     surface.dispatchEvent(new Event('blur'));
     expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+    dispatch('pointermove', p1.x, p1.y, 68, { capture: true, buttons: 0 });
+    expect(showFrame()).toBe(16);
+    surface.dispatchEvent(new Event('blur'));
+    expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
     onCanSwap = () => controller.setHover('n2', 'programmatic');
-    dispatch('pointerdown', p1.x, p1.y, 63, { capture: true });
+    dispatch('pointerdown', p1.x, p1.y, 68, { capture: true });
     onCanSwap = undefined;
-    showFrame();
+    expect(showFrame()).toBe(16);
     const setThirdHover = () => {
       win.removeEventListener('pointerup', setThirdHover);
       controller.setHover('n2', 'programmatic');
     };
     win.addEventListener('pointerup', setThirdHover, { capture: true });
-    dispatch('pointerup', p1.x, p1.y, 63, { capture: true });
+    dispatch('pointerup', p1.x, p1.y, 68, { capture: true });
     expect(runtime.editor!.revision).toBe(1);
     const prepared = runtimeInput.prepareHover(camera, 'full', false);
     expect(prepared && 'id' in prepared ? prepared.id : null).toBe('n0');
+
+    // Positive control for armed choice: without a stopped move, clicking n0 (now at p1) accepts without a second frame.
+    expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+    dispatch('pointermove', p1.x, p1.y, 69, { capture: true, buttons: 0 });
+    expect(showFrame()).toBe(16);
+    dispatch('pointerdown', p1.x, p1.y, 69, { capture: true });
+    dispatch('pointerup', p1.x, p1.y, 69, { capture: true });
+    expect(runtime.editor!.revision).toBe(2);
   } finally {
     runtimeInput.dispose();
   }
