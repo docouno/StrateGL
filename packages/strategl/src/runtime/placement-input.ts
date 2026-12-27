@@ -384,7 +384,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return UNAVAILABLE;
       }
       if (hit.kind === 'node' && hit.id !== nodeId) {
-        const swap = model.exchange(nodeId, hit.id);
+        const swap =
+          s.intent?.swap?.[1].nodeId === hit.id
+            ? s.intent.swap
+            : s.shown?.swap?.[1].nodeId === hit.id
+              ? s.shown.swap
+              : model.exchange(nodeId, hit.id);
         if (typeof swap === 'string') {
           return { target, reason: swap };
         }
@@ -989,23 +994,42 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       move(x, y, dragging, samples) {
         motion(s, x, y, dragging, samples);
       },
-      captureRelease() {
+      missMove() {
+        if (!current(s) || s.phase === 'released') {
+          return false;
+        }
+        if (s.phase === 'choice') {
+          finish(s, 'cancelled');
+          return false;
+        }
+        if (s.shown?.swap) {
+          s.shown = s.evaluated = undefined;
+          preview.revision++;
+          host.invalidate();
+        }
+        return current(s);
+      },
+      captureRelease(unclassified = false) {
         return {
           token: s.token,
           step: s.step,
           revision: preview.revision,
-          shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
+          shown: !unclassified && moving !== s && !!s.intent?.swap && s.shown === s.intent,
         };
       },
-      release(x, y, dragging, admission) {
-        if (!current(s) || s.phase === 'released') {
+      release(x, y, dragging, admission, rememberHover = true, unclassified = false) {
+        if (gesture !== s || s.phase === 'released') {
           return undefined;
         }
         s.pointer = undefined;
+        if (!current(s)) {
+          finish(s, 'cancelled');
+          return undefined;
+        }
         // A pressed choice must stay on the same target throughout the
         // trip, including when its destination is free.
         if (
-          (s.phase === 'choice' && moving === s) ||
+          (s.phase === 'choice' && (moving === s || unclassified)) ||
           (admission &&
             (admission.token !== s.token ||
               admission.step !== s.step ||
@@ -1020,7 +1044,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return undefined;
         }
         s.moved = true;
-        const remembered = input.remember(x, y);
+        const remembered = rememberHover ? input.remember(x, y) : undefined;
         let sampled: ReturnType<typeof travel>;
         try {
           sampled = travel(s, x, y, dragging, true);
@@ -1177,6 +1201,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (gesture) {
         if (prepared !== gesture) {
           invalid = gesture;
+          gesture.shown = undefined;
+          gesture.evaluated = undefined;
         } else if (preparedIntent) {
           gesture.evaluated = preparedIntent;
           gesture.shown = drewHint ? preparedIntent : undefined;

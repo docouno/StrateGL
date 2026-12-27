@@ -15,6 +15,7 @@ interface Contact {
   valid: boolean;
   readonly action: PointerAction | undefined;
   readonly pendingCapture: AbortController | undefined;
+  pendingMove?: PointerEvent | undefined;
   releasing?: boolean;
 }
 
@@ -30,8 +31,16 @@ interface ReleaseSnapshot {
 export interface PointerAction {
   readonly blocksTap: boolean;
   move(x: number, y: number, dragging: boolean, samples?: readonly PointerEvent[]): void;
-  captureRelease(): ReleaseSnapshot;
-  release(x: number, y: number, dragging: boolean, admission?: ReleaseSnapshot): number | undefined;
+  missMove(): boolean;
+  captureRelease(unclassified?: boolean): ReleaseSnapshot;
+  release(
+    x: number,
+    y: number,
+    dragging: boolean,
+    admission?: ReleaseSnapshot,
+    rememberHover?: boolean,
+    unclassified?: boolean,
+  ): number | undefined;
 }
 
 export type PointerMotion = (event: PointerEvent) => void;
@@ -309,6 +318,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (event.pointerId !== id) {
         return;
       }
+      if (event.type === 'pointermove') {
+        const contact = contacts[contactIndex(id)];
+        if (contact && contact.pendingMove === undefined) {
+          contact.pendingMove = event;
+        }
+      }
       if (!surface.hasPointerCapture(id)) {
         cancel(event);
       } else if (event.isTrusted) {
@@ -512,6 +527,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     const c = contacts[index]!;
+    if (c.pendingMove === event) {
+      c.pendingMove = undefined;
+    } else if (c.pendingMove) {
+      // A capture-phase move never reached the surface before this event.
+      c.pendingMove = undefined;
+      press = null;
+      if (c.action && !c.action.missMove()) {
+        return;
+      }
+      index = contacts.indexOf(c);
+      if (index < 0) {
+        return;
+      }
+    }
     const rect = surface.getBoundingClientRect();
     const valid = usable(rect);
     index = contacts.indexOf(c);
@@ -540,14 +569,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       sy = scaleY;
     if (contacts.length === 1) {
       const samples = !dragging || c.action ? event.getCoalescedEvents?.() : undefined;
-      if (contacts[0] !== c || c.x !== event.clientX || c.y !== event.clientY) {
+      if (contacts[0] !== c) {
         return;
       }
+      const movedNested = c.x !== event.clientX || c.y !== event.clientY;
       if (!dragging) {
-        // A short trip across a target boundary and back still cancels a tap.
+        // A short trip across a target boundary and back still cancels a tap,
+        // even when a nested move already replaced the latest position.
         if (samples) {
           for (const { clientX, clientY } of samples) {
-            if (clientX !== c.x || clientY !== c.y) {
+            if (clientX !== event.clientX || clientY !== event.clientY) {
               trackTravel(clientX, clientY, rect);
               if (dragging || contacts[0] !== c) {
                 break;
@@ -556,19 +587,22 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
         }
         if (!dragging && contacts[0] === c) {
-          trackTravel(c.x, c.y, rect);
+          trackTravel(event.clientX, event.clientY, rect);
         }
         if (
+          movedNested ||
           contacts.length !== 1 ||
           contacts[0] !== c ||
           c.x !== event.clientX ||
           c.y !== event.clientY
         ) {
-          if (contacts[0] === undefined && currentHover(intent, sample)) {
+          if (!movedNested && contacts[0] === undefined && currentHover(intent, sample)) {
             reportHover(event, true);
           }
           return;
         }
+      } else if (movedNested) {
+        return;
       }
       // A consumed move also retires the captured location below
       // the drag threshold, even if a newer host hover skips reporting.
@@ -676,6 +710,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     const contact = contacts[index]!;
+    const unclassified = contact.pendingMove !== undefined;
     if (captured) {
       if (captured.contact !== contact) {
         return;
@@ -706,6 +741,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const tap =
       press !== null &&
       press !== checkingTravel &&
+      !unclassified &&
       !crossed &&
       accepted &&
       !blocked &&
@@ -722,7 +758,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
     const travel = dragging || crossed;
-    end(live);
+    try {
+      end(live);
+    } catch (error) {
+      if (!disposed && contact.action && owner === pointer?.gestureToken) {
+        try {
+          pointer!.interrupt();
+        } catch {
+          // Preserve the original failure from capture release.
+        }
+      }
+      throw error;
+    }
     if (disposed || owner !== pointer?.gestureToken) {
       return;
     }
@@ -743,7 +790,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         pointer!.interrupt();
       } else {
-        const releasedSample = contact.action.release(x, y, travel, captured?.admission);
+        const releasedSample = contact.action.release(
+          x,
+          y,
+          travel,
+          captured?.admission,
+          currentHover(intent, sample),
+          unclassified,
+        );
         if (releasedSample !== undefined) {
           sample = releasedSample;
         }
@@ -812,21 +866,28 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const index = contactIndex(event.pointerId);
     if (index >= 0) {
       const action = contacts[index]!.action;
-      end(index);
-      if (disposed) {
-        return;
-      }
-      if (action) {
-        const hoverToken = pointer!.hoverToken;
-        pointer!.clearPointer();
-        const hoverSample = pointer!.hoverSample;
-        runBoth(
-          () => pointer!.interrupt(),
-          () => clearIfCurrent(hoverToken, hoverSample),
-        );
-      } else {
-        pointer?.clearHover();
-      }
+      const owner = pointer?.gestureToken;
+      const intent = pointer?.hoverRevision;
+      const sample = pointer?.hoverSample;
+      runBoth(
+        () => end(index),
+        () => {
+          if (disposed || owner !== pointer?.gestureToken) {
+            return;
+          }
+          if (action) {
+            if (currentHover(intent, sample)) {
+              const hoverToken = pointer!.hoverToken;
+              pointer!.clearPointer();
+              interruptAndExit(hoverToken, pointer!.hoverSample);
+            } else {
+              pointer!.interrupt();
+            }
+          } else if (currentHover(intent, sample)) {
+            pointer?.clearHover();
+          }
+        },
+      );
     }
   }
 
@@ -848,9 +909,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function reset(): void {
+    const owner = pointer?.gestureToken;
     pointer?.keys.reset();
-    detachContacts()?.();
-    pointer?.interrupt();
+    const releaseContacts = detachContacts();
+    runBoth(
+      () => releaseContacts?.(),
+      () => {
+        if (!disposed && owner === pointer?.gestureToken) {
+          pointer?.interrupt();
+        }
+      },
+    );
   }
 
   function blur(): void {
@@ -984,7 +1053,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const contact = contacts[contactIndex(event.pointerId)];
         if (contact?.action && !contact.releasing) {
           contact.releasing = true;
-          const admission = contact.action.captureRelease();
+          const admission = contact.action.captureRelease(contact.pendingMove !== undefined);
           (releases ??= new WeakMap()).set(event, { contact, admission });
         }
       },

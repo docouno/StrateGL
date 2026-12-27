@@ -226,6 +226,218 @@ test('honors cancellation while reading a choice event or releasing capture', as
   }
 });
 
+test('keeps a new edit or hover started during cancel or blur capture release', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  const to = await point(page, 3.5, 1.5);
+  for (const [trigger, effect] of [
+    ['pointercancel', 'begin'],
+    ['pointercancel', 'hover'],
+    ['blur', 'begin'],
+  ] as const) {
+    await begin(page);
+    await page.mouse.move(to.x, to.y);
+    await step(page);
+    await page.mouse.down();
+    await step(page);
+    const ran = await page.evaluate(
+      ({ trigger, effect }) => {
+        const { canvas, engine } = window.runtimeLab;
+        const surface = canvas.parentElement!;
+        const release = surface.releasePointerCapture.bind(surface);
+        let fired = false;
+        surface.releasePointerCapture = (id: number) => {
+          surface.releasePointerCapture = release;
+          release(id);
+          fired = true;
+          if (effect === 'begin') {
+            engine.placement!.cancel();
+            engine.placement!.begin('n3');
+          } else {
+            engine.interaction.setHover('n3');
+          }
+        };
+        try {
+          if (trigger === 'blur') {
+            surface.dispatchEvent(new FocusEvent('blur'));
+          } else {
+            surface.dispatchEvent(
+              new PointerEvent('pointercancel', {
+                bubbles: true,
+                composed: true,
+                pointerType: 'mouse',
+                pointerId: 1,
+                isPrimary: true,
+              }),
+            );
+          }
+          return fired;
+        } finally {
+          surface.releasePointerCapture = release;
+        }
+      },
+      { trigger, effect },
+    );
+    expect(ran, trigger + ' ' + effect).toBe(true);
+    await step(page);
+    if (effect === 'begin') {
+      expect((await snapshot(page)).preview?.nodeId, trigger).toBe('n3');
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.cancel())).toBe(true);
+    } else {
+      expect(
+        await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId),
+        trigger,
+      ).toBe('n3');
+    }
+    await page.mouse.up();
+    await step(page);
+    expect(await snapshot(page), trigger + ' ' + effect).toMatchObject({
+      ...original,
+      preview: null,
+    });
+  }
+});
+
+test('keeps a newer hover from releasePointerCapture when pointerup refuses a swap', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  const other = await point(page, 5.5, 1.5);
+  for (const kind of ['move', 'button', 'leave', 'setHover'] as const) {
+    await page.evaluate(() => {
+      window.placementLab.allowed = true;
+    });
+    await drag(page, from, to);
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+    const trace = await page.evaluateHandle(
+      ({ kind, other }) => {
+        const { canvas, engine } = window.runtimeLab;
+        const surface = canvas.parentElement!;
+        const result = { fired: false };
+        window.placementLab.allowed = false;
+        const release = surface.releasePointerCapture.bind(surface);
+        surface.releasePointerCapture = (id: number) => {
+          surface.releasePointerCapture = release;
+          release(id);
+          result.fired = true;
+          if (kind === 'setHover') {
+            engine.interaction.setHover('n3');
+          } else if (kind === 'leave') {
+            surface.dispatchEvent(
+              new PointerEvent('pointerleave', {
+                bubbles: false,
+                pointerType: 'mouse',
+                pointerId: 1,
+                isPrimary: true,
+              }),
+            );
+          } else {
+            const event = new PointerEvent('pointermove', {
+              bubbles: true,
+              composed: true,
+              cancelable: true,
+              pointerType: 'mouse',
+              pointerId: 1,
+              isPrimary: true,
+              clientX: other.x,
+              clientY: other.y,
+              buttons: 0,
+            });
+            if (kind === 'button') {
+              const control = document.createElement('button');
+              surface.append(control);
+              control.dispatchEvent(event);
+              control.remove();
+            } else {
+              surface.dispatchEvent(event);
+            }
+          }
+        };
+        return result;
+      },
+      { kind, other },
+    );
+    await page.mouse.up();
+    expect(await trace.jsonValue(), kind).toEqual({ fired: true });
+    await trace.dispose();
+    await step(page);
+    await step(page);
+    const hovered = await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId);
+    expect(hovered, kind).toBe(kind === 'move' ? 'n2' : kind === 'setHover' ? 'n3' : null);
+    expect(await snapshot(page), kind).toMatchObject({ ...original, preview: null });
+  }
+});
+
+test('cancels a choice when a capture-phase move never reaches the surface', async ({ page }) => {
+  await placementPage(page, { count: 4, swap: true });
+  const edge = await point(page, 3, 1.5);
+  const to = { ...edge, x: edge.x + 1 };
+  const outside = { ...edge, x: edge.x - 1 };
+  for (const mode of ['stopPropagation', 'nestedUp', 'control'] as const) {
+    await begin(page);
+    await page.mouse.move(to.x, to.y);
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+    await page.mouse.down();
+    const trace = await page.evaluateHandle(
+      ({ mode, to }) => {
+        const result = { seen: mode === 'control' };
+        if (mode === 'control') {
+          return result;
+        }
+        const surface = window.runtimeLab.canvas.parentElement!;
+        const onMove = (event: PointerEvent) => {
+          result.seen = true;
+          if (mode === 'stopPropagation') {
+            event.stopPropagation();
+          } else {
+            surface.dispatchEvent(
+              new PointerEvent('pointerup', {
+                bubbles: true,
+                composed: true,
+                cancelable: true,
+                pointerType: 'mouse',
+                pointerId: event.pointerId,
+                isPrimary: true,
+                clientX: to.x,
+                clientY: to.y,
+                button: 0,
+                buttons: 0,
+              }),
+            );
+          }
+        };
+        document.body.addEventListener('pointermove', onMove, { capture: true, once: true });
+        return result;
+      },
+      { mode, to },
+    );
+    await page.mouse.move(mode === 'control' ? to.x + 1 : outside.x, to.y);
+    expect(await trace.jsonValue(), mode).toEqual({ seen: true });
+    await trace.dispose();
+    await page.mouse.move(to.x, to.y);
+    await page.mouse.up();
+    await step(page);
+    expect(await snapshot(page), mode).toMatchObject(
+      mode === 'control' ? swapped : { ...original, preview: null },
+    );
+    if (mode === 'control') {
+      await page.evaluate(() => {
+        const { engine, step } = window.runtimeLab;
+        const last = window.placementLab.changes.at(-1);
+        if (last) {
+          engine.placement!.undo(last.transaction);
+          step();
+        }
+      });
+    }
+  }
+});
+
 for (const scenario of [
   'drag',
   'armed',
@@ -554,6 +766,7 @@ test('rejects a covered arrow even when both nodes and the release pixel stay ex
   const to = await point(page, 3.5, 1.5);
   for (const [phase, x] of [
     ['release', from.x - 7],
+    ['child', from.x - 7],
     ['release', to.x + 7],
     ['frame', to.x + 7],
     ['clear', to.x + 100],
@@ -562,30 +775,33 @@ test('rejects a covered arrow even when both nodes and the release pixel stay ex
     await step(page);
     expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
     const cover = await page.evaluateHandle(
-      ({ x, y }) => {
+      ({ x, y, phase }) => {
         const control = document.createElement('div');
         Object.assign(control.style, {
           position: 'fixed',
-          left: x - 2 + 'px',
-          top: y - 2 + 'px',
-          width: '4px',
-          height: '4px',
+          left: x - (phase === 'child' ? 12 : 2) + 'px',
+          top: y - (phase === 'child' ? 12 : 2) + 'px',
+          width: phase === 'child' ? '24px' : '4px',
+          height: phase === 'child' ? '24px' : '4px',
           background: 'white',
           zIndex: '99',
         });
-        document.body.append(control);
+        (phase === 'child' ? window.runtimeLab.canvas.parentElement! : document.body).append(
+          control,
+        );
         return control;
       },
-      { x, y: to.y },
+      { x, y: to.y, phase },
     );
-    if (phase !== 'release') {
+    if (phase !== 'release' && phase !== 'child') {
       // Remove the cover and release at the first context check after the
       // new frame becomes observable. Only the arrows in that frame count.
-      const dropped = await cover.evaluate((node, to) => {
+      const outcome = await cover.evaluate((node, to) => {
         const { engine, canvas, gl, step } = window.runtimeLab;
         const { frameId, submittedInstances } = engine.getStats();
         const lost = gl.isContextLost.bind(gl);
         let removed: number | undefined;
+        let restart: ReturnType<NonNullable<typeof engine.placement>['begin']> | undefined;
         engine.setDebug({});
         gl.isContextLost = () => {
           const stats = engine.getStats();
@@ -603,17 +819,24 @@ test('rejects a covered arrow even when both nodes and the release pixel stay ex
                 clientY: to.y,
               }),
             );
+            if (removed > 0) {
+              restart = engine.placement!.begin('n3');
+              engine.placement!.cancel();
+            }
           }
           return lost();
         };
         try {
           step();
-          return removed;
+          return { removed, restart };
         } finally {
           Reflect.deleteProperty(gl, 'isContextLost');
         }
       }, to);
-      expect(dropped, phase).toBe(phase === 'clear' ? 0 : 16);
+      expect(outcome.removed, phase).toBe(phase === 'clear' ? 0 : 16);
+      if (phase === 'frame') {
+        expect(outcome.restart, phase).toEqual({ ok: true });
+      }
     }
     await page.mouse.up();
     await step(page);

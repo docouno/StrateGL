@@ -3261,6 +3261,7 @@ export function installEngine(
           zoomAt,
         },
         {
+          canvas,
           controller: owner,
           size: surfaceSize!.readSize,
           scale: surfaceSize!.readInputScale,

@@ -3840,3 +3840,294 @@ it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso cor
   );
   expect(visibleBottomCorner).toBe(true);
 });
+
+it('reuses the active swap pair on coalesced samples inside the same target', () => {
+  const { scene, press, editor, input, frame } = exchangeInput();
+  const drag = press(210, 210)!;
+  drag.move(330, 210, true);
+  expect(frame()).toBe(16);
+  const spy = vi.spyOn(scene.placement!, 'exchange');
+  const samples = Array.from(
+    { length: 16 },
+    (_, i) =>
+      ({
+        pointerId: 7,
+        pointerType: 'mouse',
+        clientX: 331 + i,
+        clientY: 210,
+      }) as PointerEvent,
+  );
+  drag.move(330, 210, true, samples);
+  expect(spy).not.toHaveBeenCalled();
+  // Leaving the target still invalidates and re-evaluates the swap pair.
+  drag.move(330, 210, true, [
+    { pointerId: 7, pointerType: 'mouse', clientX: 450, clientY: 210 } as PointerEvent,
+  ]);
+  expect(spy).toHaveBeenCalledTimes(1);
+  drag.release(330, 210, true, drag.captureRelease());
+  expect(editor.revision).toBe(0);
+  expect(input.active).toBe(false);
+});
+
+it('finishes an invalidated gesture synchronously on release before flush', () => {
+  const { host, press, editor, input, frame, events, renderer, camera } = exchangeInput();
+  const drag = press(210, 210)!;
+  drag.move(330, 210, true);
+  expect(frame()).toBe(16);
+  host.visible = false;
+  expect(input.prepare(renderer, camera, undefined, 100, 'full')).toBeUndefined();
+  input.commit();
+  const admission = drag.captureRelease();
+  expect(admission.shown).toBe(false);
+  drag.release(330, 210, true, admission);
+  expect(input.active).toBe(false);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
+  expect(events.at(-1)).toBeNull();
+  host.visible = true;
+  expect(editor.begin('n2')).toEqual({ ok: true });
+  input.flush();
+  expect(input.active).toBe(true);
+  expect(editor.cancel()).toBe(true);
+});
+
+it('interrupts active edits when capture release throws and rejects child DOM covers over canvas', () => {
+  const layout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [
+      { id: 'n0', containerId: 'root' },
+      { id: 'n1', containerId: 'root' },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  const scene = prepareScene(packScene(layout), world, 'capture-throw-and-child-cover', {
+    placement: {
+      baseKey: 'capture-throw-and-child-cover',
+      canMove: () => true,
+    },
+  });
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 2,
+    centerV: 2,
+    zoom: 60,
+    widthCss: 600,
+    heightCss: 600,
+  });
+
+  class MiniTarget {
+    private readonly map = new Map<string, Set<(event: Event) => void>>();
+    addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: AddEventListenerOptions | boolean,
+    ) {
+      const fn = typeof listener === 'function' ? listener : (e: Event) => listener.handleEvent(e);
+      let set = this.map.get(type);
+      if (!set) {
+        set = new Set();
+        this.map.set(type, set);
+      }
+      set.add(fn);
+      if (typeof options === 'object' && options?.signal) {
+        const current = set;
+        options.signal.addEventListener('abort', () => current.delete(fn), { once: true });
+      }
+    }
+    removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+      if (typeof listener === 'function') {
+        this.map.get(type)?.delete(listener);
+      }
+    }
+    dispatchEvent(event: Event) {
+      for (const fn of [...(this.map.get(event.type) ?? [])]) {
+        fn(event);
+      }
+      return !event.defaultPrevented;
+    }
+  }
+  class MiniElement extends MiniTarget {
+    ownerDocument!: MiniDoc;
+    parentNode: MiniElement | null = null;
+    assignedSlot = null;
+    shadowRoot = null;
+    isContentEditable = false;
+    captured = new Set<number>();
+    getRootNode() {
+      return this.ownerDocument;
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 } as DOMRect;
+    }
+    matches() {
+      return false;
+    }
+    focus() {
+      this.ownerDocument.activeElement = this;
+    }
+    setPointerCapture(id: number) {
+      this.captured.add(id);
+    }
+    hasPointerCapture(id: number) {
+      return this.captured.has(id);
+    }
+    releasePointerCapture(id: number) {
+      this.captured.delete(id);
+    }
+  }
+  class MiniDoc extends MiniTarget {
+    defaultView!: MiniWin;
+    hidden = false;
+    activeElement: MiniElement | null = null;
+    hitTarget!: MiniElement;
+    elementFromPoint() {
+      return this.hitTarget;
+    }
+  }
+  class MiniWin extends MiniTarget {
+    Document = MiniDoc;
+    ShadowRoot = class {};
+    Element = MiniElement;
+    HTMLElement = MiniElement;
+    HTMLLabelElement = class {};
+    HTMLDetailsElement = class {};
+    AbortController = globalThis.AbortController;
+    devicePixelRatio = 1;
+    getComputedStyle() {
+      return { width: '600px', height: '600px' };
+    }
+  }
+
+  const doc = new MiniDoc();
+  const win = new MiniWin();
+  const surface = new MiniElement();
+  const canvas = new MiniElement();
+  const childCover = new MiniElement();
+  canvas.parentNode = surface;
+  childCover.parentNode = surface;
+  surface.ownerDocument = canvas.ownerDocument = childCover.ownerDocument = doc;
+  doc.defaultView = win;
+  doc.activeElement = surface;
+  doc.hitTarget = canvas;
+
+  const { controller } = createInteractionControllerWithLifetime(
+    {
+      interaction: undefined,
+      snapshot: scene.snapshot,
+      validatedTargets: scene.targets,
+      invalidate() {},
+    },
+    () => true,
+    () => true,
+    (id, settle, hidden) => runtimeInput.recordHover(id, settle, hidden),
+  );
+  const runtime = createPlacementRuntime({
+    scene: () => scene,
+    ready: () => true,
+    active: () => runtimeInput.placement.active,
+    begin: (id) => runtimeInput.placement.begin(id),
+    cancel: () => runtimeInput.placement.cancel(),
+    publish(_binding, draft, accepted) {
+      draft.commit();
+      accepted();
+    },
+  });
+  runtime.install();
+  const runtimeInput = attachRuntimeInput(
+    surface as unknown as HTMLElement,
+    camera,
+    {
+      canvas: canvas as unknown as HTMLCanvasElement,
+      controller,
+      placement: {
+        scene: () => scene,
+        regions: () => undefined,
+        directDetail: () => 'full',
+        previewsReady: () => true,
+        checkMove: runtime.checkMove,
+        preview: { revision: 0 },
+        checkSwap: runtime.checkSwap,
+        swap: runtime.swap,
+        move: runtime.move,
+        invalidate: vi.fn(),
+      },
+      size: () => ({ width: 600, height: 600 }),
+      scale: () => ({ x: 1, y: 1 }),
+      zoomAt() {},
+      view: () => camera,
+      shapeRevision: () => 1,
+      canResolve: () => true,
+      canPick: () => true,
+      previews: {
+        contains: () => false,
+        exposedPixel: (x, y, _c, out) => {
+          out.x = x;
+          out.y = y;
+          out.marginX = 1;
+          out.marginY = 1;
+          return out;
+        },
+      },
+      resolve(_source, x, y, needsHit) {
+        return pickScene(scene, camera, x, y, 'full', needsHit);
+      },
+    },
+    createSurfaceKeys(() => true),
+  );
+
+  const pt = (id: string) => {
+    const bounds = controller.getTarget(id)!.bounds;
+    return camera.project((bounds.minU + bounds.maxU) / 2, (bounds.minV + bounds.maxV) / 2, 0, {
+      x: 0,
+      y: 0,
+    });
+  };
+  const dispatch = (type: string, x: number, y: number, pointerId: number) => {
+    const event = Object.assign(new Event(type, { cancelable: true }), {
+      pointerId,
+      pointerType: 'mouse',
+      isPrimary: true,
+      button: 0,
+      buttons: type === 'pointerup' || type === 'pointercancel' ? 0 : 1,
+      clientX: x,
+      clientY: y,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      composedPath: () => [doc.hitTarget, surface],
+    });
+    surface.dispatchEvent(event);
+  };
+
+  try {
+    const p0 = pt('n0');
+    // Opaque child div inside surface blocks placement start even though it is not a control.
+    doc.hitTarget = childCover;
+    dispatch('pointerdown', p0.x, p0.y, 1);
+    expect(runtimeInput.placement.active).toBe(false);
+
+    // Canvas target is accepted, and a throwing releasePointerCapture still cancels the edit.
+    doc.hitTarget = canvas;
+    for (const [index, mode] of (['pointercancel', 'blur', 'pointerup'] as const).entries()) {
+      const id = 10 + index;
+      dispatch('pointerdown', p0.x, p0.y, id);
+      expect(runtimeInput.placement.active).toBe(true);
+      const failure = new Error(`release-${mode}`);
+      surface.releasePointerCapture = () => {
+        throw failure;
+      };
+      expect(() => {
+        if (mode === 'blur') {
+          surface.dispatchEvent(new Event('blur'));
+        } else {
+          dispatch(mode, p0.x, p0.y, id);
+        }
+      }).toThrow(failure);
+      expect(runtimeInput.placement.active, mode).toBe(false);
+      Reflect.deleteProperty(surface, 'releasePointerCapture');
+    }
+  } finally {
+    runtimeInput.dispose();
+  }
+});

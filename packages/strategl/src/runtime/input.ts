@@ -20,6 +20,7 @@ import type { Previews } from './previews.js';
 type HitSource = 'displayed' | 'pressed' | 'candidate';
 
 interface RuntimeInputOptions {
+  readonly canvas?: HTMLCanvasElement;
   readonly controller: ActiveController;
   readonly placement: PlacementHost;
   size(this: void): { readonly width: number; readonly height: number };
@@ -126,7 +127,7 @@ export function attachRuntimeInput(
 
   function surfaceOwnsPoint(x: number, y: number): boolean {
     // Pointer capture hides the real event target. This also handles a DOM
-    // control that appeared under a stationary pointer between frames.
+    // control or opaque child that appeared over the canvas between frames.
     const root = surface.getRootNode();
     if (!(root instanceof view.Document || root instanceof view.ShadowRoot)) {
       return false;
@@ -139,19 +140,20 @@ export function attachRuntimeInput(
       }
       node = inner;
     }
-    let withinSurface = false;
+    if (!node || (node !== surface && node !== options.canvas)) {
+      return false;
+    }
     elements.length = 0;
     let ancestor: Node | null = node;
     while (ancestor) {
       elements.push(ancestor);
-      withinSurface ||= ancestor === surface;
       if (ancestor instanceof view.Element && ancestor.assignedSlot) {
         ancestor = ancestor.assignedSlot;
       } else {
         ancestor = ancestor instanceof view.ShadowRoot ? ancestor.host : ancestor.parentNode;
       }
     }
-    const accepted = withinSurface && !pathHasControl(elements, view);
+    const accepted = !pathHasControl(elements, view);
     elements.length = 0;
     return accepted;
   }

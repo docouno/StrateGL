@@ -31,7 +31,7 @@ for (const enabled of [false, true]) {
     await placementPage(page, { count: 4, enabled, swap: true });
     const from = await point(page, 1.5, 1.5);
     const to = await point(page, 3.5, 1.5);
-    for (const phase of ['rect', 'samples', 'return'] as const) {
+    for (const phase of ['rect', 'samples', 'return', 'nestedMove'] as const) {
       await page.mouse.move(from.x, from.y);
       await page.mouse.down();
       const ran = await page.evaluate(
@@ -53,7 +53,7 @@ for (const enabled of [false, true]) {
           const release = () => {
             if (!released) {
               released = true;
-              surface.dispatchEvent(event(from, true));
+              surface.dispatchEvent(event(from, phase !== 'nestedMove'));
             }
           };
           const move = event(phase === 'return' ? from : to);
@@ -67,7 +67,7 @@ for (const enabled of [false, true]) {
             Object.defineProperty(move, 'getCoalescedEvents', {
               value: () => {
                 release();
-                return [event(to), move];
+                return phase === 'nestedMove' ? [] : [event(to), move];
               },
             });
           }
