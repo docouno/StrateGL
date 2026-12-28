@@ -7,7 +7,7 @@ import {
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
-import { attachNavigation, type PointerAction } from '../viewport/navigation.js';
+import { attachNavigation, type MousePress, type PointerAction } from '../viewport/navigation.js';
 import {
   acceptsSurfacePointer,
   pathHasControl,
@@ -372,10 +372,8 @@ export function attachRuntimeInput(
 
   function startTap(
     event: PointerEvent,
-    id: number,
+    details: MousePress,
     rect: DOMRectReadOnly,
-    clientX: number,
-    clientY: number,
     expectedToken?: number,
     hoverRevision = hover.revision,
     sample = hoverSample,
@@ -396,7 +394,7 @@ export function attachRuntimeInput(
       !hit ||
       owner !== generation ||
       !options.canResolve() ||
-      !navigation.starting(id) ||
+      !navigation.starting(details.pointerId) ||
       (expectedToken !== undefined && placement.token !== expectedToken) ||
       (!placement.active && !placement.matchesCapturedHit(event, hit))
     ) {
@@ -405,6 +403,7 @@ export function attachRuntimeInput(
     const target = targetId(hit);
     const action = placement.press(
       event,
+      details,
       hit,
       x,
       y,
@@ -415,8 +414,8 @@ export function attachRuntimeInput(
     // materializing hits while the same target stays under a held pointer.
     return {
       generation: owner,
-      x: clientX,
-      y: clientY,
+      x: details.clientX,
+      y: details.clientY,
       kind: hit.kind,
       changed: (next) => next !== target,
       action,
@@ -755,6 +754,7 @@ export function attachRuntimeInput(
     missMove: placement.missMove,
     captureMoveRect: placement.captureMoveRect,
     snapshotRelease: placement.snapshotRelease,
+    snapshotSource: placement.snapshotSource,
     capturePress: placement.capturePress,
     captureSource: placement.captureSource,
     captureMove: placement.captureMove,
