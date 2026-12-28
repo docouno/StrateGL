@@ -372,10 +372,13 @@ export function attachRuntimeInput(
 
   function startTap(
     event: PointerEvent,
+    id: number,
+    rect: DOMRectReadOnly,
+    clientX: number,
+    clientY: number,
     expectedToken?: number,
     hoverRevision = hover.revision,
     sample = hoverSample,
-    rect?: DOMRectReadOnly,
   ): Press | null {
     const { x, y } = local;
     if (
@@ -393,29 +396,29 @@ export function attachRuntimeInput(
       !hit ||
       owner !== generation ||
       !options.canResolve() ||
-      !navigation.starting(event.pointerId) ||
+      !navigation.starting(id) ||
       (expectedToken !== undefined && placement.token !== expectedToken) ||
       (!placement.active && !placement.matchesCapturedHit(event, hit))
     ) {
       return null;
     }
-    const id = targetId(hit);
+    const target = targetId(hit);
     const action = placement.press(
       event,
       hit,
       x,
       y,
-      placement.active ? keepHoverAt(hoverRevision, sample) : undefined,
       rect,
+      placement.active ? keepHoverAt(hoverRevision, sample) : undefined,
     );
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
     return {
       generation: owner,
-      x: event.clientX,
-      y: event.clientY,
+      x: clientX,
+      y: clientY,
       kind: hit.kind,
-      changed: (next) => next !== id,
+      changed: (next) => next !== target,
       action,
     };
   }
@@ -750,6 +753,7 @@ export function attachRuntimeInput(
     startTap,
     interrupt: placement.cancel,
     missMove: placement.missMove,
+    captureMoveRect: placement.captureMoveRect,
     snapshotRelease: placement.snapshotRelease,
     capturePress: placement.capturePress,
     captureSource: placement.captureSource,
@@ -760,6 +764,9 @@ export function attachRuntimeInput(
     },
     get canEdit() {
       return placement.canEdit;
+    },
+    get tracksMove() {
+      return placement.tracksMove;
     },
     get gestureToken() {
       return placement.token;

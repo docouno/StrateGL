@@ -124,6 +124,15 @@ function mountInput(
     host.onSample?.();
     return host.visible ? sample(x, y) : null;
   });
+  const surfaceRect = () =>
+    ({
+      left: 0,
+      top: 0,
+      right: camera.widthCss,
+      bottom: camera.heightCss,
+      width: camera.widthCss,
+      height: camera.heightCss,
+    }) as DOMRect;
   const input: ReturnType<typeof createPlacementInput> = createPlacementInput(
     {
       scene: () => scene,
@@ -144,15 +153,7 @@ function mountInput(
       },
       canPick: () => host.canPick(),
       shapeRevision: () => 1,
-      rect: () =>
-        ({
-          left: 0,
-          top: 0,
-          right: camera.widthCss,
-          bottom: camera.heightCss,
-          width: camera.widthCss,
-          height: camera.heightCss,
-        }) as DOMRect,
+      rect: surfaceRect,
       exposed: (view, x, y) =>
         x >= 0 &&
         y >= 0 &&
@@ -224,7 +225,15 @@ function mountInput(
       sample(x, y).hit,
       x,
       y,
+      surfaceRect(),
     );
+  }
+  function captureRelease(
+    action: NonNullable<ReturnType<typeof press>>,
+    clientX: number,
+    clientY: number,
+  ) {
+    return action.captureRelease({ clientX, clientY }, input.snapshotRelease(), surfaceRect());
   }
   frame();
   return {
@@ -236,6 +245,8 @@ function mountInput(
     events,
     pick,
     press,
+    captureRelease,
+    rect: surfaceRect,
     frame,
     invalidate,
     abandon,
@@ -335,7 +346,8 @@ it('keeps a landmark occupied without offering the host a pair', () => {
 
 it('prices both arrows, preserves a displayed proposal by value and publishes exactly once', () => {
   const policy = vi.fn(() => true);
-  const { press, frame, events, editor, renderer, chunks, input } = exchangeInput(policy);
+  const { press, captureRelease, frame, events, editor, renderer, chunks, input } =
+    exchangeInput(policy);
   const a = editor.get('n0')!;
   const b = editor.get('n1')!;
   const drag = press(210, 210)!;
@@ -354,7 +366,7 @@ it('prices both arrows, preserves a displayed proposal by value and publishes ex
   drag.move(332, 210, true);
   expect(events).toHaveLength(1);
   expect(renderer.setOverlay).toHaveBeenCalledTimes(2);
-  const capture = drag.captureRelease({ clientX: 331, clientY: 210 });
+  const capture = captureRelease(drag, 331, 210);
   drag.release(331, 210, true, capture);
   drag.release(331, 210, true, capture);
   expect(events.slice(1)).toEqual(['change', null]);
@@ -369,7 +381,7 @@ it('prices both arrows, preserves a displayed proposal by value and publishes ex
 it.each(['early', 'during', 'missing', 'budget', 'change', 'free', 'nested'] as const)(
   'never defers or replaces an exchange on release (%s)',
   (variant) => {
-    const { press, frame, events, editor, input, chunks } = exchangeInput();
+    const { press, captureRelease, frame, events, editor, input, chunks } = exchangeInput();
     const drag = press(210, 210)!;
     drag.move(330, 210, true);
     if (variant === 'budget') {
@@ -382,8 +394,7 @@ it.each(['early', 'during', 'missing', 'budget', 'change', 'free', 'nested'] as 
     const free = variant === 'free' || variant === 'nested';
     const rx = free ? 210 : variant === 'change' ? 450 : 330;
     const ry = free ? 330 : 210;
-    const before =
-      variant === 'missing' ? undefined : drag.captureRelease({ clientX: rx, clientY: ry });
+    const before = variant === 'missing' ? undefined : captureRelease(drag, rx, ry);
     if (variant === 'during') {
       expect(frame()).toBe(16);
     }
@@ -405,11 +416,11 @@ it.each(['early', 'during', 'missing', 'budget', 'change', 'free', 'nested'] as 
 );
 
 it('does not convert a free move into an exchange at release or on a later frame', () => {
-  const { press, frame, editor, events, input } = exchangeInput();
+  const { press, captureRelease, frame, editor, events, input } = exchangeInput();
   const drag = press(210, 210)!;
   drag.move(210, 330, true);
   expect(frame()).toBe(8);
-  drag.release(330, 210, true, drag.captureRelease({ clientX: 330, clientY: 210 }));
+  drag.release(330, 210, true, captureRelease(drag, 330, 210));
   expect(frame()).toBe(0);
   expect(input.active).toBe(false);
   expect(events).not.toContain('change');
@@ -432,13 +443,13 @@ it.each(['neighbor', 'pair', 'throw', 'granted-late', 'covered'] as const)(
       }
       return variant !== 'pair';
     });
-    const { editor, press, events, frame, input, host } = lab;
+    const { editor, press, captureRelease, events, frame, input, host } = lab;
     const drag = press(210, 210)!;
     drag.move(330, 210, true);
     expect(frame()).toBe(variant === 'granted-late' ? 10 : 16);
     host.canMove = (id) => id !== 'n1' || variant !== 'neighbor';
     releasing = true;
-    drag.release(330, 210, true, drag.captureRelease({ clientX: 330, clientY: 210 }));
+    drag.release(330, 210, true, captureRelease(drag, 330, 210));
     expect(events.at(-2)).toMatchObject({
       reason: variant === 'covered' ? 'unavailable' : 'denied',
       swap: null,
@@ -454,7 +465,7 @@ it.each(['drag', 'armed', 'choice'] as const)(
   'revokes the displayed pair when a coalesced %s sample visits another node',
   (phase) => {
     for (const visit of ['same', 'away', 'redraw']) {
-      const { editor, events, press, frame, input } = exchangeInput();
+      const { editor, events, press, captureRelease, frame, input } = exchangeInput();
       const dragging = phase === 'drag';
       const samples = [
         { clientX: visit === 'same' ? 331 : 450, clientY: 210 },
@@ -482,7 +493,7 @@ it.each(['drag', 'armed', 'choice'] as const)(
         frame();
       }
       action ??= start();
-      action.release(330, 210, dragging, action.captureRelease({ clientX: 330, clientY: 210 }));
+      action.release(330, 210, dragging, captureRelease(action, 330, 210));
       expect(editor.revision).toBe(
         visit === 'same' || (phase !== 'choice' && visit === 'redraw') ? 1 : 0,
       );
@@ -495,13 +506,13 @@ it.each(['drag', 'armed', 'choice'] as const)(
 it.each([true, false])(
   'withholds release during an unfinished hit test, coalesced=%s',
   (coalesced) => {
-    const { host, press, editor, input, frame, events } = exchangeInput();
+    const { host, press, captureRelease, editor, input, frame, events } = exchangeInput();
     const drag = press(210, 210)!;
     drag.move(330, 210, true);
     frame();
     host.onSample = () => {
       host.onSample = undefined;
-      drag.release(330, 210, true, drag.captureRelease({ clientX: 330, clientY: 210 }));
+      drag.release(330, 210, true, captureRelease(drag, 330, 210));
     };
     const away = { clientX: 450, clientY: 210 } as PointerEvent;
     const move = input.guardMotion((event) => {
@@ -523,7 +534,7 @@ it.each([true, false])(
 it.each(['move', 'release'])(
   'cancels a free choice interrupted by another %s during a trip outside',
   (nested) => {
-    const { host, press, editor, input, frame, events } = exchangeInput();
+    const { host, press, captureRelease, editor, input, frame, events } = exchangeInput();
     expect(editor.begin('n0')).toEqual({ ok: true });
     input.hover(239, 330, true);
     expect(frame()).toBe(8);
@@ -537,8 +548,7 @@ it.each(['move', 'release'])(
     const move = input.guardMotion((event) => {
       choice.move(event.clientX, event.clientY, false, event.getCoalescedEvents?.());
     });
-    const release = () =>
-      choice.release(239, 330, false, choice.captureRelease({ clientX: 239, clientY: 330 }));
+    const release = () => choice.release(239, 330, false, captureRelease(choice, 239, 330));
     const interrupt = vi.fn(() => {
       host.onSample = undefined;
       if (nested === 'move') {
@@ -559,7 +569,7 @@ it.each(['move', 'release'])(
 );
 
 it('retires a displayed pair if an intervening sample fails', () => {
-  const { host, press, editor, input, frame, events } = exchangeInput();
+  const { host, press, captureRelease, editor, input, frame, events } = exchangeInput();
   const drag = press(210, 210)!;
   drag.move(330, 210, true);
   frame();
@@ -570,7 +580,7 @@ it('retires a displayed pair if an intervening sample fails', () => {
   };
   const move = input.guardMotion((event) => drag.move(event.clientX, event.clientY, true));
   expect(() => move({ clientX: 450, clientY: 210 } as PointerEvent)).toThrow(failure);
-  drag.release(330, 210, true, drag.captureRelease({ clientX: 330, clientY: 210 }));
+  drag.release(330, 210, true, captureRelease(drag, 330, 210));
   expect(events.at(-1)).toBeNull();
   expect(input.active).toBe(false);
   expect(frame()).toBe(0);
@@ -581,7 +591,7 @@ it.each(['drag', 'armed', 'choice', 'release'] as const)(
   'checks the hit between permission callbacks during %s',
   (phase) => {
     const policy = vi.fn(() => true);
-    const { host, press, editor, input, frame, events } = exchangeInput(policy);
+    const { host, press, captureRelease, editor, input, frame, events } = exchangeInput(policy);
     const arm = phase === 'armed' || phase === 'choice';
     const drag = arm ? undefined : press(210, 210)!;
     if (arm) {
@@ -603,7 +613,7 @@ it.each(['drag', 'armed', 'choice', 'release'] as const)(
     } else if (phase === 'choice') {
       press(330, 210);
     } else if (phase === 'release') {
-      drag!.release(330, 210, true, drag!.captureRelease({ clientX: 330, clientY: 210 }));
+      drag!.release(330, 210, true, captureRelease(drag!, 330, 210));
     } else {
       drag!.move(330, 210, true);
     }
@@ -650,7 +660,7 @@ it.each(['before', 'during'])(
   'distinguishes an unavailable frame %s a policy check from a denied swap',
   (timing) => {
     const policy = vi.fn(() => true);
-    const { host, press, editor, frame, events } = exchangeInput(policy);
+    const { host, press, captureRelease, editor, frame, events } = exchangeInput(policy);
     const drag = press(210, 210)!;
     drag.move(330, 330, true);
     // A displayed hit can still be resolved while a frame is being prepared.
@@ -669,7 +679,7 @@ it.each(['before', 'during'])(
     host.canMove = undefined;
     drag.move(330, 210, true);
     expect(frame()).toBe(16);
-    drag.release(330, 210, true, drag.captureRelease({ clientX: 330, clientY: 210 }));
+    drag.release(330, 210, true, captureRelease(drag, 330, 210));
     expect(policy).toHaveBeenCalledTimes(2);
     expect(editor.revision).toBe(1);
   },
@@ -1141,7 +1151,7 @@ it('retires denied or throwing drag when release nests inside canMove, and reche
 
 it('abandons armed press on Shift or non-primary mouse and resyncs blocked previews on cover or summary collapse', () => {
   for (const mod of [{ shiftKey: true }, { isPrimary: false }] as const) {
-    const { editor, input, pick, abandon } = mountInput();
+    const { editor, input, pick, abandon, rect } = mountInput();
     expect(editor.begin('n0')).toEqual({ ok: true });
     const action = input.press(
       {
@@ -1156,6 +1166,7 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
       pick(330, 210)!.hit,
       330,
       210,
+      rect(),
     );
     expect(action).toBeUndefined();
     expect(abandon).toHaveBeenCalledWith(11);
@@ -3896,7 +3907,7 @@ it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso cor
 });
 
 it('reuses the active swap pair on coalesced samples inside the same target', () => {
-  const { scene, press, editor, input, frame } = exchangeInput();
+  const { scene, press, captureRelease, editor, input, frame } = exchangeInput();
   const drag = press(210, 210)!;
   drag.move(330, 210, true);
   expect(frame()).toBe(16);
@@ -3918,7 +3929,7 @@ it('reuses the active swap pair on coalesced samples inside the same target', ()
     { pointerId: 7, pointerType: 'mouse', clientX: 450, clientY: 210 } as PointerEvent,
   ]);
   expect(spy).toHaveBeenCalledTimes(1);
-  drag.release(330, 210, true, drag.captureRelease({ clientX: 330, clientY: 210 }));
+  drag.release(330, 210, true, captureRelease(drag, 330, 210));
   expect(editor.revision).toBe(0);
   expect(input.active).toBe(false);
 
@@ -3933,7 +3944,7 @@ it('reuses the active swap pair on coalesced samples inside the same target', ()
   const deniedSpy = vi.spyOn(denied.scene.placement!, 'exchange');
   choice.move(330, 210, false, samples);
   expect(deniedSpy).not.toHaveBeenCalled();
-  choice.release(330, 210, false, choice.captureRelease({ clientX: 330, clientY: 210 }));
+  choice.release(330, 210, false, denied.captureRelease(choice, 330, 210));
   expect(denied.editor.revision).toBe(0);
   expect(denied.input.active).toBe(false);
 
@@ -3950,18 +3961,13 @@ it('reuses the active swap pair on coalesced samples inside the same target', ()
   const hiddenSpy = vi.spyOn(unavailable.scene.placement!, 'exchange');
   hiddenChoice.move(330, 210, false, samples);
   expect(hiddenSpy).not.toHaveBeenCalled();
-  hiddenChoice.release(
-    330,
-    210,
-    false,
-    hiddenChoice.captureRelease({ clientX: 330, clientY: 210 }),
-  );
+  hiddenChoice.release(330, 210, false, unavailable.captureRelease(hiddenChoice, 330, 210));
   expect(unavailable.editor.revision).toBe(0);
   expect(unavailable.input.active).toBe(false);
 });
 
 it('rejects a swap when the pointer pixel itself is occluded in the drawing buffer', () => {
-  const { press, editor, input, frame, events, host } = exchangeInput();
+  const { press, captureRelease, editor, input, frame, events, host } = exchangeInput();
   let hiddenPoint: { x: number; y: number } | undefined;
   host.isExposed = (x, y) =>
     !(hiddenPoint && Math.abs(x - hiddenPoint.x) < 0.5 && Math.abs(y - hiddenPoint.y) < 0.5);
@@ -3992,7 +3998,7 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
   expect(frame()).toBe(0);
   expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
   expect(events.at(-1)).toBeNull();
-  drag.release(330, 210, true, drag.captureRelease({ clientX: 330, clientY: 210 }));
+  drag.release(330, 210, true, captureRelease(drag, 330, 210));
   expect(editor.revision).toBe(0);
   expect(input.active).toBe(false);
 
@@ -4005,7 +4011,7 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
   hiddenPoint = { x: 331, y: 210 };
   occludedPair.move(331, 210, true);
   expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
-  occludedPair.release(330, 330, true, occludedPair.captureRelease({ clientX: 330, clientY: 330 }));
+  occludedPair.release(330, 330, true, captureRelease(occludedPair, 330, 330));
   expect(frame()).toBe(0);
   expect(input.active).toBe(false);
   expect(editor.revision).toBe(0);
@@ -4017,25 +4023,21 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
   expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
   freeAfterPair.move(330, 330, true);
   expect(events.at(-1)).toMatchObject({ reason: null, swap: null });
-  freeAfterPair.release(
-    330,
-    330,
-    true,
-    freeAfterPair.captureRelease({ clientX: 330, clientY: 330 }),
-  );
+  freeAfterPair.release(330, 330, true, captureRelease(freeAfterPair, 330, 330));
   expect(frame()).toBe(8);
   expect(editor.revision).toBe(1);
 });
 
 it('finishes an invalidated gesture synchronously on release before flush', () => {
-  const { host, press, editor, input, frame, events, renderer, camera } = exchangeInput();
+  const { host, press, captureRelease, editor, input, frame, events, renderer, camera } =
+    exchangeInput();
   const drag = press(210, 210)!;
   drag.move(330, 210, true);
   expect(frame()).toBe(16);
   host.visible = false;
   expect(input.prepare(renderer, camera, undefined, 100, 'full')).toBeUndefined();
   input.commit();
-  const admission = drag.captureRelease({ clientX: 330, clientY: 210 });
+  const admission = captureRelease(drag, 330, 210);
   expect(admission.shown).toBe(false);
   drag.release(330, 210, true, admission);
   expect(input.active).toBe(false);
@@ -4062,6 +4064,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
   const previews: (PlacementPreview | null)[] = [];
   let canSwapCalls = 0;
   let allowSwap = true;
+  let allowPick = true;
   let hideArrowNear: { readonly x: number; readonly y: number } | undefined;
   let hidePixelNear:
     { readonly x: number; readonly y: number; readonly radius: number } | undefined;
@@ -4258,7 +4261,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       view: () => camera,
       shapeRevision: () => 1,
       canResolve: () => true,
-      canPick: () => true,
+      canPick: () => allowPick,
       previews: {
         contains: () => false,
         exposedPixel: (x, y, _c, out, strokeCss) => {
@@ -4692,12 +4695,12 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     const pressSpy = vi.spyOn(runtimeInput.placement, 'press');
     dispatch('pointerdown', rootPt.x, rootPt.y, 34, { capture: true });
     expect(pressSpy).toHaveBeenCalledTimes(1);
-    expect(pressSpy.mock.calls[0]?.[4]).toBeUndefined();
+    expect(pressSpy.mock.calls[0]?.[5]).toBeUndefined();
     dispatch('pointercancel', rootPt.x, rootPt.y, 34, { capture: true });
     expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
     dispatch('pointerdown', p1.x, p1.y, 35, { capture: true });
     expect(pressSpy).toHaveBeenCalledTimes(2);
-    expect(typeof pressSpy.mock.calls[1]?.[4]).toBe('function');
+    expect(typeof pressSpy.mock.calls[1]?.[5]).toBe('function');
     dispatch('pointercancel', p1.x, p1.y, 35, { capture: true });
     runtime.editor!.cancel();
     pressSpy.mockRestore();
@@ -6321,6 +6324,32 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
         expect(runtimeInput.placement.active, 'direct-start-cancel-no-zombie').toBe(true);
         expect(runtime.editor!.cancel(), 'direct-start-cancel-cleanup').toBe(true);
+
+        // Nested pointercancel inside the first getBoundingClientRect() of pointerdown (while
+        // probing before pointerId is read) must also abort the press cleanly.
+        for (const mode of ['direct', 'armed'] as const) {
+          const probeId = shiftId++;
+          if (mode === 'armed') {
+            expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+            dispatch('pointermove', insideN1, p1.y, probeId, { capture: true, buttons: 0 });
+            expect(showFrame(), 'probe-cancel-armed-frame').toBe(16);
+          }
+          let probeCancelled = false;
+          const origRect = surface.getBoundingClientRect.bind(surface);
+          surface.getBoundingClientRect = () => {
+            Reflect.deleteProperty(surface, 'getBoundingClientRect');
+            probeCancelled = true;
+            dispatch('pointercancel', p0.x, p0.y, probeId, { capture: true });
+            return origRect();
+          };
+          dispatch('pointerdown', mode === 'armed' ? insideN1 : p0.x, p0.y, probeId, {
+            capture: true,
+          });
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          expect(probeCancelled, `probe-cancel-ran-${mode}`).toBe(true);
+          expect(runtimeInput.placement.active, `probe-cancel-inactive-${mode}`).toBe(false);
+          expect(surface.captured.has(probeId), `probe-cancel-no-capture-${mode}`).toBe(false);
+        }
       }
       {
         // (b) External focus transfer inside the first elementFromPoint of direct pointerdown.
@@ -6739,11 +6768,336 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         ).toBe('n0');
         dispatch('pointerup', p0.x, p0.y, id, { capture: true });
       }
+
+      // Nested pointerup + showFrame() inside window-capture pointerup's first
+      // getBoundingClientRect() or pointerId getter must not publish an unshown swap.
+      for (const gestureKind of ['drag', 'choice'] as const) {
+        for (const hook of ['rect', 'pointerId'] as const) {
+          const id = shiftId++;
+          if (gestureKind === 'drag') {
+            dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+          } else {
+            expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+            dispatch('pointerdown', insideN1, p1.y, id, { capture: true });
+          }
+          let nestedSent = false;
+          const origRect = surface.getBoundingClientRect.bind(surface);
+          const sendNestedUp = () => {
+            nestedSent = true;
+            expect(showFrame(), `nested-up-frame-${gestureKind}-${hook}`).toBe(16);
+            runtimeInput.placement.flush();
+            dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+          };
+          if (hook === 'rect') {
+            surface.getBoundingClientRect = () => {
+              Reflect.deleteProperty(surface, 'getBoundingClientRect');
+              if (!nestedSent) {
+                sendNestedUp();
+              }
+              return origRect();
+            };
+          }
+          const outerUp = Object.assign(new Event('pointerup', { cancelable: true }), {
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 0,
+            clientX: aisleRight,
+            clientY: p1.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [doc.hitTarget, surface],
+          });
+          Object.defineProperty(outerUp, 'pointerId', {
+            get() {
+              if (hook === 'pointerId' && !nestedSent) {
+                sendNestedUp();
+              }
+              return id;
+            },
+          });
+          win.dispatchEvent(outerUp, true);
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          surface.dispatchEvent(outerUp);
+          expect(nestedSent, `nested-up-ran-${gestureKind}-${hook}`).toBe(true);
+          expect(runtime.editor!.revision, `nested-up-rev-${gestureKind}-${hook}`).toBe(0);
+          expect(runtimeInput.placement.active, `nested-up-inactive-${gestureKind}-${hook}`).toBe(
+            false,
+          );
+        }
+      }
+
+      // Throwing after placement.press() inside startTap on an idle editable pointerdown
+      // (expectedToken === 0) must interrupt the newly created pressed gesture instead of
+      // orphaning placement.active=true with no contact.
+      {
+        const id = shiftId++;
+        const prevActive = doc.activeElement;
+        doc.activeElement = null;
+        let activeReads = 0;
+        Object.defineProperty(doc, 'activeElement', {
+          configurable: true,
+          get() {
+            activeReads++;
+            // Reads 1..2: captureSource watchFocus; reads 3..4: down() rect watchFocus;
+            // read 5: startTap watchFocus entry; read 6: startTap watchFocus post-check.
+            if (activeReads === 6) {
+              throw new Error('post-press activeElement failure');
+            }
+            return null;
+          },
+          set(value: MiniElement | null) {
+            Object.defineProperty(doc, 'activeElement', {
+              value,
+              writable: true,
+              configurable: true,
+            });
+          },
+        });
+        expect(
+          () => dispatch('pointerdown', p0.x, p0.y, id, { capture: true }),
+          'post-press-throw',
+        ).toThrow('post-press activeElement failure');
+        Object.defineProperty(doc, 'activeElement', {
+          value: prevActive,
+          writable: true,
+          configurable: true,
+        });
+        expect(runtimeInput.placement.active, 'post-press-no-orphan').toBe(false);
+        expect(runtime.editor!.begin('n2'), 'post-press-begin-unblocked').toEqual({ ok: true });
+        expect(runtime.editor!.cancel(), 'post-press-begin-cancel').toBe(true);
+      }
+
+      // Interruption between window-capture pointerdown and surface down() (pointercancel,
+      // blur, external focus transfer, or pointercancel inside acceptsSurfacePointer) must
+      // invalidate the pending captured press without stealing focus or starting a drag.
+      for (const interrupt of [
+        'lateCancel',
+        'lateBlur',
+        'lateExternalFocus',
+        'pathCancel',
+      ] as const) {
+        const id = shiftId++;
+        const externalButton = new MiniElement();
+        externalButton.ownerDocument = doc;
+        doc.activeElement = interrupt === 'lateExternalFocus' ? null : surface;
+        let injected = false;
+        const onLateDown = () => {
+          win.removeEventListener('pointerdown', onLateDown);
+          injected = true;
+          if (interrupt === 'lateCancel') {
+            dispatch('pointercancel', p0.x, p0.y, id, { capture: true });
+          } else if (interrupt === 'lateBlur') {
+            doc.activeElement = externalButton;
+            surface.dispatchEvent(new Event('blur'));
+          } else if (interrupt === 'lateExternalFocus') {
+            doc.activeElement = externalButton;
+          }
+        };
+        if (interrupt !== 'pathCancel') {
+          win.addEventListener('pointerdown', onLateDown, { capture: true });
+        }
+        let pathCalls = 0;
+        dispatch('pointerdown', p0.x, p0.y, id, {
+          capture: true,
+          ...(interrupt === 'pathCancel'
+            ? {
+                onPath: () => {
+                  pathCalls++;
+                  if (pathCalls === 2 && !injected) {
+                    injected = true;
+                    dispatch('pointercancel', p0.x, p0.y, id, { capture: true });
+                  }
+                },
+              }
+            : {}),
+        });
+        win.removeEventListener('pointerdown', onLateDown);
+        expect(injected, `between-phases-ran-${interrupt}`).toBe(true);
+        expect(runtimeInput.placement.active, `between-phases-inactive-${interrupt}`).toBe(false);
+        expect(surface.captured.has(id), `between-phases-no-capture-${interrupt}`).toBe(false);
+        if (interrupt === 'lateBlur' || interrupt === 'lateExternalFocus') {
+          expect(doc.activeElement, `between-phases-focus-kept-${interrupt}`).toBe(externalButton);
+        }
+        dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+        expect(showFrame(), `between-phases-markers-${interrupt}`).toBe(0);
+        dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+        expect(runtime.editor!.revision, `between-phases-rev-${interrupt}`).toBe(0);
+        doc.activeElement = surface;
+      }
+
+      // Mouse pointerdown arriving while a touch pan contact is held on an editable scene
+      // must record token 0 so a late capture cancel + editor.begin() cannot hijack it into choice.
+      {
+        const touchId = shiftId++;
+        const mouseId = shiftId++;
+        dispatch('pointerdown', aisleRight, p1.y, touchId, {
+          capture: true,
+          pointerType: 'touch',
+        });
+        let hijackedAttempt = false;
+        const cancelTouchAndBegin = () => {
+          win.removeEventListener('pointerdown', cancelTouchAndBegin);
+          hijackedAttempt = true;
+          dispatch('pointercancel', aisleRight, p1.y, touchId, {
+            capture: true,
+            pointerType: 'touch',
+          });
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        };
+        win.addEventListener('pointerdown', cancelTouchAndBegin, { capture: true });
+        dispatch('pointerdown', insideN1, p1.y, mouseId, { capture: true });
+        win.removeEventListener('pointerdown', cancelTouchAndBegin);
+        expect(hijackedAttempt, 'multi-contact-begin-ran').toBe(true);
+        expect(surface.captured.has(mouseId), 'multi-contact-no-hijack-capture').toBe(false);
+        expect(showFrame(), 'multi-contact-stays-armed').toBe(4);
+        dispatch('pointerup', insideN1, p1.y, mouseId, { capture: true });
+        expect(runtime.editor!.revision, 'multi-contact-rev').toBe(0);
+        expect(runtime.editor!.cancel(), 'multi-contact-cancel').toBe(true);
+      }
+
+      // Surface shift inside event.pointerId getter during pointermove (final or coalesced)
+      // or pointerdown (armed or direct) must not mask departure or turn an aisle into a swap.
+      for (const gestureKind of ['drag', 'choice'] as const) {
+        for (const coalesced of [false, true] as const) {
+          const id = shiftId++;
+          if (gestureKind === 'drag') {
+            dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+          } else {
+            expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+            dispatch('pointerdown', insideN1, p1.y, id, { capture: true });
+          }
+          expect(showFrame(), `pid-move-frame-${gestureKind}-${coalesced}`).toBe(16);
+          let shifted = false;
+          const moveEvent = Object.assign(new Event('pointermove', { cancelable: true }), {
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 1,
+            clientX: coalesced ? insideN1 : aisleRight,
+            clientY: p1.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [doc.hitTarget, surface],
+            ...(coalesced
+              ? {
+                  getCoalescedEvents: () =>
+                    [
+                      { clientX: insideN1 - 1, clientY: p1.y },
+                      { clientX: aisleRight, clientY: p1.y },
+                      { clientX: insideN1, clientY: p1.y },
+                    ] as PointerEvent[],
+                }
+              : {}),
+          });
+          Object.defineProperty(moveEvent, 'pointerId', {
+            get() {
+              if (!shifted) {
+                shifted = true;
+                surface.getBoundingClientRect = () =>
+                  ({
+                    left: 3,
+                    top: 0,
+                    right: 603,
+                    bottom: 600,
+                    width: 600,
+                    height: 600,
+                  }) as DOMRect;
+              }
+              return id;
+            },
+          });
+          win.dispatchEvent(moveEvent, true);
+          surface.dispatchEvent(moveEvent);
+          dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          expect(shifted, `pid-move-ran-${gestureKind}-${coalesced}`).toBe(true);
+          expect(runtime.editor!.revision, `pid-move-rev-${gestureKind}-${coalesced}`).toBe(0);
+        }
+      }
+      for (const mode of ['armed', 'direct'] as const) {
+        const id = shiftId++;
+        const n0Right = Math.floor(
+          camera.project(controller.getTarget('n0')!.bounds.maxU, 1.5, 0, { x: 0, y: 0 }).x,
+        );
+        const pressX = mode === 'armed' ? aisleRight : n0Right + 2;
+        const pressY = mode === 'armed' ? p1.y : p0.y;
+        const beforeU = camera.centerU;
+        if (mode === 'armed') {
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+          expect(showFrame(), 'pid-down-armed-frame').toBe(16);
+        }
+        let shifted = false;
+        const downEvent = Object.assign(new Event('pointerdown', { cancelable: true }), {
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 1,
+          clientX: pressX,
+          clientY: pressY,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        Object.defineProperty(downEvent, 'pointerId', {
+          get() {
+            if (!shifted) {
+              shifted = true;
+              surface.getBoundingClientRect = () =>
+                ({ left: 3, top: 0, right: 603, bottom: 600, width: 600, height: 600 }) as DOMRect;
+            }
+            return id;
+          },
+        });
+        win.dispatchEvent(downEvent, true);
+        surface.dispatchEvent(downEvent);
+        if (mode === 'direct') {
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+          expect(showFrame(), 'pid-down-direct-markers').toBe(0);
+        }
+        dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        expect(shifted, `pid-down-ran-${mode}`).toBe(true);
+        expect(runtime.editor!.revision, `pid-down-rev-${mode}`).toBe(0);
+        if (mode === 'direct') {
+          expect(camera.centerU, 'pid-down-direct-panned').not.toBe(beforeU);
+          camera.panBy((camera.centerU - beforeU) * camera.zoom, 0);
+        }
+      }
+
+      // Stable click on a locked node while canPick() is temporarily false (e.g. during resize
+      // with canResolve() still true) must still queue the deferred tap and select after flush().
+      {
+        const id = shiftId++;
+        controller.select('n2', 'replace', 'programmatic');
+        onCanMove = () => false;
+        allowPick = false;
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        dispatch('pointerup', p0.x, p0.y, id, { capture: true });
+        expect(runtimeInput.trackingPress, 'resize-deferred-tap-queued').toBe(true);
+        expect(controller.selection, 'resize-deferred-tap-waits').toEqual(['n2']);
+        allowPick = true;
+        runtimeInput.commit();
+        runtimeInput.flush();
+        onCanMove = undefined;
+        expect(controller.selection, 'resize-deferred-tap-selects').toEqual(['n0']);
+        controller.clearSelection('programmatic');
+      }
     }
 
     // Nested flush() inside canMove during free-slot accept() when canMove denies must report
     // 'denied' rather than 'unavailable' from a reentrant accept().
     {
+      const revBeforeAccept = runtime.editor!.revision;
       const id = shiftId++;
       dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
       dispatch('pointermove', freePt.x, freePt.y, id, { capture: true });
@@ -6761,7 +7115,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       onCanMove = undefined;
       expect(acceptFlushed, 'accept-flush-deny-ran').toBe(true);
       expect(previews.at(-2)?.reason, 'accept-flush-deny-reason').toBe('denied');
-      expect(runtime.editor!.revision, 'accept-flush-deny-rev').toBe(0);
+      expect(runtime.editor!.revision, 'accept-flush-deny-rev').toBe(revBeforeAccept);
     }
 
     // Nested flush() inside canMove/canSwap during travel() or press() must neither cancel a
@@ -7759,6 +8113,63 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       expect(runtime.editor!.revision, 'nested-up-allow-rev').toBe(6);
       expect(runtimeInput.placement.active, 'nested-up-allow-inactive').toBe(false);
     }
+
+    // Replacing the gesture inside pointerup's getBoundingClientRect() (with or without throwing,
+    // and with same or different pointerId) must neither poison nor terminate the new contact.
+    {
+      let replaceId = 1500;
+      for (const variant of ['sameIdNoThrow', 'otherIdThrow'] as const) {
+        const revBefore = runtime.editor!.revision;
+        const n0Cur = pt('n0');
+        const n2Cur = pt('n2');
+        const id1 = replaceId++;
+        const id2 = variant === 'sameIdNoThrow' ? id1 : replaceId++;
+        dispatch('pointerdown', n0Cur.x, n0Cur.y, id1, { capture: true });
+        dispatch('pointermove', n2Cur.x, n2Cur.y, id1, { capture: true });
+        expect(showFrame(), `up-replace-frame1-${variant}`).toBe(16);
+        let replaced = false;
+        const origRect = surface.getBoundingClientRect.bind(surface);
+        surface.getBoundingClientRect = () => {
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          replaced = true;
+          expect(runtime.editor!.cancel(), `up-replace-cancel1-${variant}`).toBe(true);
+          dispatch('pointerdown', n0Cur.x, n0Cur.y, id2, { capture: true });
+          if (variant === 'otherIdThrow') {
+            throw new Error('replace before throw');
+          }
+          return origRect();
+        };
+        const up1 = Object.assign(new Event('pointerup', { cancelable: true }), {
+          pointerId: id1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 0,
+          clientX: n2Cur.x,
+          clientY: n2Cur.y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        if (variant === 'otherIdThrow') {
+          expect(() => win.dispatchEvent(up1, true), 'up-replace-throws').toThrow(
+            'replace before throw',
+          );
+        } else {
+          win.dispatchEvent(up1, true);
+        }
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        surface.dispatchEvent(up1);
+        expect(replaced, `up-replace-ran-${variant}`).toBe(true);
+        expect(runtimeInput.placement.active, `up-replace-g2-alive-${variant}`).toBe(true);
+        dispatch('pointermove', n2Cur.x, n2Cur.y, id2, { capture: true });
+        expect(showFrame(), `up-replace-frame2-${variant}`).toBe(16);
+        dispatch('pointerup', n2Cur.x, n2Cur.y, id2, { capture: true });
+        expect(runtime.editor!.revision, `up-replace-g2-swapped-${variant}`).toBe(revBefore + 1);
+      }
+    }
   } finally {
     runtimeInput.dispose();
   }
@@ -8147,6 +8558,44 @@ it('keeps first programmatic hover on keepHover and keeps panning when a SUMMARY
       expect(
         camera.centerU !== beforeSameIdU || camera.centerV !== beforeSameIdV,
         'same-id-summary-promote-panned',
+      ).toBe(true);
+      camera.panBy(
+        (camera.centerU - beforeSameIdU) * camera.zoom,
+        (camera.centerV - beforeSameIdV) * camera.zoom,
+      );
+
+      // Part D: Submitting a new LOD cut inside the first elementFromPoint() of captureSource
+      // (promoting summaryPeakId from SUMMARY to COARSE mid-probe) must keep panning instead
+      // of starting a swap on the newly promoted node.
+      activeRegions = regions;
+      const beforeMidU = camera.centerU;
+      const beforeMidV = camera.centerV;
+      let promotedMidProbe = false;
+      const origHit = doc.elementFromPoint.bind(doc);
+      doc.elementFromPoint = () => {
+        Reflect.deleteProperty(doc, 'elementFromPoint');
+        promotedMidProbe = true;
+        activeRegions = regionView.prepare(camera, focusedSlice);
+        return origHit();
+      };
+      dispatch('pointerdown', peakPt.x, peakPt.y, 5, 1);
+      Reflect.deleteProperty(doc, 'elementFromPoint');
+      dispatch('pointermove', focusedNeighborPt.x, focusedNeighborPt.y, 5, 1);
+      const midOverlay = runtimeInput.placement.prepare(
+        renderer,
+        camera,
+        activeRegions,
+        100,
+        'full',
+      );
+      runtimeInput.placement.commit();
+      expect(midOverlay?.cost ?? 0, 'mid-probe-lod-promote-markers').toBe(0);
+      dispatch('pointerup', focusedNeighborPt.x, focusedNeighborPt.y, 5, 0);
+      expect(promotedMidProbe, 'mid-probe-lod-promoted').toBe(true);
+      expect(runtime.editor!.revision, 'mid-probe-lod-no-swap').toBe(0);
+      expect(
+        camera.centerU !== beforeMidU || camera.centerV !== beforeMidV,
+        'mid-probe-lod-panned',
       ).toBe(true);
     }
   } finally {

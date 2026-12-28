@@ -19,6 +19,7 @@ export interface RegionView extends PickOverview {
   readonly visibleInstances: number;
   readonly detail: FrameDetail;
   readonly detailChanged: boolean;
+  readonly revision: number;
 }
 
 function targetBuffer(index: TargetIndex) {
@@ -120,6 +121,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       visibleInstances: 0,
       detail: 'empty' as FrameDetail,
       detailChanged: false,
+      revision: 0,
       detailChunks,
       ownerAt(rank: number) {
         return (peak ? (rank === peak.rank ? owners[0]! : 0) : owners[rank]!) - 1;
@@ -158,6 +160,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
   }
   const front = buffer();
   const back = buffer();
+  let revision = 0;
   return {
     prepare(
       camera: CameraView,
@@ -169,6 +172,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       const targets = previous?.targets === first ? second : first;
       targets.reset(selection.requiredInstances !== null || awaitingCoverage);
       view.clear();
+      view.revision = ++revision;
       view.level = selection.level;
       let mask = 0;
       let hasPrimary = false;
