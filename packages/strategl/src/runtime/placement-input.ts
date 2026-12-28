@@ -279,6 +279,7 @@ const OUTSIDE: Destination = { target: null, reason: 'outside' };
 export function createPlacementInput(host: PlacementHost, input: SurfaceInput): PlacementInput {
   let gesture: Gesture | undefined;
   let moving: Gesture | undefined;
+  let resolving: Gesture | undefined;
   let attempt = 0;
   const { preview } = host;
   let overlay: ReturnType<typeof createPlacementOverlay> | undefined;
@@ -465,6 +466,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   // Ask the host only for new input and at the final publication barrier.
   function propose(
     s: Gesture,
+    x: number,
+    y: number,
     next: Destination,
     over: SurfaceSample | null,
     stillCurrent: () => boolean,
@@ -474,14 +477,21 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     // A policy can move the host or cover the pointer without changing
     // the installation. Do not ask the next policy about a stale hit.
+    const previous = resolving;
+    resolving = s;
     let lost = false;
-    const reason = host.checkSwap(next.swap, () => {
-      if (!stillCurrent()) {
-        return false;
-      }
-      lost = !input.owns(s.x!, s.y!, over!) || !host.previewsReady();
-      return !lost && stillCurrent();
-    });
+    let reason: PlacementReason | undefined;
+    try {
+      reason = host.checkSwap(next.swap, () => {
+        if (!stillCurrent()) {
+          return false;
+        }
+        lost = !input.owns(x, y, over!) || !host.previewsReady();
+        return !lost && stillCurrent();
+      });
+    } finally {
+      resolving = previous;
+    }
     if (lost && stillCurrent()) {
       finish(s, 'cancelled');
     }
@@ -582,10 +592,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     preparedIntent = undefined;
     const token = s.intent ? ++preview.revision : preview.revision;
     const notify = s.scene.placementOptions!.onPreview;
+    const finalIntent =
+      s.intent && reason ? Object.freeze({ ...s.intent, reason, swap: null }) : undefined;
     const final =
-      s.intent && notify && reason && reason !== s.reported?.reason
-        ? Object.freeze({ ...s.intent, reason, swap: null })
-        : undefined;
+      finalIntent && notify && !sameDestination(s.reported, finalIntent) ? finalIntent : undefined;
     const deliver: Notice =
       s.intent && notify
         ? () => {
@@ -823,7 +833,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (s.shown?.swap || s.shown?.reason === 'denied') {
       return s.shown;
     }
-    return s.intent && (s.intentPair || (s.intent.target && !s.intent.reason))
+    return s.intent && (s.intentPair || s.exited || (s.intent.target && !s.intent.reason))
       ? s.intent
       : undefined;
   }
@@ -857,97 +867,140 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const step = ++s.step;
     const stillStep = () => currentStep(s, step);
-    let initial: Destination | undefined;
-    if (s.phase === 'pressed') {
-      const original = sample(s, s.x!, s.y!);
+    const previousResolving = resolving;
+    resolving = s;
+    let samePoint: boolean;
+    let over: SurfaceSample | null;
+    let proposed: Destination;
+    try {
+      let initial: Destination | undefined;
+      if (s.phase === 'pressed') {
+        const original = sample(s, s.x!, s.y!);
+        if (!stillStep()) {
+          return;
+        }
+        if (
+          original?.hit.kind !== 'node' ||
+          original.hit.id !== s.nodeId ||
+          input.exposed(s.camera, original.x, original.y, false, original.rect) === null ||
+          !stillStep() ||
+          !participantVisible(input, s, s.camera, host.regions(), host.directDetail(), stillStep)
+        ) {
+          if (stillStep()) {
+            resolving = previousResolving;
+            finish(s, 'cancelled');
+          }
+          return;
+        }
+        if (releasing) {
+          initial = locate(s, sample(s, x, y), stillStep);
+          if (!stillStep()) {
+            return;
+          }
+        }
+        s.phase = 'drag';
+        const blocked = host.checkMove(s.nodeId);
+        if (blocked) {
+          if (current(s)) {
+            s.intent = Object.freeze({
+              nodeId: s.nodeId,
+              from: s.from,
+              target: null,
+              reason: blocked,
+              swap: null,
+            });
+            resolving = previousResolving;
+            finish(s, blocked);
+          }
+          return;
+        }
+      } else if (s.phase === 'choice' && dragging) {
+        resolving = previousResolving;
+        finish(s, 'cancelled');
+        return;
+      }
+      if (!stillStep()) {
+        return;
+      }
+      samePoint = s.x === x && s.y === y;
+      const stationary = stationaryPair(s, x, y);
+      const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
+      over = sample(s, x, y);
+      if (!stillStep()) {
+        return;
+      }
+      const next = locate(s, over, stillStep);
       if (!stillStep()) {
         return;
       }
       if (
-        original?.hit.kind !== 'node' ||
-        original.hit.id !== s.nodeId ||
-        input.exposed(s.camera, original.x, original.y, false, original.rect) === null ||
-        !stillStep() ||
-        !participantVisible(input, s, s.camera, host.regions(), host.directDetail(), stillStep)
+        (s.choice && !matches(s.choice, next)) ||
+        (stationary &&
+          !matches(stationary, next) &&
+          !readyRecovery(stationary, next, unrendered) &&
+          !(
+            releasing &&
+            !stationary.swap &&
+            !stationary.reason &&
+            next.reason === 'unavailable' &&
+            (!next.target || sameSlot(stationary.target!, next.target))
+          )) ||
+        (initial && !sameDestination(initial, next))
       ) {
-        if (stillStep()) {
-          finish(s, 'cancelled');
-        }
+        resolving = previousResolving;
+        finish(s, 'cancelled');
         return;
       }
-      if (releasing) {
-        initial = locate(s, sample(s, x, y), stillStep);
-        if (!stillStep()) {
+      if (
+        releasing &&
+        (s.intent?.swap || s.intentPair || s.intent?.reason === 'denied' || next.swap)
+      ) {
+        // Neither a new exchange nor a free move may replace the displayed
+        // exchange during release. Preserve the refusal if permission was denied.
+        if (!s.intent || !matches(s.intent, next)) {
+          if (!s.intent) {
+            s.intent = Object.freeze({
+              nodeId: s.nodeId,
+              from: s.from,
+              target: next.target,
+              swap: null,
+              reason: 'unavailable',
+            });
+          }
+          resolving = previousResolving;
+          finish(s, next.reason ?? 'unavailable');
           return;
         }
-      }
-      s.phase = 'drag';
-      const blocked = host.checkMove(s.nodeId);
-      if (blocked) {
-        if (current(s)) {
-          s.intent = Object.freeze({
-            nodeId: s.nodeId,
-            from: s.from,
-            target: null,
-            reason: blocked,
-            swap: null,
-          });
-          finish(s, blocked);
+        s.x = x;
+        s.y = y;
+        if (!samePoint) {
+          s.resynced = false;
         }
+        s.exited = false;
+        return { over, notified: false, step };
+      }
+      proposed = propose(s, x, y, next, over, stillStep);
+      if (!stillStep()) {
         return;
       }
-    } else if (s.phase === 'choice' && dragging) {
-      finish(s, 'cancelled');
-      return;
+    } finally {
+      resolving = previousResolving;
     }
-    if (!stillStep()) {
-      return;
-    }
-    const samePoint = s.x === x && s.y === y;
-    const stationary = stationaryPair(s, x, y);
-    const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
     s.x = x;
     s.y = y;
     if (!samePoint) {
       s.resynced = false;
     }
     s.exited = false;
-    const over = sample(s, x, y);
-    if (!stillStep()) {
-      return;
-    }
-    const next = locate(s, over, stillStep);
-    if (!stillStep()) {
-      return;
-    }
-    if (
-      (s.choice && !matches(s.choice, next)) ||
-      (stationary &&
-        !matches(stationary, next) &&
-        !readyRecovery(stationary, next, unrendered) &&
-        !(releasing && !stationary.swap && !stationary.reason && next.reason)) ||
-      (initial && !sameDestination(initial, next))
-    ) {
-      finish(s, 'cancelled');
-      return;
-    }
-    if (
-      releasing &&
-      (s.intent?.swap || s.intentPair || s.intent?.reason === 'denied' || next.swap)
-    ) {
-      // Neither a new exchange nor a free move may replace the displayed
-      // exchange during release. Preserve the refusal if permission was denied.
-      if (!s.intent || !matches(s.intent, next)) {
-        if (!s.intent) {
-          show(s, { target: next.target, reason: 'unavailable' });
-        }
-        finish(s, next.reason ?? 'unavailable');
-        return;
-      }
-      return { over, notified: false, step };
-    }
-    const proposed = propose(s, next, over, stillStep);
-    if (!stillStep()) {
+    if (releasing && proposed.reason) {
+      s.intent = Object.freeze({
+        nodeId: s.nodeId,
+        from: s.from,
+        target: proposed.target,
+        swap: null,
+        reason: proposed.reason,
+      });
+      finish(s, covers(s.intent, available) ? proposed.reason : 'unavailable');
       return;
     }
     if (s.resynced && !sameDestination(s.intent, proposed)) {
@@ -1035,59 +1088,71 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.pointer = event.pointerId;
       const step = ++s.step;
       const stillStep = () => currentStep(s, step);
-      const pressed = { x, y, hit };
-      const initial = locate(s, pressed, stillStep);
-      if (!stillStep()) {
-        return;
+      const previousResolving = resolving;
+      resolving = s;
+      let samePoint: boolean;
+      let proposed: Destination;
+      let over: SurfaceSample | null;
+      try {
+        const pressed = { x, y, hit };
+        const initial = locate(s, pressed, stillStep);
+        if (!stillStep()) {
+          return;
+        }
+        samePoint = s.x === event.clientX && s.y === event.clientY;
+        const stationary = stationaryPair(s, event.clientX, event.clientY);
+        const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
+        if (
+          stationary &&
+          !matches(stationary, initial) &&
+          !readyRecovery(stationary, initial, unrendered)
+        ) {
+          resolving = previousResolving;
+          finish(s, 'cancelled');
+          return;
+        }
+        // Authorize the pair once, then resample after every host callback
+        // has returned. A free or blocked slot still checks just the source.
+        proposed = propose(s, event.clientX, event.clientY, initial, pressed, stillStep);
+        if (!stillStep()) {
+          return;
+        }
+        const blocked = initial.swap ? undefined : host.checkMove(s.nodeId);
+        if (blocked) {
+          if (current(s)) {
+            resolving = previousResolving;
+            finish(s, blocked);
+          }
+          return;
+        }
+        if (!stillStep()) {
+          return;
+        }
+        if (!keepHover || keepHover()) {
+          input.remember(event.clientX, event.clientY);
+        }
+        over = sample(s, event.clientX, event.clientY);
+        if (!stillStep()) {
+          return;
+        }
+        const next = locate(s, over, stillStep);
+        if (!stillStep()) {
+          return;
+        }
+        if (!sameDestination(next, initial)) {
+          resolving = previousResolving;
+          finish(s, 'cancelled');
+          return;
+        }
+      } finally {
+        resolving = previousResolving;
       }
-      const samePoint = s.x === event.clientX && s.y === event.clientY;
-      const stationary = stationaryPair(s, event.clientX, event.clientY);
-      const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
-      if (
-        stationary &&
-        !matches(stationary, initial) &&
-        !readyRecovery(stationary, initial, unrendered)
-      ) {
-        finish(s, 'cancelled');
-        return;
-      }
-      // Authorize the pair once, then resample after every host callback
-      // has returned. A free or blocked slot still checks just the source.
       s.x = event.clientX;
       s.y = event.clientY;
       if (!samePoint) {
         s.resynced = false;
       }
       s.exited = false;
-      const proposed = propose(s, initial, pressed, stillStep);
-      if (!stillStep()) {
-        return;
-      }
-      const blocked = initial.swap ? undefined : host.checkMove(s.nodeId);
-      if (blocked) {
-        if (current(s)) {
-          finish(s, blocked);
-        }
-        return;
-      }
-      if (!stillStep()) {
-        return;
-      }
-      if (!keepHover || keepHover()) {
-        input.remember(event.clientX, event.clientY);
-      }
-      const over = sample(s, event.clientX, event.clientY);
-      if (!stillStep()) {
-        return;
-      }
-      const next = locate(s, over, stillStep);
-      if (!stillStep()) {
-        return;
-      }
-      if (!sameDestination(next, initial)) {
-        finish(s, 'cancelled');
-        return;
-      }
       show(s, proposed, over, samePoint);
       if (!stillStep()) {
         return;
@@ -1268,7 +1333,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
         } else {
           s.step++;
-          const samePoint = Boolean(s.intentPair) && s.x === x && s.y === y;
+          const samePoint =
+            Boolean(s.intentPair || s.exited || (s.intent?.target && !s.intent.reason)) &&
+            s.x === x &&
+            s.y === y;
           if (!samePoint) {
             s.x = s.y = undefined;
           }
@@ -1352,7 +1420,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       if (!current(s)) {
         finish(s, 'cancelled');
-      } else if (s.evaluated === s.intent && s.intent) {
+      } else if (s.evaluated === s.intent && s.intent && resolving !== s) {
         // A later detail cut or a control can hide the stationary target
         // without pointer travel. Losing a valid target ends this attempt,
         // while a blocked or outside preview resyncs to what is visible now.
@@ -1377,6 +1445,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 s.resynced = true;
                 const proposed = propose(
                   s,
+                  s.x,
+                  s.y,
                   hit,
                   over,
                   () => currentStep(s, step) && s.intent === intent,

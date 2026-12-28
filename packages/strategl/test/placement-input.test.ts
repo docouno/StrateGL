@@ -4709,25 +4709,232 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     shiftId++;
 
     // Covering a shown free slot right before pointerup still finishes as 'unavailable',
-    // while shifting it onto another node or free slot on pointerup cancels cleanly.
-    for (const releaseCase of ['covered', 'shiftedToNode'] as const) {
+    // while shifting it onto another node (visible or occluded), same node, or outside cancels.
+    for (const releaseCase of [
+      'covered',
+      'shiftedToNode',
+      'shiftedToOccludedNode',
+      'shiftedToSame',
+      'shiftedToOutside',
+    ] as const) {
       const id = shiftId++;
       dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
       dispatch('pointermove', freePt.x, freePt.y, id, { capture: true });
       expect(showFrame(), `free-release-${releaseCase}`).toBe(8);
       if (releaseCase === 'covered') {
         doc.hitTarget = childCover;
+      } else if (releaseCase === 'shiftedToSame') {
+        const left = freePt.x - p1.x;
+        const top = freePt.y - p1.y;
+        surface.getBoundingClientRect = () =>
+          ({ left, top, right: left + 600, bottom: top + 600, width: 600, height: 600 }) as DOMRect;
+      } else if (releaseCase === 'shiftedToOutside') {
+        surface.getBoundingClientRect = () =>
+          ({ left: 0, top: 380, right: 600, bottom: 980, width: 600, height: 600 }) as DOMRect;
       } else {
+        if (releaseCase === 'shiftedToOccludedNode') {
+          hideArrowNear = p0;
+        }
         surface.getBoundingClientRect = () =>
           ({ left: 0, top: 120, right: 600, bottom: 720, width: 600, height: 600 }) as DOMRect;
       }
       dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
       doc.hitTarget = canvas;
+      hideArrowNear = undefined;
       Reflect.deleteProperty(surface, 'getBoundingClientRect');
       expect(previews.at(-2)?.reason, `free-release-${releaseCase}`).toBe(
         releaseCase === 'covered' ? 'unavailable' : 'cancelled',
       );
       expect(runtime.editor!.revision, `free-release-${releaseCase}`).toBe(0);
+    }
+
+    // In armed mode on a valid free slot, a stationary pointerleave or defaultPrevented
+    // pointermove must keep stationary-shift protection intact even if a frame renders after down.
+    for (const exitKind of ['leave', 'prevented'] as const) {
+      for (const budget of [100, 4] as const) {
+        const id = shiftId++;
+        expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+        dispatch('pointermove', freePt.x, freePt.y, id, { capture: true, buttons: 0 });
+        expect(showFrame(budget), `armed-free-${exitKind}-${budget}`).toBe(budget >= 8 ? 8 : 0);
+        if (exitKind === 'leave') {
+          surface.getBoundingClientRect = () =>
+            ({ left: 290, top: 0, right: 890, bottom: 600, width: 600, height: 600 }) as DOMRect;
+          dispatch('pointerleave', freePt.x, freePt.y, id, { buttons: 0 });
+          expect(showFrame(), `armed-free-leave-quiet-${budget}`).toBe(4);
+        }
+        surface.getBoundingClientRect = () =>
+          ({ left: 0, top: 120, right: 600, bottom: 720, width: 600, height: 600 }) as DOMRect;
+        if (exitKind === 'prevented') {
+          dispatch('pointermove', freePt.x, freePt.y, id, {
+            capture: true,
+            buttons: 0,
+            prevented: true,
+          });
+        }
+        dispatch('pointerdown', freePt.x, freePt.y, id, { capture: true });
+        expect(runtimeInput.placement.active, `armed-free-cancel-${exitKind}-${budget}`).toBe(
+          false,
+        );
+        showFrame();
+        dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
+        showFrame();
+        runtimeInput.placement.flush();
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        expect(runtime.editor!.revision, `armed-free-rev-${exitKind}-${budget}`).toBe(0);
+      }
+    }
+    // Positive control: explicit 1 px travel after stationary pointerleave on a free slot still swaps.
+    {
+      const id = shiftId++;
+      expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+      dispatch('pointermove', freePt.x, freePt.y, id, { capture: true, buttons: 0 });
+      expect(showFrame(), 'armed-free-leave-explicit-before').toBe(8);
+      surface.getBoundingClientRect = () =>
+        ({ left: 290, top: 0, right: 890, bottom: 600, width: 600, height: 600 }) as DOMRect;
+      dispatch('pointerleave', freePt.x, freePt.y, id, { buttons: 0 });
+      surface.getBoundingClientRect = () =>
+        ({ left: 0, top: 120, right: 600, bottom: 720, width: 600, height: 600 }) as DOMRect;
+      dispatch('pointermove', freePt.x + 1, freePt.y, id, { capture: true, buttons: 0 });
+      expect(previews.at(-1)?.swap?.[1].nodeId, 'armed-free-leave-explicit').toBe('n0');
+      expect(showFrame(), 'armed-free-leave-explicit-after').toBe(16);
+      expect(runtime.editor!.cancel()).toBe(true);
+      Reflect.deleteProperty(surface, 'getBoundingClientRect');
+    }
+
+    // Nested flush() inside onPreview during a rejected release() must not resync onto a free
+    // slot and commit host.move().
+    for (const dropKind of ['covered', 'outside'] as const) {
+      const id = shiftId++;
+      dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+      dispatch('pointermove', freePt.x, freePt.y, id, { capture: true });
+      expect(showFrame(), `release-flush-${dropKind}`).toBe(8);
+      let releasePreviewFlushed = false;
+      onPreviewHook = (value) => {
+        if (
+          !releasePreviewFlushed &&
+          value?.reason === (dropKind === 'covered' ? 'unavailable' : 'outside')
+        ) {
+          releasePreviewFlushed = true;
+          onPreviewHook = undefined;
+          doc.hitTarget = canvas;
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          showFrame();
+          runtimeInput.placement.flush();
+          showFrame();
+        }
+      };
+      if (dropKind === 'covered') {
+        doc.hitTarget = childCover;
+        dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
+      } else {
+        dispatch('pointerup', 10, 10, id, { capture: true });
+      }
+      onPreviewHook = undefined;
+      doc.hitTarget = canvas;
+      showFrame();
+      runtimeInput.placement.flush();
+      expect(releasePreviewFlushed, `release-flush-${dropKind}`).toBe(true);
+      expect(runtimeInput.placement.active, `release-flush-${dropKind}`).toBe(false);
+      expect(runtime.editor!.revision, `release-flush-${dropKind}`).toBe(0);
+    }
+
+    // Nested flush() inside canMove/canSwap during travel() or press() must neither cancel a
+    // valid transition from freePt -> n0 nor emit spurious/unauthorized previews from OUTSIDE.
+    for (const mode of ['drag', 'armed', 'press'] as const) {
+      const id = shiftId++;
+      if (mode === 'drag') {
+        dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+        dispatch('pointermove', freePt.x, freePt.y, id, { capture: true });
+      } else {
+        expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+        dispatch('pointermove', freePt.x, freePt.y, id, { capture: true, buttons: 0 });
+      }
+      expect(showFrame(), `flush-canSwap-allow-${mode}`).toBe(8);
+      let swapFlushed = false;
+      onCanSwap = () => {
+        if (!swapFlushed) {
+          swapFlushed = true;
+          runtimeInput.placement.flush();
+        }
+      };
+      if (mode === 'press') {
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+      } else {
+        dispatch('pointermove', p0.x, p0.y, id, {
+          capture: true,
+          buttons: mode === 'drag' ? 1 : 0,
+        });
+      }
+      onCanSwap = undefined;
+      expect(swapFlushed, `flush-canSwap-allow-${mode}`).toBe(true);
+      expect(runtimeInput.placement.active, `flush-canSwap-allow-${mode}`).toBe(true);
+      expect(previews.at(-1)?.swap?.[1].nodeId, `flush-canSwap-allow-${mode}`).toBe('n0');
+      if (mode === 'armed') {
+        expect(runtime.editor!.cancel()).toBe(true);
+      } else {
+        dispatch('pointercancel', p0.x, p0.y, id, { capture: true });
+      }
+    }
+    for (const mode of ['drag', 'armed'] as const) {
+      for (const variant of ['allowNoShift', 'denyShiftFree'] as const) {
+        const id = shiftId++;
+        if (mode === 'drag') {
+          dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+          dispatch('pointermove', 10, 10, id, { capture: true });
+        } else {
+          expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+          dispatch('pointermove', 10, 10, id, { capture: true, buttons: 0 });
+        }
+        expect(showFrame(), `flush-outside-${mode}-${variant}`).toBe(4);
+        const beforeCount = previews.length;
+        let moveFlushed = false;
+        onCanMove = () => {
+          if (!moveFlushed) {
+            moveFlushed = true;
+            if (variant === 'denyShiftFree') {
+              surface.getBoundingClientRect = () =>
+                ({
+                  left: 0,
+                  top: -120,
+                  right: 600,
+                  bottom: 480,
+                  width: 600,
+                  height: 600,
+                }) as DOMRect;
+            }
+            runtimeInput.placement.flush();
+            return variant === 'allowNoShift';
+          }
+          return true;
+        };
+        dispatch('pointermove', p0.x, p0.y, id, {
+          capture: true,
+          buttons: mode === 'drag' ? 1 : 0,
+        });
+        onCanMove = undefined;
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        expect(moveFlushed, `flush-outside-${mode}-${variant}`).toBe(true);
+        const emitted = previews.slice(beforeCount);
+        if (variant === 'allowNoShift') {
+          expect(
+            emitted.some((item) => item?.reason === 'unavailable'),
+            `flush-outside-no-spurious-${mode}`,
+          ).toBe(false);
+          expect(previews.at(-1)?.swap?.[1].nodeId, `flush-outside-swap-${mode}`).toBe('n0');
+        } else {
+          expect(
+            emitted.some((item) => item && item.target && !item.reason && !item.swap),
+            `flush-outside-no-unauth-free-${mode}`,
+          ).toBe(false);
+        }
+        if (runtimeInput.placement.active) {
+          if (mode === 'armed') {
+            runtime.editor!.cancel();
+          } else {
+            dispatch('pointercancel', p0.x, p0.y, id, { capture: true });
+          }
+        }
+      }
     }
 
     // Nested flush() inside press() (from onPreview or canMove) must not resync a pressed
@@ -5151,17 +5358,35 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     }
 
     // A delivered nested pointermove inside window capture (in active drag after capture settles,
-    // during pending capture with synthetic nested move, in armed mode, or transitioning armed ->
-    // choice via nested pointerdown) must not be overwritten back to stale outer coordinates or
-    // cancel the newer choice; a stopped armed nested move revokes swap immediately before down.
+    // during pending capture with synthetic nested move, in armed mode, transitioning armed ->
+    // choice via nested pointerdown, leaving via nested pointerleave, or cancelling via prevented
+    // pointerdown + pointerup) must not overwrite newer coordinates, preview, or hover; a stopped
+    // armed nested move revokes swap immediately before down.
     for (const [idx, mode] of (
-      ['settledDrag', 'pendingSynthetic', 'armed', 'armedStopped', 'armedToChoice'] as const
+      [
+        'settledDrag',
+        'pendingSynthetic',
+        'armed',
+        'armedStopped',
+        'armedToChoice',
+        'armedLeave',
+        'armedPreventedDownUp',
+      ] as const
     ).entries()) {
-      const id = 136 + idx;
-      if (mode === 'armed' || mode === 'armedStopped' || mode === 'armedToChoice') {
+      const id = 220 + idx;
+      const armedMode =
+        mode === 'armed' ||
+        mode === 'armedStopped' ||
+        mode === 'armedToChoice' ||
+        mode === 'armedLeave' ||
+        mode === 'armedPreventedDownUp';
+      if (armedMode) {
         expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
         if (mode === 'armedStopped') {
           dispatch('pointermove', p1.x, p1.y, id, { capture: true, buttons: 0 });
+          expect(showFrame()).toBe(16);
+        } else if (mode === 'armedLeave') {
+          dispatch('pointermove', p2.x, p2.y, id, { capture: true, buttons: 0 });
           expect(showFrame()).toBe(16);
         }
       } else if (mode === 'settledDrag') {
@@ -5174,6 +5399,15 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         win.removeEventListener('pointermove', nestInCapture);
         if (!nestedDelivered) {
           nestedDelivered = true;
+          if (mode === 'armedLeave') {
+            dispatch('pointerleave', 620, p1.y, id, { buttons: 0 });
+            return;
+          }
+          if (mode === 'armedPreventedDownUp') {
+            dispatch('pointerdown', p2.x, p2.y, id, { capture: true, prevented: true });
+            dispatch('pointerup', p2.x, p2.y, id, { capture: true });
+            return;
+          }
           if (mode === 'armedStopped') {
             const stopInner = (event: Event) => {
               win.removeEventListener('pointermove', stopInner);
@@ -5184,8 +5418,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           dispatch('pointermove', p2.x, p2.y, id, {
             capture: true,
             trusted: mode === 'settledDrag',
-            buttons:
-              mode === 'armed' || mode === 'armedStopped' || mode === 'armedToChoice' ? 0 : 1,
+            buttons: armedMode ? 0 : 1,
           });
           if (mode === 'armedToChoice') {
             dispatch('pointerdown', p2.x, p2.y, id, { capture: true });
@@ -5201,8 +5434,8 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       const invalidatesBefore = invalidate.mock.calls.length;
       dispatch('pointermove', p1.x, p1.y, id, {
         capture: true,
-        trusted: mode !== 'armed' && mode !== 'armedStopped' && mode !== 'armedToChoice',
-        buttons: mode === 'armed' || mode === 'armedStopped' || mode === 'armedToChoice' ? 0 : 1,
+        trusted: !armedMode,
+        buttons: armedMode ? 0 : 1,
       });
       expect(nestedDelivered, `nest-${mode}`).toBe(true);
       if (mode === 'armedStopped') {
@@ -5213,6 +5446,23 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         dispatch('pointerup', p1.x, p1.y, id, { capture: true });
         expect(runtime.editor!.revision, `nest-${mode}`).toBe(0);
         expect(runtimeInput.placement.active, `nest-${mode}`).toBe(false);
+      } else if (mode === 'armedLeave') {
+        expect(controller.hoveredId, 'nest-armedLeave-hover').toBeNull();
+        expect(
+          runtimeInput.prepareHover(camera, 'full', true),
+          'nest-armedLeave-pick',
+        ).toBeUndefined();
+        expect(previews.at(-1)?.reason, 'nest-armedLeave-preview').toBe('outside');
+        expect(showFrame(), 'nest-armedLeave-frame').toBe(4);
+        expect(runtime.editor!.cancel(), 'nest-armedLeave-cancel').toBe(true);
+      } else if (mode === 'armedPreventedDownUp') {
+        expect(runtimeInput.placement.active, 'nest-armedPreventedDownUp-active').toBe(false);
+        expect(controller.hoveredId, 'nest-armedPreventedDownUp-hover').toBe('n2');
+        const keptHit = runtimeInput.prepareHover(camera, 'full', true);
+        expect(
+          keptHit && 'id' in keptHit ? keptHit.id : null,
+          'nest-armedPreventedDownUp-pick',
+        ).toBe('n2');
       } else {
         expect(runtimeInput.placement.active, `nest-${mode}`).toBe(true);
         expect(previews.at(-1)?.swap?.[1].nodeId, `nest-${mode}`).toBe('n2');

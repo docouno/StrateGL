@@ -612,11 +612,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const armedPrior = armedMoves?.get(event);
     if (armedPrior !== undefined) {
       armedMoves!.delete(event);
-      if (
-        index >= 0 ||
-        armedLastMove !== event ||
-        (pointer?.active && armedPrior !== pointer.gestureToken)
-      ) {
+      if (index >= 0 || armedLastMove !== event || armedPrior !== pointer?.gestureToken) {
         if (index < 0 && pointer?.active && armedPrior === pointer.gestureToken) {
           flushArmedMove();
         }
@@ -1220,9 +1216,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const armedPrior = armedMoves?.get(event);
       if (
         armedPrior !== undefined &&
-        (contacts.length > 0 ||
-          armedLastMove !== event ||
-          (pointer?.active && armedPrior !== pointer.gestureToken))
+        (contacts.length > 0 || armedLastMove !== event || armedPrior !== pointer?.gestureToken)
       ) {
         return 'skip';
       }
@@ -1259,6 +1253,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   surface.addEventListener(
     'pointerleave',
     (event) => {
+      if (contacts.length === 0 && event.pointerType === 'mouse') {
+        flushArmedMove();
+      }
       const hoverToken = pointer?.hoverToken;
       if (contacts.length === 0 && event.pointerType !== 'touch') {
         pointer?.clearPointer();
