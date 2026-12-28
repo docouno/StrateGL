@@ -122,6 +122,17 @@ interface Destination {
   readonly reason: PlacementReason | null;
 }
 
+type ReleaseAdmission = Parameters<PointerAction['release']>[3];
+
+interface DeferredRelease {
+  readonly gesture: Gesture;
+  readonly x: number;
+  readonly y: number;
+  readonly dragging: boolean;
+  readonly admission: ReleaseAdmission;
+  readonly unclassified: boolean;
+}
+
 interface Gesture {
   readonly token: number;
   readonly scene: ExplicitSceneBinding;
@@ -280,6 +291,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   let gesture: Gesture | undefined;
   let moving: Gesture | undefined;
   let resolving: Gesture | undefined;
+  let authorizing: Gesture | undefined;
+  let pendingRelease: DeferredRelease | undefined;
   let attempt = 0;
   const { preview } = host;
   let overlay: ReturnType<typeof createPlacementOverlay> | undefined;
@@ -513,6 +526,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return markerCost(!!intent.target, !!intent.reason, !!intent.swap) <= budget;
   }
 
+  function emitPreview(
+    notify: (preview: PlacementPreview | null) => void,
+    next: PlacementPreview,
+  ): void {
+    input.preview(() => notify(next));
+  }
+
   function report(s: Gesture): boolean {
     const intent = s.intent!;
     const fit = covers(intent, available);
@@ -535,7 +555,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return false;
     }
     try {
-      input.preview(() => notify(next));
+      emitPreview(notify, next);
     } catch (error) {
       if (gesture === s) {
         let cleanup: Notice;
@@ -598,6 +618,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     gesture = prepared = invalid = undefined;
     preparedIntent = undefined;
+    if (pendingRelease?.gesture === s) {
+      pendingRelease = undefined;
+    }
     const token = s.intent ? ++preview.revision : preview.revision;
     const notify = s.scene.placementOptions!.onPreview;
     const finalIntent =
@@ -865,6 +888,43 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     );
   }
 
+  function finishRelease(
+    s: Gesture,
+    x: number,
+    y: number,
+    dragging: boolean,
+    admission: ReleaseAdmission,
+    unclassified: boolean,
+  ): void {
+    const before = s.intent;
+    let sampled: ReturnType<typeof travel>;
+    try {
+      sampled = travel(s, x, y, dragging, true);
+    } catch (error) {
+      fail(s, error);
+    }
+    if (!sampled || !currentStep(s, sampled.step)) {
+      return;
+    }
+    if (s.intent!.reason) {
+      finish(s, covers(s.intent!, available) ? s.intent!.reason : 'unavailable');
+      return;
+    }
+    if (
+      s.intent!.swap &&
+      (unclassified ||
+        !admission?.shown ||
+        before !== s.intent ||
+        admission.revision !== preview.revision ||
+        s.shown !== before)
+    ) {
+      finish(s, 'unavailable');
+      return;
+    }
+    s.phase = 'released';
+    accept(s, !sampled.notified ? sampled.over : undefined);
+  }
+
   function travel(
     s: Gesture,
     x: number,
@@ -881,124 +941,149 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     const stillStep = () => currentStep(s, step);
     const previousResolving = resolving;
     resolving = s;
-    let samePoint: boolean;
-    let over: SurfaceSample | null;
-    let proposed: Destination;
+    let samePoint = false;
+    let over: SurfaceSample | null = null;
+    let proposed: Destination = OUTSIDE;
+    let deferred: DeferredRelease | undefined;
     try {
       let initial: Destination | undefined;
       if (s.phase === 'pressed') {
-        if (releasing && previousResolving === s) {
-          s.phase = 'drag';
-        } else {
-          const original = sample(s, s.x!, s.y!);
+        const original = sample(s, s.x!, s.y!);
+        if (!stillStep()) {
+          return;
+        }
+        if (
+          original?.hit.kind !== 'node' ||
+          original.hit.id !== s.nodeId ||
+          input.exposed(s.camera, original.x, original.y, false, original.rect) === null ||
+          !stillStep() ||
+          !participantVisible(input, s, s.camera, host.regions(), host.directDetail(), stillStep)
+        ) {
+          if (stillStep()) {
+            finish(s, 'cancelled');
+          }
+          return;
+        }
+        if (releasing) {
+          initial = locate(s, sample(s, x, y), stillStep);
           if (!stillStep()) {
             return;
           }
-          if (
-            original?.hit.kind !== 'node' ||
-            original.hit.id !== s.nodeId ||
-            input.exposed(s.camera, original.x, original.y, false, original.rect) === null ||
-            !stillStep() ||
-            !participantVisible(input, s, s.camera, host.regions(), host.directDetail(), stillStep)
-          ) {
-            if (stillStep()) {
-              finish(s, 'cancelled');
-            }
-            return;
+        }
+        const previousAuthorizing = authorizing;
+        authorizing = releasing ? undefined : s;
+        let blocked: PlacementReason | undefined;
+        let pending: DeferredRelease | undefined;
+        try {
+          blocked = host.checkMove(s.nodeId);
+        } finally {
+          authorizing = previousAuthorizing;
+          if (pendingRelease?.gesture === s) {
+            pending = pendingRelease;
+            pendingRelease = undefined;
           }
-          if (releasing) {
-            initial = locate(s, sample(s, x, y), stillStep);
-            if (!stillStep()) {
-              return;
-            }
+        }
+        if (blocked) {
+          if (current(s)) {
+            s.intent = Object.freeze({
+              nodeId: s.nodeId,
+              from: s.from,
+              target: null,
+              reason: blocked,
+              swap: null,
+            });
+            finish(s, blocked);
           }
-          const blocked = host.checkMove(s.nodeId);
-          if (blocked) {
-            if (current(s)) {
-              s.intent = Object.freeze({
-                nodeId: s.nodeId,
-                from: s.from,
-                target: null,
-                reason: blocked,
-                swap: null,
-              });
-              finish(s, blocked);
-            }
-            return;
-          }
-          if (!stillStep()) {
-            return;
-          }
-          s.phase = 'drag';
+          return;
+        }
+        if (!stillStep()) {
+          return;
+        }
+        s.phase = 'drag';
+        if (pending) {
+          deferred = pending;
         }
       } else if (s.phase === 'choice' && dragging) {
         finish(s, 'cancelled');
         return;
       }
-      if (!stillStep()) {
-        return;
-      }
-      samePoint = s.x === x && s.y === y;
-      const stationary = stationaryPair(s, x, y);
-      const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
-      over = sample(s, x, y);
-      if (!stillStep()) {
-        return;
-      }
-      const next = locate(s, over, stillStep);
-      if (!stillStep()) {
-        return;
-      }
-      if (
-        (s.choice && !matches(s.choice, next)) ||
-        (stationary &&
-          !matches(stationary, next) &&
-          !readyRecovery(stationary, next, unrendered) &&
-          !(
-            releasing &&
-            !stationary.swap &&
-            !stationary.reason &&
-            next.reason === 'unavailable' &&
-            (!next.target || sameSlot(stationary.target!, next.target))
-          )) ||
-        (initial && !sameDestination(initial, next))
-      ) {
-        finish(s, 'cancelled');
-        return;
-      }
-      if (
-        releasing &&
-        (s.intent?.swap || s.intentPair || s.intent?.reason === 'denied' || next.swap)
-      ) {
-        // Neither a new exchange nor a free move may replace the displayed
-        // exchange during release. Preserve the refusal if permission was denied.
-        if (!s.intent || !matches(s.intent, next)) {
-          if (!s.intent) {
-            s.intent = Object.freeze({
-              nodeId: s.nodeId,
-              from: s.from,
-              target: next.target,
-              swap: null,
-              reason: 'unavailable',
-            });
-          }
-          finish(s, next.reason ?? 'unavailable');
+      if (!deferred) {
+        if (!stillStep()) {
           return;
         }
-        s.x = x;
-        s.y = y;
-        if (!samePoint) {
-          s.resynced = false;
-          s.exited = false;
+        samePoint = s.x === x && s.y === y;
+        const stationary = stationaryPair(s, x, y);
+        const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
+        over = sample(s, x, y);
+        if (!stillStep()) {
+          return;
         }
-        return { over, notified: false, step };
-      }
-      proposed = propose(s, x, y, next, over, stillStep);
-      if (!stillStep()) {
-        return;
+        const next = locate(s, over, stillStep);
+        if (!stillStep()) {
+          return;
+        }
+        if (
+          (s.choice && !matches(s.choice, next)) ||
+          (stationary &&
+            !matches(stationary, next) &&
+            !readyRecovery(stationary, next, unrendered) &&
+            !(
+              releasing &&
+              !stationary.swap &&
+              !stationary.reason &&
+              next.reason === 'unavailable' &&
+              (!next.target || sameSlot(stationary.target!, next.target))
+            )) ||
+          (initial && !sameDestination(initial, next))
+        ) {
+          finish(s, 'cancelled');
+          return;
+        }
+        if (
+          releasing &&
+          (s.intent?.swap || s.intentPair || s.intent?.reason === 'denied' || next.swap)
+        ) {
+          // Neither a new exchange nor a free move may replace the displayed
+          // exchange during release. Preserve the refusal if permission was denied.
+          if (!s.intent || !matches(s.intent, next)) {
+            if (!s.intent) {
+              s.intent = Object.freeze({
+                nodeId: s.nodeId,
+                from: s.from,
+                target: next.target,
+                swap: null,
+                reason: 'unavailable',
+              });
+            }
+            finish(s, next.reason ?? 'unavailable');
+            return;
+          }
+          s.x = x;
+          s.y = y;
+          if (!samePoint) {
+            s.resynced = false;
+            s.exited = false;
+          }
+          return { over, notified: false, step };
+        }
+        proposed = propose(s, x, y, next, over, stillStep);
+        if (!stillStep()) {
+          return;
+        }
       }
     } finally {
       resolving = previousResolving;
+    }
+    if (deferred) {
+      finishRelease(
+        s,
+        deferred.x,
+        deferred.y,
+        deferred.dragging,
+        deferred.admission,
+        deferred.unclassified,
+      );
+      return;
     }
     s.x = x;
     s.y = y;
@@ -1162,8 +1247,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.y = event.clientY;
       if (!samePoint) {
         s.resynced = false;
-        s.exited = false;
       }
+      s.exited = false;
       show(s, proposed, over, samePoint);
       if (!stillStep()) {
         return;
@@ -1224,7 +1309,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           finish(s, 'cancelled');
           return;
         }
-        const before = s.intent;
         if (s.phase === 'pressed' && !dragging) {
           detach();
           return undefined;
@@ -1236,32 +1320,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         } else if (hoverMode === 'position') {
           input.remember(x, y, undefined, true);
         }
-        let sampled: ReturnType<typeof travel>;
-        try {
-          sampled = travel(s, x, y, dragging, true);
-        } catch (error) {
-          fail(s, error);
-        }
-        if (!sampled || !currentStep(s, sampled.step)) {
+        if (authorizing === s) {
+          if (pendingRelease?.gesture !== s) {
+            pendingRelease = { gesture: s, x, y, dragging, admission, unclassified };
+          }
           return remembered;
         }
-        if (s.intent!.reason) {
-          finish(s, covers(s.intent!, available) ? s.intent!.reason : 'unavailable');
-          return remembered;
-        }
-        if (
-          s.intent!.swap &&
-          (unclassified ||
-            !admission?.shown ||
-            before !== s.intent ||
-            admission.revision !== preview.revision ||
-            s.shown !== before)
-        ) {
-          finish(s, 'unavailable');
-          return remembered;
-        }
-        s.phase = 'released';
-        accept(s, !sampled.notified ? sampled.over : undefined);
+        finishRelease(s, x, y, dragging, admission, unclassified);
         return remembered;
       },
     };

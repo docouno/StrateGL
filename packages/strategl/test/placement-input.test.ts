@@ -1033,7 +1033,7 @@ it('keeps gesture unpublished during canMove and focus, and retires denied drags
 
 it('retires denied or throwing drag when release nests inside canMove, and rechecks canStart after final canPick', () => {
   for (const mode of ['deny', 'throw'] as const) {
-    const { host, editor, input, press, frame } = mountInput();
+    const { host, editor, input, events, press, frame } = mountInput();
     let calls = 0;
     const ref: { drag?: NonNullable<ReturnType<typeof press>> } = {};
     host.canMove = () => {
@@ -1053,6 +1053,12 @@ it('retires denied or throwing drag when release nests inside canMove, and reche
     expect(calls).toBe(2);
     expect(editor.revision).toBe(0);
     expect(input.active).toBe(false);
+    expect(
+      events.map((e) =>
+        e && e !== 'change' ? `${e.nodeId}:${e.reason}:${e.target ? 'slot' : 'none'}` : e,
+      ),
+      `nested-release-${mode}-events`,
+    ).toEqual(['n0:denied:none', null]);
   }
 
   const { host, editor, input } = mountInput();
@@ -4443,6 +4449,100 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     dispatch('pointerup', rootPt.x + 8, rootPt.y, 32, { capture: true });
     camera.flyTo({ centerU: 2, centerV: 2, zoom: 60 }, 0);
 
+    // A read-only move exiting a pressed node within TAP_RADIUS_CSS checks the final point
+    // before intermediate coalesced probes, and a read-only pan/modifier pointerup avoids a
+    // redundant composedPath() call when tap is already ruled out.
+    {
+      onCanMove = () => false;
+      let edgeX = Math.floor(p0.x);
+      while (edgeX < p0.x + 80) {
+        dispatch('pointermove', edgeX + 1, p0.y, 320, { buttons: 0 });
+        if (controller.hoveredId !== 'n0') {
+          break;
+        }
+        edgeX++;
+      }
+      expect(edgeX).toBeGreaterThan(p0.x);
+      dispatch('pointerdown', edgeX, p0.y, 321, { capture: true });
+      const boundaryHitSpy = vi.spyOn(doc, 'elementFromPoint');
+      const exitMove = Object.assign(new Event('pointermove', { cancelable: true }), {
+        pointerId: 321,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: 1,
+        clientX: edgeX + 3,
+        clientY: p0.y,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        composedPath: () => [canvas, surface],
+        getCoalescedEvents: () =>
+          [0.5, 1, 1.5, 2, 2.5, 3].map(
+            (dx) => ({ clientX: edgeX + dx, clientY: p0.y }) as PointerEvent,
+          ),
+      });
+      surface.dispatchEvent(exitMove);
+      // 1 checkTap on final endpoint (drops press) + 1 reportHover on final endpoint.
+      expect(boundaryHitSpy.mock.calls.length, 'readonly-exit-coalesced-hits').toBe(2);
+      boundaryHitSpy.mockRestore();
+      dispatch('pointerup', edgeX + 3, p0.y, 321, { capture: true });
+
+      // Intermediate coalesced excursion past TAP_RADIUS_CSS still switches to dragging even
+      // when the final point already left the node silhouette.
+      const panBeforeExcursion = camera.centerU;
+      dispatch('pointerdown', edgeX, p0.y, 322, { capture: true });
+      const excursionMove = Object.assign(new Event('pointermove', { cancelable: true }), {
+        pointerId: 322,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: 1,
+        clientX: edgeX + 3,
+        clientY: p0.y,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        composedPath: () => [canvas, surface],
+        getCoalescedEvents: () =>
+          [
+            { clientX: edgeX + 10, clientY: p0.y },
+            { clientX: edgeX + 3, clientY: p0.y },
+          ] as PointerEvent[],
+      });
+      surface.dispatchEvent(excursionMove);
+      expect(camera.centerU, 'readonly-exit-excursion-pans').not.toBe(panBeforeExcursion);
+      dispatch('pointerup', edgeX + 3, p0.y, 322, { capture: true });
+      camera.flyTo({ centerU: 2, centerV: 2, zoom: 60 }, 0);
+
+      // Single-jump read-only pan or Alt-modified pointerup must call composedPath() only once.
+      for (const upKind of ['pan', 'alt'] as const) {
+        const id = upKind === 'pan' ? 323 : 324;
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        const pathSpy = vi.fn(() => [canvas, surface]);
+        const releaseEvent = Object.assign(new Event('pointerup', { cancelable: true }), {
+          pointerId: id,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 0,
+          clientX: upKind === 'pan' ? p0.x + 9 : p0.x,
+          clientY: p0.y,
+          altKey: upKind === 'alt',
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: pathSpy,
+        });
+        surface.dispatchEvent(releaseEvent);
+        expect(pathSpy.mock.calls.length, `readonly-up-composedPath-${upKind}`).toBe(1);
+        camera.flyTo({ centerU: 2, centerV: 2, zoom: 60 }, 0);
+      }
+      onCanMove = undefined;
+    }
+
     // Inactive read-only pointerleave must not read clientX/clientY, and startTap must omit
     // the keepHover closure when no placement gesture is active.
     let leaveCoordReads = 0;
@@ -4818,6 +4918,42 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       Reflect.deleteProperty(surface, 'getBoundingClientRect');
     }
 
+    // Stationary pointerdown over an aisle after a stationary exit enters choice with
+    // s.exited cleared, so flush() immediately cancels the held choice on cover or shift.
+    for (const exitKind of ['leave', 'prevented'] as const) {
+      const id = shiftId++;
+      expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+      dispatch('pointermove', freePt.x, freePt.y, id, { capture: true, buttons: 0 });
+      expect(showFrame(), `choice-exit-before-${exitKind}`).toBe(8);
+      if (exitKind === 'leave') {
+        surface.getBoundingClientRect = () =>
+          ({ left: 290, top: 0, right: 890, bottom: 600, width: 600, height: 600 }) as DOMRect;
+        dispatch('pointerleave', freePt.x, freePt.y, id, { buttons: 0 });
+        expect(showFrame(), `choice-exit-quiet-${exitKind}`).toBe(4);
+      } else {
+        surface.getBoundingClientRect = () =>
+          ({ left: 0, top: 60, right: 600, bottom: 660, width: 600, height: 600 }) as DOMRect;
+        dispatch('pointermove', freePt.x, freePt.y, id, {
+          capture: true,
+          buttons: 0,
+          prevented: true,
+        });
+      }
+      surface.getBoundingClientRect = () =>
+        ({ left: 0, top: 60, right: 600, bottom: 660, width: 600, height: 600 }) as DOMRect;
+      dispatch('pointerdown', freePt.x, freePt.y, id, { capture: true });
+      expect(runtimeInput.placement.active, `choice-exit-active-${exitKind}`).toBe(true);
+      showFrame();
+      doc.hitTarget = childCover;
+      showFrame();
+      runtimeInput.placement.flush();
+      expect(runtimeInput.placement.active, `choice-exit-flushed-${exitKind}`).toBe(false);
+      doc.hitTarget = canvas;
+      Reflect.deleteProperty(surface, 'getBoundingClientRect');
+      dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
+      expect(runtime.editor!.revision, `choice-exit-rev-${exitKind}`).toBe(0);
+    }
+
     // Nested flush() inside onPreview during a rejected release() must not resync onto a free
     // slot and commit host.move(), and detach() must emit a final preview when target changes
     // even if reason stays 'unavailable'.
@@ -4952,6 +5088,77 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       ).toBe(false);
       expect(runtimeInput.placement.active, 'nested-move-in-first-canMove-inactive').toBe(false);
       dispatch('pointercancel', p1.x + 10, p1.y, id, { capture: true });
+    }
+
+    // Nested pointerup inside original-hit sampling (before checkMove) when the surface shifts
+    // n1 off the press point must not bypass original visibility or checkMove.
+    for (const allowMove of [true, false] as const) {
+      const id = shiftId++;
+      dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+      const beforeOrig = previews.length;
+      const origRect = surface.getBoundingClientRect.bind(surface);
+      let rectCalls = 0;
+      let nestedUp = false;
+      onCanMove = () => allowMove;
+      surface.getBoundingClientRect = () => {
+        rectCalls++;
+        if (rectCalls === 2 && !nestedUp) {
+          nestedUp = true;
+          const shifted = {
+            left: 0,
+            top: 60,
+            right: 600,
+            bottom: 660,
+            width: 600,
+            height: 600,
+          } as DOMRect;
+          surface.getBoundingClientRect = () => shifted;
+          dispatch('pointerup', freePt.x, freePt.y + 60, id, { capture: true });
+          return shifted;
+        }
+        return origRect();
+      };
+      dispatch('pointermove', p1.x + 10, p1.y, id, { capture: true });
+      onCanMove = undefined;
+      expect(nestedUp, `nested-up-in-original-ran-${allowMove}`).toBe(true);
+      expect(
+        previews.slice(beforeOrig).some((item) => item && item.target && !item.reason),
+        `nested-up-in-original-no-unauth-preview-${allowMove}`,
+      ).toBe(false);
+      expect(runtimeInput.placement.active, `nested-up-in-original-inactive-${allowMove}`).toBe(
+        false,
+      );
+      expect(showFrame(), `nested-up-in-original-markers-${allowMove}`).toBe(0);
+      runtimeInput.placement.flush();
+      Reflect.deleteProperty(surface, 'getBoundingClientRect');
+      expect(runtime.editor!.revision, `nested-up-in-original-rev-${allowMove}`).toBe(0);
+    }
+
+    // Nested pointerup inside first drag canMove(nodeId) -> false must neither emit an
+    // unauthorized free-slot preview nor distort 'denied' into 'unavailable' if a frame renders.
+    {
+      const id = shiftId++;
+      dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+      const beforeDenyUp = previews.length;
+      let nestedUp = false;
+      onCanMove = () => {
+        if (!nestedUp) {
+          nestedUp = true;
+          dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
+          return false;
+        }
+        return false;
+      };
+      dispatch('pointermove', p1.x + 10, p1.y, id, { capture: true });
+      onCanMove = undefined;
+      expect(nestedUp, 'nested-up-in-deny-canMove-ran').toBe(true);
+      expect(
+        previews.slice(beforeDenyUp).some((item) => item && item.target && !item.reason),
+        'nested-up-in-deny-canMove-no-unauth-preview',
+      ).toBe(false);
+      expect(previews.at(-2)?.reason, 'nested-up-in-deny-canMove-reason').toBe('denied');
+      expect(runtimeInput.placement.active, 'nested-up-in-deny-canMove-inactive').toBe(false);
+      expect(runtime.editor!.revision, 'nested-up-in-deny-canMove-rev').toBe(0);
     }
 
     // Nested flush() inside canMove during free-slot accept() when canMove denies must report
@@ -5513,6 +5720,9 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         'armedLeave',
         'armedPreventedDownUp',
         'armedUnrelatedUp',
+        'armedPenMove',
+        'armedPenUp',
+        'armedPenLeave',
       ] as const
     ).entries()) {
       const id = 220 + idx;
@@ -5522,10 +5732,18 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         mode === 'armedToChoice' ||
         mode === 'armedLeave' ||
         mode === 'armedPreventedDownUp' ||
-        mode === 'armedUnrelatedUp';
+        mode === 'armedUnrelatedUp' ||
+        mode === 'armedPenMove' ||
+        mode === 'armedPenUp' ||
+        mode === 'armedPenLeave';
       if (armedMode) {
         expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
-        if (mode === 'armedStopped') {
+        if (
+          mode === 'armedStopped' ||
+          mode === 'armedPenMove' ||
+          mode === 'armedPenUp' ||
+          mode === 'armedPenLeave'
+        ) {
           dispatch('pointermove', p1.x, p1.y, id, { capture: true, buttons: 0 });
           expect(showFrame()).toBe(16);
         } else if (mode === 'armedLeave') {
@@ -5553,6 +5771,29 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           }
           if (mode === 'armedUnrelatedUp') {
             dispatch('pointerup', p2.x, p2.y, id + 50, { capture: true, buttons: 0 });
+            return;
+          }
+          if (mode === 'armedPenMove') {
+            dispatch('pointermove', p2.x, p2.y, id + 60, {
+              capture: true,
+              buttons: 0,
+              pointerType: 'pen',
+            });
+            return;
+          }
+          if (mode === 'armedPenUp') {
+            dispatch('pointerup', p2.x, p2.y, id + 60, {
+              capture: true,
+              buttons: 0,
+              pointerType: 'pen',
+            });
+            return;
+          }
+          if (mode === 'armedPenLeave') {
+            dispatch('pointerleave', p2.x, p2.y, id + 60, {
+              buttons: 0,
+              pointerType: 'pen',
+            });
             return;
           }
           if (mode === 'armedStopped') {
@@ -5602,6 +5843,14 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         expect(previews.at(-1)?.reason, 'nest-armedLeave-preview').toBe('outside');
         expect(showFrame(), 'nest-armedLeave-frame').toBe(4);
         expect(runtime.editor!.cancel(), 'nest-armedLeave-cancel').toBe(true);
+      } else if (mode === 'armedPenMove' || mode === 'armedPenUp' || mode === 'armedPenLeave') {
+        expect(controller.hoveredId, `nest-${mode}-hover`).toBe(
+          mode === 'armedPenLeave' ? null : 'n2',
+        );
+        dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+        dispatch('pointerup', p1.x, p1.y, id, { capture: true });
+        expect(runtime.editor!.revision, `nest-${mode}-rev`).toBe(0);
+        expect(runtimeInput.placement.active, `nest-${mode}-inactive`).toBe(false);
       } else if (mode === 'armedPreventedDownUp') {
         expect(runtimeInput.placement.active, 'nest-armedPreventedDownUp-active').toBe(false);
         expect(controller.hoveredId, 'nest-armedPreventedDownUp-hover').toBe('n2');
@@ -5874,6 +6123,62 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     onCanMove = undefined;
     expect(acceptAllowFlushed, 'accept-flush-allow-ran').toBe(true);
     expect(runtime.editor!.revision, 'accept-flush-allow-rev').toBe(4);
+
+    // Non-nested pen pointermove/pointerup in armed mode must keep an already-shown mouse swap
+    // intact (no missMove when no mouse pointermove is in flight).
+    {
+      const id = 1420;
+      const n0Now = pt('n0');
+      const n1AtP1 = pt('n1');
+      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+      dispatch('pointermove', n1AtP1.x, n1AtP1.y, id, { capture: true, buttons: 0 });
+      expect(showFrame(), 'pen-non-nested-before').toBe(16);
+      dispatch('pointermove', n0Now.x, n0Now.y, id + 1, {
+        capture: true,
+        buttons: 0,
+        pointerType: 'pen',
+      });
+      dispatch('pointerup', n0Now.x, n0Now.y, id + 1, {
+        capture: true,
+        buttons: 0,
+        pointerType: 'pen',
+      });
+      dispatch('pointerdown', n1AtP1.x, n1AtP1.y, id, { capture: true });
+      dispatch('pointerup', n1AtP1.x, n1AtP1.y, id, { capture: true });
+      expect(runtime.editor!.revision, 'pen-non-nested-keeps-swap').toBe(5);
+    }
+
+    // Nested pointerup inside first drag canMove(nodeId) -> true must defer preview/accept until
+    // checkMove returns (checking === false), so rendering a frame inside onPreview still commits.
+    {
+      const id = 1421;
+      const n1Cur = pt('n1');
+      dispatch('pointerdown', n1Cur.x, n1Cur.y, id, { capture: true });
+      let nestedAllowUp = false;
+      let previewFramed = false;
+      onCanMove = () => {
+        if (!nestedAllowUp) {
+          nestedAllowUp = true;
+          dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
+        }
+        return true;
+      };
+      onPreviewHook = (value) => {
+        if (!previewFramed && value?.target && !value.reason) {
+          previewFramed = true;
+          onPreviewHook = undefined;
+          showFrame();
+          runtimeInput.placement.flush();
+        }
+      };
+      dispatch('pointermove', n1Cur.x + 10, n1Cur.y, id, { capture: true });
+      onCanMove = undefined;
+      onPreviewHook = undefined;
+      expect(nestedAllowUp, 'nested-up-allow-ran').toBe(true);
+      expect(previewFramed, 'nested-up-allow-framed').toBe(true);
+      expect(runtime.editor!.revision, 'nested-up-allow-rev').toBe(6);
+      expect(runtimeInput.placement.active, 'nested-up-allow-inactive').toBe(false);
+    }
   } finally {
     runtimeInput.dispose();
   }

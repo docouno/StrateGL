@@ -590,9 +590,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       armedMove = undefined;
       return;
     }
-    if (!event) {
-      armedLastMove = undefined;
-    }
+    armedLastMove = undefined;
     if (armedMove !== undefined) {
       armedMove = undefined;
       pointer.missMove();
@@ -620,7 +618,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
     }
     if (index < 0) {
-      flushArmedMove(event);
+      if (contacts.length === 0 && event.pointerType !== 'touch') {
+        flushArmedMove(event);
+      }
       if (currentHover(intent, sample)) {
         reportHover(event);
       }
@@ -700,7 +700,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (!dragging) {
         // A short trip across a target boundary and back still cancels a tap,
         // even when a nested move already replaced the latest position.
-        if (samples) {
+        if (!c.action) {
+          trackTravel(event.clientX, event.clientY, rect);
+        }
+        if (samples && !dragging && contacts[0] === c) {
           for (const { clientX, clientY } of samples) {
             if (clientX !== event.clientX || clientY !== event.clientY) {
               trackTravel(clientX, clientY, rect);
@@ -710,7 +713,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             }
           }
         }
-        if (!dragging && contacts[0] === c) {
+        if (c.action && !dragging && contacts[0] === c) {
           trackTravel(event.clientX, event.clientY, rect);
         }
         if (
@@ -865,7 +868,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (captured) {
         settleReleaseHover(event, intent, sample, !acceptsSurfacePointer(event, view));
       } else {
-        if (contacts.length === 0 && event.pointerType === 'mouse') {
+        if (contacts.length === 0 && event.pointerType !== 'touch') {
           flushArmedMove();
         }
         if (currentHover(intent, sample)) {
@@ -900,20 +903,21 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       contacts.length === 1 &&
       contact.valid &&
       (dragging || (crossed && containsPoint(x, y, rect)));
-    const blocked = (press !== null || !!contact.action) && !acceptsSurfacePointer(event, view);
     const accepted =
       usablePoint && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey;
     unclassified ||= contact.pendingMove !== undefined;
-    const tap =
-      press !== null &&
-      press !== checkingTravel &&
-      !unclassified &&
-      !crossed &&
-      accepted &&
-      !blocked &&
-      pointer!.checkTap(press, x, y, rect) &&
-      contact.pendingMove === undefined
+    const tapCandidate =
+      press !== null && press !== checkingTravel && !unclassified && !crossed && accepted
         ? press
+        : null;
+    const blocked =
+      (!!contact.action || tapCandidate !== null) && !acceptsSurfacePointer(event, view);
+    const tap =
+      tapCandidate !== null &&
+      !blocked &&
+      pointer!.checkTap(tapCandidate, x, y, rect) &&
+      contact.pendingMove === undefined
+        ? tapCandidate
         : null;
     unclassified ||= contact.pendingMove !== undefined;
     const live = contacts.indexOf(contact);
@@ -1258,7 +1262,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   surface.addEventListener(
     'pointerleave',
     (event) => {
-      if (contacts.length === 0 && event.pointerType === 'mouse') {
+      if (contacts.length === 0 && event.pointerType !== 'touch') {
         flushArmedMove();
       }
       const hoverToken = pointer?.hoverToken;
