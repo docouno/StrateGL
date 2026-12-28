@@ -131,6 +131,7 @@ interface DeferredRelease {
   readonly dragging: boolean;
   readonly admission: ReleaseAdmission;
   readonly unclassified: boolean;
+  readonly initial: Destination;
 }
 
 interface Gesture {
@@ -895,11 +896,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     dragging: boolean,
     admission: ReleaseAdmission,
     unclassified: boolean,
+    initial?: Destination,
   ): void {
     const before = s.intent;
     let sampled: ReturnType<typeof travel>;
     try {
-      sampled = travel(s, x, y, dragging, true);
+      sampled = travel(s, x, y, dragging, true, initial);
     } catch (error) {
       fail(s, error);
     }
@@ -931,6 +933,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     y: number,
     dragging: boolean,
     releasing = false,
+    initial?: Destination,
   ):
     | { readonly over: SurfaceSample | null; readonly notified: boolean; readonly step: number }
     | undefined {
@@ -946,7 +949,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     let proposed: Destination = OUTSIDE;
     let deferred: DeferredRelease | undefined;
     try {
-      let initial: Destination | undefined;
       if (s.phase === 'pressed') {
         const original = sample(s, s.x!, s.y!);
         if (!stillStep()) {
@@ -1082,6 +1084,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         deferred.dragging,
         deferred.admission,
         deferred.unclassified,
+        deferred.initial,
       );
       return;
     }
@@ -1322,7 +1325,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         if (authorizing === s) {
           if (pendingRelease?.gesture !== s) {
-            pendingRelease = { gesture: s, x, y, dragging, admission, unclassified };
+            const step = s.step;
+            const stillStep = () => currentStep(s, step);
+            let initial: Destination;
+            try {
+              initial = locate(s, sample(s, x, y), stillStep);
+            } catch (error) {
+              fail(s, error);
+            }
+            if (!stillStep() || pendingRelease?.gesture === s) {
+              return remembered;
+            }
+            pendingRelease = { gesture: s, x, y, dragging, admission, unclassified, initial };
           }
           return remembered;
         }

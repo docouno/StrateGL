@@ -4133,7 +4133,9 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     hidden = false;
     activeElement: MiniElement | null = null;
     hitTarget!: MiniElement;
-    elementFromPoint() {
+    elementFromPoint(x?: number, y?: number) {
+      void x;
+      void y;
       return this.hitTarget;
     }
   }
@@ -4462,6 +4464,8 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         }
         edgeX++;
       }
+      // Step 1 px inside n0 so intermediate samples (+0.5, +1) remain on n0 while +3 exits it.
+      edgeX--;
       expect(edgeX).toBeGreaterThan(p0.x);
       dispatch('pointerdown', edgeX, p0.y, 321, { capture: true });
       const boundaryHitSpy = vi.spyOn(doc, 'elementFromPoint');
@@ -4486,6 +4490,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       surface.dispatchEvent(exitMove);
       // 1 checkTap on final endpoint (drops press) + 1 reportHover on final endpoint.
       expect(boundaryHitSpy.mock.calls.length, 'readonly-exit-coalesced-hits').toBe(2);
+      expect(boundaryHitSpy.mock.calls[0]?.[0], 'readonly-exit-endpoint-first').toBe(edgeX + 3);
       boundaryHitSpy.mockRestore();
       dispatch('pointerup', edgeX + 3, p0.y, 321, { capture: true });
 
@@ -4540,6 +4545,66 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         expect(pathSpy.mock.calls.length, `readonly-up-composedPath-${upKind}`).toBe(1);
         camera.flyTo({ centerU: 2, centerV: 2, zoom: 60 }, 0);
       }
+
+      // Nested movement during pointerup's composedPath() or checkTap() must invalidate the
+      // cached tapCandidate so cancelled taps never fire selection changes.
+      for (const tapCase of ['pathDrag', 'checkTapDip', 'pathStay'] as const) {
+        const id = tapCase === 'pathDrag' ? 325 : tapCase === 'checkTapDip' ? 326 : 327;
+        const startX = tapCase === 'checkTapDip' ? edgeX : p0.x;
+        controller.select('n2', 'replace', 'programmatic');
+        dispatch('pointerdown', startX, p0.y, id, { capture: true });
+        let nestedMoved = false;
+        if (tapCase === 'checkTapDip') {
+          const origHit = doc.elementFromPoint.bind(doc);
+          doc.elementFromPoint = (hx?: number, hy?: number) => {
+            if (!nestedMoved) {
+              nestedMoved = true;
+              doc.elementFromPoint = origHit;
+              const dipMove = Object.assign(new Event('pointermove', { cancelable: true }), {
+                pointerId: id,
+                pointerType: 'mouse',
+                isPrimary: true,
+                button: 0,
+                buttons: 1,
+                clientX: startX,
+                clientY: p0.y,
+                altKey: false,
+                ctrlKey: false,
+                metaKey: false,
+                shiftKey: false,
+                composedPath: () => [canvas, surface],
+                getCoalescedEvents: () =>
+                  [
+                    { clientX: startX + 3, clientY: p0.y },
+                    { clientX: startX, clientY: p0.y },
+                  ] as PointerEvent[],
+              });
+              surface.dispatchEvent(dipMove);
+            }
+            return origHit(hx, hy);
+          };
+          dispatch('pointerup', startX, p0.y, id, { capture: true });
+          doc.elementFromPoint = origHit;
+        } else {
+          dispatch('pointerup', startX, p0.y, id, {
+            capture: true,
+            onPath: () => {
+              if (!nestedMoved) {
+                nestedMoved = true;
+                dispatch('pointermove', startX + (tapCase === 'pathDrag' ? 5 : 3), p0.y, id, {
+                  capture: true,
+                });
+              }
+            },
+          });
+        }
+        expect(nestedMoved, `readonly-up-reentrant-ran-${tapCase}`).toBe(true);
+        expect([...controller.selection], `readonly-up-reentrant-sel-${tapCase}`).toEqual(
+          tapCase === 'pathStay' ? ['n0'] : ['n2'],
+        );
+        camera.flyTo({ centerU: 2, centerV: 2, zoom: 60 }, 0);
+      }
+      controller.clearSelection('programmatic');
       onCanMove = undefined;
     }
 
@@ -4919,39 +4984,49 @@ it('interrupts active edits when capture release throws and rejects child DOM co
     }
 
     // Stationary pointerdown over an aisle after a stationary exit enters choice with
-    // s.exited cleared, so flush() immediately cancels the held choice on cover or shift.
+    // s.exited cleared, so flush() immediately cancels the held choice while source stays visible.
     for (const exitKind of ['leave', 'prevented'] as const) {
-      const id = shiftId++;
-      expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
-      dispatch('pointermove', freePt.x, freePt.y, id, { capture: true, buttons: 0 });
-      expect(showFrame(), `choice-exit-before-${exitKind}`).toBe(8);
-      if (exitKind === 'leave') {
-        surface.getBoundingClientRect = () =>
-          ({ left: 290, top: 0, right: 890, bottom: 600, width: 600, height: 600 }) as DOMRect;
-        dispatch('pointerleave', freePt.x, freePt.y, id, { buttons: 0 });
-        expect(showFrame(), `choice-exit-quiet-${exitKind}`).toBe(4);
-      } else {
+      for (const trigger of ['shift', 'cover'] as const) {
+        const id = shiftId++;
+        expect(runtime.editor!.begin('n1')).toEqual({ ok: true });
+        dispatch('pointermove', freePt.x, freePt.y, id, { capture: true, buttons: 0 });
+        expect(showFrame(), `choice-exit-before-${exitKind}-${trigger}`).toBe(8);
+        if (exitKind === 'leave') {
+          surface.getBoundingClientRect = () =>
+            ({ left: 290, top: 0, right: 890, bottom: 600, width: 600, height: 600 }) as DOMRect;
+          dispatch('pointerleave', freePt.x, freePt.y, id, { buttons: 0 });
+          expect(showFrame(), `choice-exit-quiet-${exitKind}-${trigger}`).toBe(4);
+        } else {
+          surface.getBoundingClientRect = () =>
+            ({ left: 0, top: 60, right: 600, bottom: 660, width: 600, height: 600 }) as DOMRect;
+          dispatch('pointermove', freePt.x, freePt.y, id, {
+            capture: true,
+            buttons: 0,
+            prevented: true,
+          });
+        }
         surface.getBoundingClientRect = () =>
           ({ left: 0, top: 60, right: 600, bottom: 660, width: 600, height: 600 }) as DOMRect;
-        dispatch('pointermove', freePt.x, freePt.y, id, {
-          capture: true,
-          buttons: 0,
-          prevented: true,
-        });
+        dispatch('pointerdown', freePt.x, freePt.y, id, { capture: true });
+        expect(runtimeInput.placement.active, `choice-exit-active-${exitKind}-${trigger}`).toBe(
+          true,
+        );
+        expect(showFrame(), `choice-exit-held-frame-${exitKind}-${trigger}`).toBe(4);
+        if (trigger === 'shift') {
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          expect(showFrame(), `choice-exit-shift-frame-${exitKind}`).toBe(4);
+        } else {
+          doc.hitTarget = childCover;
+        }
+        runtimeInput.placement.flush();
+        expect(runtimeInput.placement.active, `choice-exit-flushed-${exitKind}-${trigger}`).toBe(
+          false,
+        );
+        doc.hitTarget = canvas;
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
+        expect(runtime.editor!.revision, `choice-exit-rev-${exitKind}-${trigger}`).toBe(0);
       }
-      surface.getBoundingClientRect = () =>
-        ({ left: 0, top: 60, right: 600, bottom: 660, width: 600, height: 600 }) as DOMRect;
-      dispatch('pointerdown', freePt.x, freePt.y, id, { capture: true });
-      expect(runtimeInput.placement.active, `choice-exit-active-${exitKind}`).toBe(true);
-      showFrame();
-      doc.hitTarget = childCover;
-      showFrame();
-      runtimeInput.placement.flush();
-      expect(runtimeInput.placement.active, `choice-exit-flushed-${exitKind}`).toBe(false);
-      doc.hitTarget = canvas;
-      Reflect.deleteProperty(surface, 'getBoundingClientRect');
-      dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
-      expect(runtime.editor!.revision, `choice-exit-rev-${exitKind}`).toBe(0);
     }
 
     // Nested flush() inside onPreview during a rejected release() must not resync onto a free
@@ -5159,6 +5234,71 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       expect(previews.at(-2)?.reason, 'nested-up-in-deny-canMove-reason').toBe('denied');
       expect(runtimeInput.placement.active, 'nested-up-in-deny-canMove-inactive').toBe(false);
       expect(runtime.editor!.revision, 'nested-up-in-deny-canMove-rev').toBe(0);
+    }
+
+    // Nested pointerup over an occupied node during first drag canMove(nodeId) -> true must
+    // capture the initial physical target and cancel if the surface shifts onto a free slot
+    // before checkMove returns (whether shifted in canMove or in onHoverChange).
+    for (const shiftIn of ['canMove', 'hover'] as const) {
+      const id = shiftId++;
+      const dragStart = shiftIn === 'canMove' ? p1 : p0;
+      const occupiedDrop = shiftIn === 'canMove' ? p0 : p2;
+      dispatch('pointerdown', dragStart.x, dragStart.y, id, { capture: true });
+      const beforeDeferred = previews.length;
+      let nestedUp = false;
+      let shifted = false;
+      const unsubscribeHover =
+        shiftIn === 'hover'
+          ? controller.subscribe(() => {
+              if (nestedUp && !shifted && controller.hoveredId === 'n2') {
+                shifted = true;
+                surface.getBoundingClientRect = () =>
+                  ({
+                    left: 120,
+                    top: 0,
+                    right: 720,
+                    bottom: 600,
+                    width: 600,
+                    height: 600,
+                  }) as DOMRect;
+              }
+            })
+          : undefined;
+      onCanMove = () => {
+        if (!nestedUp) {
+          nestedUp = true;
+          dispatch('pointerup', occupiedDrop.x, occupiedDrop.y, id, { capture: true });
+          if (shiftIn === 'canMove') {
+            shifted = true;
+            surface.getBoundingClientRect = () =>
+              ({
+                left: 0,
+                top: -120,
+                right: 600,
+                bottom: 480,
+                width: 600,
+                height: 600,
+              }) as DOMRect;
+          }
+        }
+        return true;
+      };
+      dispatch('pointermove', dragStart.x + 10, dragStart.y, id, { capture: true });
+      onCanMove = undefined;
+      unsubscribeHover?.();
+      expect(nestedUp, `deferred-release-shift-up-${shiftIn}`).toBe(true);
+      expect(shifted, `deferred-release-shift-ran-${shiftIn}`).toBe(true);
+      expect(
+        previews.slice(beforeDeferred).some((item) => item && item.target && !item.reason),
+        `deferred-release-shift-no-free-preview-${shiftIn}`,
+      ).toBe(false);
+      expect(runtimeInput.placement.active, `deferred-release-shift-inactive-${shiftIn}`).toBe(
+        false,
+      );
+      expect(showFrame(), `deferred-release-shift-markers-${shiftIn}`).toBe(0);
+      runtimeInput.placement.flush();
+      Reflect.deleteProperty(surface, 'getBoundingClientRect');
+      expect(runtime.editor!.revision, `deferred-release-shift-rev-${shiftIn}`).toBe(0);
     }
 
     // Nested flush() inside canMove during free-slot accept() when canMove denies must report

@@ -915,7 +915,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const tap =
       tapCandidate !== null &&
       !blocked &&
+      press === tapCandidate &&
+      !dragging &&
       pointer!.checkTap(tapCandidate, x, y, rect) &&
+      press === tapCandidate &&
+      !dragging &&
       contact.pendingMove === undefined
         ? tapCandidate
         : null;
