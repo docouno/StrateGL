@@ -13,7 +13,12 @@ import { SLOT_PITCH } from '../layout/summary-partition.js';
 import { placementRegion } from '../layout/summary.js';
 import { cellPitch, unprojectView, type CameraView } from '../viewport/camera.js';
 import type { ScreenPoint } from '../viewport/geometry.js';
-import type { PointerAction, PointerMotion, ReleaseHoverMode } from '../viewport/navigation.js';
+import type {
+  PointerAction,
+  PointerMotion,
+  ReleaseHoverMode,
+  ReleaseSnapshot,
+} from '../viewport/navigation.js';
 import type { AssemblyDetail } from '../world/types.js';
 import type { PlacementCommands, PlacementPreview } from './placement.js';
 import {
@@ -51,6 +56,7 @@ interface SurfaceInput {
   view(): CameraView | null;
   canPick(): boolean;
   shapeRevision(): number;
+  rect(): DOMRectReadOnly;
   exposed(
     camera: CameraView,
     x: number,
@@ -64,6 +70,7 @@ interface SurfaceInput {
     y: number,
     candidate?: CameraView,
     detail?: AssemblyDetail,
+    measured?: DOMRectReadOnly,
   ): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(
@@ -101,11 +108,14 @@ interface PlacementInput {
     x: number,
     y: number,
     keepHover?: () => boolean,
+    rect?: DOMRectReadOnly,
   ): PointerAction | undefined;
   cancel(this: void): boolean;
   missMove(this: void): void;
-  capturePress(this: void, event: MousePress): boolean;
-  captureSource(this: void, event: MousePress): void;
+  snapshotRelease(this: void): ReleaseSnapshot | null;
+  capturePress(this: void, event: MousePress, rect?: DOMRectReadOnly): boolean;
+  captureSource(this: void, event: MousePress, rect?: DOMRectReadOnly): void;
+  matchesCapturedHit(this: void, event: MousePress, hit: PickResult): boolean;
   captureMove(
     this: void,
     event: PointerEvent,
@@ -232,6 +242,7 @@ function participantVisible(
   nodeId = s.nodeId,
   preferred = nodeId === s.nodeId ? s.pressPoint : undefined,
   rect?: DOMRectReadOnly,
+  verifiedPreferred?: ExposedPixel,
 ): boolean {
   if (!stillCurrent() || !sameCamera(s.camera, camera)) {
     return false;
@@ -242,11 +253,14 @@ function participantVisible(
   }
   const detail = view?.detailAt(rank) ?? directDetail;
   let aborted = false;
+  let preferredFresh = verifiedPreferred !== undefined;
   function exposed(x: number, y: number): ExposedPixel | null {
     if (aborted) {
       return null;
     }
-    const pixel = input.exposed(camera, x, y, candidate, rect);
+    const useVerified = preferredFresh && !!preferred && x === preferred.x && y === preferred.y;
+    preferredFresh = false;
+    const pixel = useVerified ? verifiedPreferred! : input.exposed(camera, x, y, candidate, rect);
     if (!stillCurrent()) {
       aborted = true;
       return null;
@@ -322,7 +336,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       >
     | undefined;
   let capturedSources:
-    | WeakMap<MousePress, { readonly scene: ExplicitSceneBinding; readonly id: string | null }>
+    | WeakMap<
+        MousePress,
+        {
+          readonly scene: ExplicitSceneBinding;
+          readonly hitKind: PickResult['kind'] | null;
+          readonly hitId: string | null;
+          readonly sourceId: string | null;
+        }
+      >
     | undefined;
   let attempt = 0;
   const { preview } = host;
@@ -382,10 +404,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       over = input.sample(s.x!, s.y!, s.camera, detail) ?? undefined;
     }
     const target = pair[1].from.slot;
+    const overPixel =
+      over?.hit.kind === 'node' && over.hit.id === pair[1].nodeId
+        ? input.exposed(s.camera, over.x, over.y, candidate, over.rect)
+        : null;
     return (
-      over?.hit.kind === 'node' &&
-      over.hit.id === pair[1].nodeId &&
-      input.exposed(s.camera, over.x, over.y, candidate, over.rect) !== null &&
+      overPixel !== null &&
       stillCurrent() &&
       participantVisible(
         input,
@@ -397,10 +421,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         candidate,
         pair[1].nodeId,
         over,
-        over.rect,
+        over!.rect,
+        overPixel,
       ) &&
-      targetVisible(s, target, stillCurrent, candidate, over.rect, s.origin) &&
-      targetVisible(s, s.from.slot, stillCurrent, candidate, over.rect, s.model.world(target))
+      targetVisible(s, target, stillCurrent, candidate, over!.rect, s.origin) &&
+      targetVisible(s, s.from.slot, stillCurrent, candidate, over!.rect, s.model.world(target))
     );
   }
 
@@ -418,11 +443,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return current(s) && s.step === step && s.phase !== 'released';
   }
 
-  function sample(s: Gesture, x: number, y: number): SurfaceSample | null {
+  function sample(
+    s: Gesture,
+    x: number,
+    y: number,
+    measured?: DOMRectReadOnly,
+  ): SurfaceSample | null {
     if (!input.canPick() || !current(s)) {
       return null;
     }
-    const result = input.sample(x, y);
+    const result = input.sample(x, y, undefined, undefined, measured);
     return current(s) ? result : null;
   }
 
@@ -755,6 +785,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     nodeId: string,
     press?: MousePress,
     pressPoint?: ScreenPoint,
+    rect?: DOMRectReadOnly,
   ): Gesture | PlacementReason {
     const scene = host.scene();
     const model = scene?.placement;
@@ -802,10 +833,25 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.scene === host.scene() &&
       s.revision === s.model.revision &&
       s.shape === input.shapeRevision();
+    const pressPixel = pressPoint
+      ? input.exposed(camera, pressPoint.x, pressPoint.y, false, rect)
+      : undefined;
     if (
-      (pressPoint && input.exposed(camera, pressPoint.x, pressPoint.y, false) === null) ||
+      pressPixel === null ||
       !canStart() ||
-      !participantVisible(input, s, camera, host.regions(), host.directDetail(), canStart) ||
+      !participantVisible(
+        input,
+        s,
+        camera,
+        host.regions(),
+        host.directDetail(),
+        canStart,
+        false,
+        s.nodeId,
+        s.pressPoint,
+        rect,
+        pressPixel,
+      ) ||
       !input.canPick() ||
       !canStart()
     ) {
@@ -1184,12 +1230,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     y: number,
     includeFinal: boolean,
     stillStep: () => boolean,
+    measured?: DOMRectReadOnly,
   ): 'cancel' | 'revoke' | null {
     if (!s.choice && !s.shown?.swap) {
       return null;
     }
     const checkPoint = (cx: number, cy: number): 'cancel' | 'revoke' | null => {
-      const hit = locate(s, sample(s, cx, cy), stillStep);
+      const hit = locate(s, sample(s, cx, cy, measured), stillStep);
       if (!stillStep()) {
         return null;
       }
@@ -1226,7 +1273,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const step = s.step;
     const stillStep = () => currentStep(s, step);
-    const out = departed(s, samples, x, y, false, stillStep);
+    const initialRect = input.rect();
+    if (!stillStep()) {
+      return false;
+    }
+    const out = departed(s, samples, x, y, false, stillStep, initialRect);
     if (!stillStep()) {
       return false;
     }
@@ -1247,6 +1298,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     x: number,
     y: number,
     keepHover?: () => boolean,
+    rect?: DOMRectReadOnly,
   ): PointerAction | undefined {
     if (event.pointerType !== 'mouse' || !event.isPrimary || event.shiftKey) {
       if (gesture) {
@@ -1281,7 +1333,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       let proposed: Destination;
       let over: SurfaceSample | null;
       try {
-        const pressed = { x, y, hit };
+        const pressed = rect ? { x, y, hit, rect } : { x, y, hit };
         const initial = locate(s, pressed, stillStep);
         if (!stillStep()) {
           return;
@@ -1352,14 +1404,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const expected = capturedSources?.get(event);
       if (expected !== undefined) {
         capturedSources!.delete(event);
-        if (hit.kind !== 'node' || expected.scene !== host.scene() || expected.id !== hit.id) {
+        if (
+          hit.kind !== 'node' ||
+          expected.scene !== host.scene() ||
+          expected.sourceId !== hit.id
+        ) {
           return;
         }
       }
       if (hit.kind !== 'node' || !host.scene()?.placement) {
         return;
       }
-      const started = start(hit.id, event, { x, y });
+      const started = start(hit.id, event, { x, y }, rect);
       if (typeof started === 'string') {
         return;
       }
@@ -1381,13 +1437,23 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         revokeSwap(s);
         return current(s);
       },
-      captureRelease(event) {
-        const admission = {
-          token: s.token,
-          step: s.step,
-          revision: preview.revision,
-          shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
-        };
+      captureRelease(event, snapshot, measured) {
+        const admission =
+          snapshot === undefined
+            ? {
+                token: s.token,
+                step: s.step,
+                revision: preview.revision,
+                shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
+              }
+            : snapshot && snapshot.token === s.token
+              ? snapshot
+              : {
+                  token: s.token,
+                  step: s.step,
+                  revision: preview.revision,
+                  shown: false,
+                };
         if (current(s) && s.phase !== 'released') {
           const step = s.step;
           const stillStep = () => currentStep(s, step);
@@ -1395,9 +1461,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           resolving = s;
           let initial: Destination | undefined;
           try {
+            const initialRect = measured ?? input.rect();
             const { clientX: x, clientY: y } = event;
             if (s.phase !== 'pressed' || authorizing === s || s.x !== x || s.y !== y) {
-              initial = locate(s, sample(s, x, y), stillStep);
+              initial = locate(s, sample(s, x, y, initialRect), stillStep);
             }
           } catch (error) {
             fail(s, error);
@@ -1475,7 +1542,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     s: Gesture,
     event: PointerEvent,
     remember: ((event: PointerEvent) => ReleaseHoverMode) | undefined,
-    body: () => void,
+    body: (initialRect?: DOMRectReadOnly) => void,
     onRemember?: (sample: number) => void,
     includeResolving = false,
   ): void {
@@ -1487,13 +1554,17 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       resolving = s;
     }
     try {
+      const step = s.step;
+      const initialRect = includeResolving && !nested ? input.rect() : undefined;
+      if (includeResolving && !currentStep(s, step)) {
+        return;
+      }
       // Register the physical sample before capture, geometry or
       // coalesced reads can deliver a newer hover or end the gesture.
       if (
         event.pointerType === 'mouse' &&
         (event.pointerId === s.pointer || (nested && s.phase === 'armed'))
       ) {
-        const step = s.step;
         const mode = remember ? remember(event) : 'remember';
         if (!currentStep(s, step)) {
           return;
@@ -1514,7 +1585,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, 'cancelled');
         return;
       }
-      body();
+      body(initialRect);
     } catch (error) {
       fail(s, error);
     } finally {
@@ -1560,7 +1631,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         revokeSwap(gesture);
       }
     },
-    capturePress(event) {
+    snapshotRelease() {
+      const s = gesture;
+      return s
+        ? {
+            token: s.token,
+            step: s.step,
+            revision: preview.revision,
+            shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
+          }
+        : null;
+    },
+    capturePress(event, measured) {
       const s = gesture;
       if (!s || s.phase !== 'armed' || !current(s)) {
         return false;
@@ -1571,7 +1653,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       resolving = s;
       let initial: Destination | undefined;
       try {
-        const over = sample(s, event.clientX, event.clientY);
+        const over = sample(s, event.clientX, event.clientY, measured);
         if (!over || !stillStep()) {
           return false;
         }
@@ -1585,7 +1667,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       (capturedPresses ??= new WeakMap()).set(event, { token: s.token, step, initial });
       return true;
     },
-    captureSource(event) {
+    captureSource(event, measured) {
       if (gesture) {
         return;
       }
@@ -1594,21 +1676,46 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return;
       }
       const sources = (capturedSources ??= new WeakMap());
-      sources.set(event, { scene, id: null });
+      sources.set(event, { scene, hitKind: null, hitId: null, sourceId: null });
       if (!input.canPick()) {
         return;
       }
-      const over = input.sample(event.clientX, event.clientY);
+      const over = input.sample(event.clientX, event.clientY, undefined, undefined, measured);
       if (gesture || !over || scene !== host.scene() || !scene.placement) {
         return;
       }
+      const hitKind = over.hit.kind;
+      const hitId = over.hit.kind !== 'background' ? over.hit.id : null;
+      let sourceId: string | null = null;
       if (over.hit.kind === 'node') {
         const view = host.regions();
         const rank = scene.targets.slots.get(over.hit.id)! - scene.targets.containerCount;
-        if (!view || (!view.targets.unsupported && concrete(view, rank))) {
-          sources.set(event, { scene, id: over.hit.id });
+        const camera = input.view();
+        if (
+          camera !== null &&
+          (!view || (!view.targets.unsupported && concrete(view, rank))) &&
+          input.exposed(camera, over.x, over.y, false, over.rect) !== null
+        ) {
+          sourceId = over.hit.id;
         }
       }
+      if (!gesture && scene === host.scene() && scene.placement) {
+        sources.set(event, { scene, hitKind, hitId, sourceId });
+      }
+    },
+    matchesCapturedHit(event, hit) {
+      const expected = capturedSources?.get(event);
+      if (expected === undefined) {
+        return true;
+      }
+      const ok =
+        expected.scene === host.scene() &&
+        expected.hitKind === hit.kind &&
+        expected.hitId === (hit.kind !== 'background' ? hit.id : null);
+      if (!ok) {
+        capturedSources!.delete(event);
+      }
+      return ok;
     },
     captureMove(event, remember, beforeProbe, onRemember) {
       const s = gesture;
@@ -1629,7 +1736,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         s,
         event,
         remember,
-        () => {
+        (initialRect) => {
           const step = s.step;
           const stillStep = () => currentStep(s, step);
           const { clientX: x, clientY: y } = event;
@@ -1637,7 +1744,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           if (!stillStep()) {
             return;
           }
-          const out = departed(s, samples, x, y, true, stillStep);
+          const out = departed(s, samples, x, y, true, stillStep, initialRect);
           if (!stillStep() || (beforeProbe && !beforeProbe()) || !stillStep()) {
             return;
           }

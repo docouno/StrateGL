@@ -375,6 +375,7 @@ export function attachRuntimeInput(
     expectedToken?: number,
     hoverRevision = hover.revision,
     sample = hoverSample,
+    rect?: DOMRectReadOnly,
   ): Press | null {
     const { x, y } = local;
     if (
@@ -393,7 +394,8 @@ export function attachRuntimeInput(
       owner !== generation ||
       !options.canResolve() ||
       !navigation.starting(event.pointerId) ||
-      (expectedToken !== undefined && placement.token !== expectedToken)
+      (expectedToken !== undefined && placement.token !== expectedToken) ||
+      (!placement.active && !placement.matchesCapturedHit(event, hit))
     ) {
       return null;
     }
@@ -404,6 +406,7 @@ export function attachRuntimeInput(
       x,
       y,
       placement.active ? keepHoverAt(hoverRevision, sample) : undefined,
+      rect,
     );
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
@@ -584,6 +587,7 @@ export function attachRuntimeInput(
     view: options.view,
     canPick: options.canPick,
     shapeRevision: options.shapeRevision,
+    rect: () => surface.getBoundingClientRect(),
     exposed(camera, x, y, candidate, measured, strokeCss) {
       const { widthCss, heightCss } = camera;
       if (
@@ -618,9 +622,9 @@ export function attachRuntimeInput(
       pixel.marginY = marginY;
       return pixel;
     },
-    sample(clientX, clientY, candidate, detail) {
+    sample(clientX, clientY, candidate, detail, measured) {
       const owner = generation;
-      const rect = surface.getBoundingClientRect();
+      const rect = measured ?? surface.getBoundingClientRect();
       if (!allowsPoint(clientX, clientY, rect, candidate)) {
         return null;
       }
@@ -746,6 +750,7 @@ export function attachRuntimeInput(
     startTap,
     interrupt: placement.cancel,
     missMove: placement.missMove,
+    snapshotRelease: placement.snapshotRelease,
     capturePress: placement.capturePress,
     captureSource: placement.captureSource,
     captureMove: placement.captureMove,
@@ -780,6 +785,11 @@ export function attachRuntimeInput(
     },
     hover: (event, held = false, keepHover = false) =>
       updateHover(event, held, NaN, NaN, true, keepHover),
+    rememberPosition(x, y) {
+      if (!disposed) {
+        remember(x, y, undefined, true);
+      }
+    },
     clearHover(x?: number, y?: number, notifyPlacement = true) {
       updateHover(undefined, false, x, y, notifyPlacement);
     },
