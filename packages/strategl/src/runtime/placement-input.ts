@@ -66,7 +66,13 @@ interface SurfaceInput {
     detail?: AssemblyDetail,
   ): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
-  remember(x: number, y: number, event?: PointerEvent, silent?: boolean): number;
+  remember(
+    x: number,
+    y: number,
+    event?: PointerEvent,
+    silent?: boolean,
+    onSample?: (sample: number) => void,
+  ): number;
   preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
@@ -83,8 +89,10 @@ interface PlacementInput {
     this: void,
     handle: PointerMotion,
     remember?: (event: PointerEvent) => ReleaseHoverMode,
+    onRemember?: (event: PointerEvent, sample: number) => void,
   ): PointerMotion;
   readonly active: boolean;
+  readonly canEdit: boolean;
   readonly token: number;
   begin(nodeId: string): PlacementReason | null;
   press(
@@ -97,11 +105,13 @@ interface PlacementInput {
   cancel(this: void): boolean;
   missMove(this: void): void;
   capturePress(this: void, event: MousePress): boolean;
+  captureSource(this: void, event: MousePress): void;
   captureMove(
     this: void,
     event: PointerEvent,
     remember?: (event: PointerEvent) => ReleaseHoverMode,
     beforeProbe?: () => boolean,
+    onRemember?: (sample: number) => void,
   ): void;
   detach(): Notice;
   release(renderer: MarkerBackend): void;
@@ -221,6 +231,7 @@ function participantVisible(
   candidate = false,
   nodeId = s.nodeId,
   preferred = nodeId === s.nodeId ? s.pressPoint : undefined,
+  rect?: DOMRectReadOnly,
 ): boolean {
   if (!stillCurrent() || !sameCamera(s.camera, camera)) {
     return false;
@@ -235,7 +246,7 @@ function participantVisible(
     if (aborted) {
       return null;
     }
-    const pixel = input.exposed(camera, x, y, candidate);
+    const pixel = input.exposed(camera, x, y, candidate, rect);
     if (!stillCurrent()) {
       aborted = true;
       return null;
@@ -310,6 +321,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         { readonly token: number; readonly step: number; readonly initial: Destination }
       >
     | undefined;
+  let capturedSources:
+    | WeakMap<MousePress, { readonly scene: ExplicitSceneBinding; readonly id: string | null }>
+    | undefined;
   let attempt = 0;
   const { preview } = host;
   let overlay: ReturnType<typeof createPlacementOverlay> | undefined;
@@ -383,6 +397,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         candidate,
         pair[1].nodeId,
         over,
+        over.rect,
       ) &&
       targetVisible(s, target, stillCurrent, candidate, over.rect, s.origin) &&
       targetVisible(s, s.from.slot, stillCurrent, candidate, over.rect, s.model.world(target))
@@ -455,7 +470,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         const detail = host.directDetail();
         if (
-          !participantVisible(input, s, s.camera, view, detail, stillCurrent) ||
+          !participantVisible(
+            input,
+            s,
+            s.camera,
+            view,
+            detail,
+            stillCurrent,
+            false,
+            s.nodeId,
+            s.pressPoint,
+            sample.rect,
+          ) ||
           !pairVisible(s, swap, stillCurrent, view, detail, false, sample)
         ) {
           return { target, reason: 'unavailable', pair: true };
@@ -1151,6 +1177,44 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
   }
 
+  function departed(
+    s: Gesture,
+    samples: readonly PointerEvent[] | undefined,
+    x: number,
+    y: number,
+    includeFinal: boolean,
+    stillStep: () => boolean,
+  ): 'cancel' | 'revoke' | null {
+    if (!s.choice && !s.shown?.swap) {
+      return null;
+    }
+    const checkPoint = (cx: number, cy: number): 'cancel' | 'revoke' | null => {
+      const hit = locate(s, sample(s, cx, cy), stillStep);
+      if (!stillStep()) {
+        return null;
+      }
+      if (s.choice && !matches(s.choice, hit)) {
+        return 'cancel';
+      }
+      if (s.shown?.swap && !sameDestination(s.shown, hit)) {
+        return 'revoke';
+      }
+      return null;
+    };
+    if (samples) {
+      for (const { clientX, clientY } of samples) {
+        if (clientX === x && clientY === y) {
+          continue;
+        }
+        const out = checkPoint(clientX, clientY);
+        if (out || !stillStep()) {
+          return out;
+        }
+      }
+    }
+    return includeFinal && (s.choice || s.shown?.swap) ? checkPoint(x, y) : null;
+  }
+
   function probe(
     s: Gesture,
     samples: readonly PointerEvent[] | undefined,
@@ -1162,22 +1226,17 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const step = s.step;
     const stillStep = () => currentStep(s, step);
-    for (const { clientX, clientY } of samples) {
-      if (clientX === x && clientY === y) {
-        continue;
-      }
-      const hit = locate(s, sample(s, clientX, clientY), stillStep);
-      if (!stillStep()) {
-        return false;
-      }
-      if (s.choice && !matches(s.choice, hit)) {
-        finish(s, 'cancelled');
-        return false;
-      }
-      if (s.shown?.swap && !sameDestination(s.shown, hit)) {
-        revokeSwap(s);
-        return stillStep();
-      }
+    const out = departed(s, samples, x, y, false, stillStep);
+    if (!stillStep()) {
+      return false;
+    }
+    if (out === 'cancel') {
+      finish(s, 'cancelled');
+      return false;
+    }
+    if (out === 'revoke') {
+      revokeSwap(s);
+      return stillStep();
     }
     return true;
   }
@@ -1260,6 +1319,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         if (!keepHover || keepHover()) {
           input.remember(event.clientX, event.clientY);
+        } else {
+          input.remember(event.clientX, event.clientY, undefined, true);
         }
         over = sample(s, event.clientX, event.clientY);
         if (!stillStep()) {
@@ -1288,6 +1349,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       s.choice = s.intent!;
     } else {
+      const expected = capturedSources?.get(event);
+      if (expected !== undefined) {
+        capturedSources!.delete(event);
+        if (hit.kind !== 'node' || expected.scene !== host.scene() || expected.id !== hit.id) {
+          return;
+        }
+      }
       if (hit.kind !== 'node' || !host.scene()?.placement) {
         return;
       }
@@ -1313,31 +1381,30 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         revokeSwap(s);
         return current(s);
       },
-      captureRelease(x, y) {
+      captureRelease(event) {
         const admission = {
           token: s.token,
           step: s.step,
           revision: preview.revision,
           shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
         };
-        if (
-          current(s) &&
-          s.phase !== 'released' &&
-          (s.phase !== 'pressed' || authorizing === s || s.x !== x || s.y !== y)
-        ) {
+        if (current(s) && s.phase !== 'released') {
           const step = s.step;
           const stillStep = () => currentStep(s, step);
           const previousResolving = resolving;
           resolving = s;
-          let initial: Destination;
+          let initial: Destination | undefined;
           try {
-            initial = locate(s, sample(s, x, y), stillStep);
+            const { clientX: x, clientY: y } = event;
+            if (s.phase !== 'pressed' || authorizing === s || s.x !== x || s.y !== y) {
+              initial = locate(s, sample(s, x, y), stillStep);
+            }
           } catch (error) {
             fail(s, error);
           } finally {
             resolving = previousResolving;
           }
-          if (stillStep()) {
+          if (initial && stillStep()) {
             capturedInitial = { admission, initial };
           }
         }
@@ -1404,56 +1471,83 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     };
   }
 
+  function runMotion(
+    s: Gesture,
+    event: PointerEvent,
+    remember: ((event: PointerEvent) => ReleaseHoverMode) | undefined,
+    body: () => void,
+    onRemember?: (sample: number) => void,
+    includeResolving = false,
+  ): void {
+    const previousMoving = moving;
+    const nested = previousMoving === s && (s.phase === 'choice' || !!s.intent?.swap);
+    moving = s;
+    const previousResolving = resolving;
+    if (includeResolving) {
+      resolving = s;
+    }
+    try {
+      // Register the physical sample before capture, geometry or
+      // coalesced reads can deliver a newer hover or end the gesture.
+      if (
+        event.pointerType === 'mouse' &&
+        (event.pointerId === s.pointer || (nested && s.phase === 'armed'))
+      ) {
+        const step = s.step;
+        const mode = remember ? remember(event) : 'remember';
+        if (!currentStep(s, step)) {
+          return;
+        }
+        if (mode !== 'skip') {
+          s.moved = true;
+          if (mode === 'position') {
+            input.remember(event.clientX, event.clientY, undefined, true);
+          } else {
+            input.remember(event.clientX, event.clientY, event, false, onRemember);
+          }
+          if (!currentStep(s, step)) {
+            return;
+          }
+        }
+      }
+      if (nested) {
+        finish(s, 'cancelled');
+        return;
+      }
+      body();
+    } catch (error) {
+      fail(s, error);
+    } finally {
+      if (includeResolving) {
+        resolving = previousResolving;
+      }
+      moving = previousMoving;
+    }
+  }
+
   return {
     // Capture checks, layout and coalesced events can all dispatch another
     // input before we know whether this trip left the displayed pair.
-    guardMotion(handle, remember) {
+    guardMotion(handle, remember, onRemember) {
       return (event) => {
         const s = gesture;
         if (!s) {
           return handle(event);
         }
-        const previous = moving;
-        const nested = previous === s && (s.phase === 'choice' || s.intent?.swap);
-        moving = s;
-        try {
-          // Register the physical sample before capture, geometry or
-          // coalesced reads can deliver a newer hover or end the gesture.
-          if (
-            event.pointerType === 'mouse' &&
-            (event.pointerId === s.pointer || (nested && s.phase === 'armed'))
-          ) {
-            const step = s.step;
-            const mode = remember ? remember(event) : 'remember';
-            if (!currentStep(s, step)) {
-              return;
-            }
-            if (mode !== 'skip') {
-              s.moved = true;
-              if (mode === 'position') {
-                input.remember(event.clientX, event.clientY, undefined, true);
-              } else {
-                input.remember(event.clientX, event.clientY, event);
-              }
-              if (!currentStep(s, step)) {
-                return;
-              }
-            }
-          }
-          if (nested) {
-            finish(s, 'cancelled');
-            return;
-          }
-          handle(event);
-        } catch (error) {
-          fail(s, error);
-        } finally {
-          moving = previous;
-        }
+        runMotion(
+          s,
+          event,
+          remember,
+          () => handle(event),
+          onRemember ? (sample) => onRemember(event, sample) : undefined,
+        );
       };
     },
     get active() {
       return !!gesture;
+    },
+    get canEdit() {
+      return !!host.scene()?.placement;
     },
     get token() {
       return gesture ? gesture.token : 0;
@@ -1475,11 +1569,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const stillStep = () => currentStep(s, step);
       const previousResolving = resolving;
       resolving = s;
-      let initial: Destination;
+      let initial: Destination | undefined;
       try {
-        initial = locate(s, sample(s, event.clientX, event.clientY), stillStep);
-      } catch (error) {
-        fail(s, error);
+        const over = sample(s, event.clientX, event.clientY);
+        if (!over || !stillStep()) {
+          return false;
+        }
+        initial = locate(s, over, stillStep);
       } finally {
         resolving = previousResolving;
       }
@@ -1489,7 +1585,32 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       (capturedPresses ??= new WeakMap()).set(event, { token: s.token, step, initial });
       return true;
     },
-    captureMove(event, remember, beforeProbe) {
+    captureSource(event) {
+      if (gesture) {
+        return;
+      }
+      const scene = host.scene();
+      if (!scene?.placement) {
+        return;
+      }
+      const sources = (capturedSources ??= new WeakMap());
+      sources.set(event, { scene, id: null });
+      if (!input.canPick()) {
+        return;
+      }
+      const over = input.sample(event.clientX, event.clientY);
+      if (gesture || !over || scene !== host.scene() || !scene.placement) {
+        return;
+      }
+      if (over.hit.kind === 'node') {
+        const view = host.regions();
+        const rank = scene.targets.slots.get(over.hit.id)! - scene.targets.containerCount;
+        if (!view || (!view.targets.unsupported && concrete(view, rank))) {
+          sources.set(event, { scene, id: over.hit.id });
+        }
+      }
+    },
+    captureMove(event, remember, beforeProbe, onRemember) {
       const s = gesture;
       if (
         !s ||
@@ -1504,63 +1625,31 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!nested && !s.choice && !s.shown?.swap) {
         return;
       }
-      const previousMoving = moving;
-      moving = s;
-      const previousResolving = resolving;
-      resolving = s;
-      try {
-        if (event.pointerId === s.pointer || (nested && s.phase === 'armed')) {
+      runMotion(
+        s,
+        event,
+        remember,
+        () => {
           const step = s.step;
-          const mode = remember ? remember(event) : 'remember';
-          if (!currentStep(s, step)) {
+          const stillStep = () => currentStep(s, step);
+          const { clientX: x, clientY: y } = event;
+          const samples = event.getCoalescedEvents?.();
+          if (!stillStep()) {
             return;
           }
-          if (mode !== 'skip') {
-            s.moved = true;
-            if (mode === 'position') {
-              input.remember(event.clientX, event.clientY, undefined, true);
-            } else {
-              input.remember(event.clientX, event.clientY, event);
-            }
-            if (!currentStep(s, step)) {
-              return;
-            }
+          const out = departed(s, samples, x, y, true, stillStep);
+          if (!stillStep() || (beforeProbe && !beforeProbe()) || !stillStep()) {
+            return;
           }
-        }
-        if (nested) {
-          finish(s, 'cancelled');
-          return;
-        }
-        if (beforeProbe && !beforeProbe()) {
-          return;
-        }
-        const step = s.step;
-        const stillStep = () => currentStep(s, step);
-        const samples = event.getCoalescedEvents?.();
-        if (!stillStep()) {
-          return;
-        }
-        if (samples && !probe(s, samples, event.clientX, event.clientY)) {
-          return;
-        }
-        if (!stillStep() || (!s.choice && !s.shown?.swap)) {
-          return;
-        }
-        const hit = locate(s, sample(s, event.clientX, event.clientY), stillStep);
-        if (!stillStep()) {
-          return;
-        }
-        if (s.choice && !matches(s.choice, hit)) {
-          finish(s, 'cancelled');
-        } else if (s.shown?.swap && !sameDestination(s.shown, hit)) {
-          revokeSwap(s);
-        }
-      } catch (error) {
-        fail(s, error);
-      } finally {
-        resolving = previousResolving;
-        moving = previousMoving;
-      }
+          if (out === 'cancel') {
+            finish(s, 'cancelled');
+          } else if (out === 'revoke') {
+            revokeSwap(s);
+          }
+        },
+        onRemember,
+        true,
+      );
     },
     detach: () => detach('cancelled'),
     release(renderer: MarkerBackend) {

@@ -166,7 +166,15 @@ export function attachRuntimeInput(
     candidate?: CameraView,
   ): boolean {
     const displayed = candidate ?? options.view();
-    if (!displayed || rect.width <= 0 || rect.height <= 0) {
+    if (
+      !displayed ||
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      x < rect.left ||
+      x >= rect.right ||
+      y < rect.top ||
+      y >= rect.bottom
+    ) {
       return false;
     }
     const { widthCss, heightCss } = displayed;
@@ -308,7 +316,13 @@ export function attachRuntimeInput(
     return accepted;
   }
 
-  function remember(x: number, y: number, event?: PointerEvent, silent = false): number {
+  function remember(
+    x: number,
+    y: number,
+    event?: PointerEvent,
+    silent = false,
+    onSample?: (sample: number) => void,
+  ): number {
     // The pending-capture check and the surface can see the same move.
     // A host hover set between them already owns this sample.
     if (event) {
@@ -326,6 +340,14 @@ export function attachRuntimeInput(
       return hoverSample;
     }
     if (silent) {
+      if (
+        !pointerKnown &&
+        proposed === undefined &&
+        settledHoverSample === hoverSample &&
+        !hover.pending
+      ) {
+        proposed = controller.hoveredId;
+      }
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
@@ -337,6 +359,7 @@ export function attachRuntimeInput(
     pointerY = y;
     hover.pending = true;
     const sample = hoverSample;
+    onSample?.(sample);
     if (event) {
       acceptsHover(event, sample);
     }
@@ -347,9 +370,12 @@ export function attachRuntimeInput(
     return () => hover.revision === revision && hoverSample === sample;
   }
 
-  function startTap(event: PointerEvent, expectedToken?: number): Press | null {
-    const hoverRevision = hover.revision;
-    const sample = hoverSample;
+  function startTap(
+    event: PointerEvent,
+    expectedToken?: number,
+    hoverRevision = hover.revision,
+    sample = hoverSample,
+  ): Press | null {
     const { x, y } = local;
     if (
       !options.canResolve() ||
@@ -721,10 +747,14 @@ export function attachRuntimeInput(
     interrupt: placement.cancel,
     missMove: placement.missMove,
     capturePress: placement.capturePress,
+    captureSource: placement.captureSource,
     captureMove: placement.captureMove,
     guardMotion: placement.guardMotion,
     get active() {
       return placement.active;
+    },
+    get canEdit() {
+      return placement.canEdit;
     },
     get gestureToken() {
       return placement.token;
