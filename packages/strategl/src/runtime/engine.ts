@@ -3267,6 +3267,7 @@ export function installEngine(
           scale: surfaceSize!.readInputScale,
           zoomAt: zoomFromPointer,
           view: presentedView,
+          presentedView: () => (shown && backend?.state === 'ready' ? presented : null),
           previews: previews!,
           canResolve,
           canPick,

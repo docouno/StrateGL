@@ -27,6 +27,7 @@ interface RuntimeInputOptions {
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
   view(this: void): CameraView | null;
+  presentedView(this: void): CameraView | null;
   shapeRevision(this: void): number;
   canResolve(): boolean;
   canPick(this: void): boolean;
@@ -587,6 +588,7 @@ export function attachRuntimeInput(
 
   const placement = createPlacementInput(options.placement, {
     view: options.view,
+    presented: options.presentedView,
     canPick: options.canPick,
     shapeRevision: options.shapeRevision,
     rect: () => surface.getBoundingClientRect(),
@@ -754,7 +756,7 @@ export function attachRuntimeInput(
     missMove: placement.missMove,
     captureMoveRect: placement.captureMoveRect,
     snapshotRelease: placement.snapshotRelease,
-    snapshotSource: placement.snapshotSource,
+    snapshotFrame: placement.snapshotFrame,
     capturePress: placement.capturePress,
     captureSource: placement.captureSource,
     captureMove: placement.captureMove,
