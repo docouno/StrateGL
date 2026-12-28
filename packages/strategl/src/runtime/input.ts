@@ -636,6 +636,7 @@ export function attachRuntimeInput(
     leaveX = NaN,
     leaveY = NaN,
     notifyPlacement = true,
+    keepHover = false,
   ): void {
     if (disposed) {
       return;
@@ -646,13 +647,13 @@ export function attachRuntimeInput(
     if (captured && motionToken !== hover.revision - generation) {
       return;
     }
-    const hoverToken = ++hover.revision - generation;
+    const hoverToken = keepHover ? hover.revision - generation : ++hover.revision - generation;
     const x = event?.clientX ?? 0;
     const y = event?.clientY ?? 0;
     if (!event) {
       clearPointerLocation();
     } else if (!captured) {
-      remember(x, y);
+      remember(x, y, undefined, keepHover);
     }
     const sample = hoverSample;
     // The host can set its own highlight while we read the event or the
@@ -672,12 +673,18 @@ export function attachRuntimeInput(
     }
     const active = gesture !== 0 && gesture === placement.token;
     if (!accepted) {
+      if (keepHover) {
+        if (active) {
+          placement.hover(event ? x : leaveX, event ? y : leaveY, false);
+        }
+        return;
+      }
       exitHover(active, hoverToken, sample, event ? x : leaveX, event ? y : leaveY);
       return;
     }
     const afterView = hover.revision;
     const sampled = active ? placement.hover(x, y, true, samples) : undefined;
-    if (!isCurrentHoverIntent(hoverToken, sample) || afterView !== hover.revision) {
+    if (keepHover || !isCurrentHoverIntent(hoverToken, sample) || afterView !== hover.revision) {
       return;
     }
     if (sampled !== undefined) {
@@ -713,6 +720,8 @@ export function attachRuntimeInput(
     startTap,
     interrupt: placement.cancel,
     missMove: placement.missMove,
+    capturePress: placement.capturePress,
+    captureMove: placement.captureMove,
     guardMotion: placement.guardMotion,
     get active() {
       return placement.active;
@@ -739,7 +748,8 @@ export function attachRuntimeInput(
       taps.push({ press, x, y, toggle });
       drain();
     },
-    hover: updateHover,
+    hover: (event, held = false, keepHover = false) =>
+      updateHover(event, held, NaN, NaN, true, keepHover),
     clearHover(x?: number, y?: number, notifyPlacement = true) {
       updateHover(undefined, false, x, y, notifyPlacement);
     },

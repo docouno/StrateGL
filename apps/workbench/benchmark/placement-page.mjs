@@ -338,82 +338,94 @@ export async function open(profile) {
     }
   }
 
-  const engine = command('mount', () =>
-    mount(host, {
-      scene,
-      viewMode: mode,
-      routing: true,
-      reducedMotion: true,
-      interaction,
-      onFrame: frame,
-      ...(adaptive && { lod: { maxInstances: budget } }),
-      ...(!control && { placement }),
-    }),
-  );
-  engine.flyTo(pose, 0);
-  engine.setEdgeHighlight('link');
-  report.mount = await finish('mount');
-  const { state, backend, gpuRenderer, dpr } = engine.getStats();
-  report.environment = {
-    state,
-    backend,
-    gpuRenderer,
-    dpr,
-    css: [host.clientWidth, host.clientHeight],
-  };
-  check(
-    report.mount.first.route === 'shown' &&
-      report.mount.first.detail === 'full' &&
-      (editor() === null) === control,
-    'Unexpected initial view',
-  );
-  const center = project(15.5, 8.5);
-  check(center.x === host.clientWidth / 2 && center.y === host.clientHeight / 2, 'Camera shift');
-  const view = engine.getPresentedCamera();
-  report.normalized = {
-    fieldSize: [metadata.field.spanU, metadata.field.spanV],
-    fieldCenter: [view.centerU - metadata.field.u, view.centerV - metadata.field.v],
-    zoom: view.zoom,
-    mode: view.mode,
-    css: report.environment.css,
-    dpr,
-    anchors,
-    paths,
-    local: metadata.local,
-    source: from(),
-    targets: Object.entries(destinations).map(([name, place]) => ({
-      name,
-      id: neighbors[name] ?? null,
-      place,
-      point: placePoint(place, swapping ? 0.18 : 0),
-    })),
-  };
-  if (!control) {
-    report.participants = [checkPlace(view.frameId, 'a', base, false)];
-    for (const [name, id] of Object.entries(neighbors)) {
-      report.participants.push(checkPlace(view.frameId, id, destinations[name], false));
+  const timing = new AbortController();
+  let engine;
+  try {
+    for (const [type, name] of [
+      ['pointermove', 'preview'],
+      ['pointerup', operation],
+    ]) {
+      window.addEventListener(
+        type,
+        (event) => {
+          if (armed && (event.buttons || type === 'pointerup')) {
+            start(name, event);
+          }
+        },
+        { capture: true, signal: timing.signal },
+      );
     }
-  }
-  const surface = host.querySelector('canvas').parentElement;
-  surface.addEventListener('pointerdown', () => (pressed = engine.getStats().frameId), true);
-  for (const [type, name] of [
-    ['pointermove', 'preview'],
-    ['pointerup', operation],
-  ]) {
-    surface.addEventListener(
-      type,
-      (event) => {
-        if (armed && (event.buttons || type === 'pointerup')) {
-          start(name, event);
-        }
-      },
-      true,
+    engine = command('mount', () =>
+      mount(host, {
+        scene,
+        viewMode: mode,
+        routing: true,
+        reducedMotion: true,
+        interaction,
+        onFrame: frame,
+        ...(adaptive && { lod: { maxInstances: budget } }),
+        ...(!control && { placement }),
+      }),
     );
-    surface.addEventListener(type, () => {
-      if (armed && step?.name === name) {
-        step.finished = now();
+    engine.flyTo(pose, 0);
+    engine.setEdgeHighlight('link');
+    report.mount = await finish('mount');
+    const { state, backend, gpuRenderer, dpr } = engine.getStats();
+    report.environment = {
+      state,
+      backend,
+      gpuRenderer,
+      dpr,
+      css: [host.clientWidth, host.clientHeight],
+    };
+    check(
+      report.mount.first.route === 'shown' &&
+        report.mount.first.detail === 'full' &&
+        (editor() === null) === control,
+      'Unexpected initial view',
+    );
+    const center = project(15.5, 8.5);
+    check(center.x === host.clientWidth / 2 && center.y === host.clientHeight / 2, 'Camera shift');
+    const view = engine.getPresentedCamera();
+    report.normalized = {
+      fieldSize: [metadata.field.spanU, metadata.field.spanV],
+      fieldCenter: [view.centerU - metadata.field.u, view.centerV - metadata.field.v],
+      zoom: view.zoom,
+      mode: view.mode,
+      css: report.environment.css,
+      dpr,
+      anchors,
+      paths,
+      local: metadata.local,
+      source: from(),
+      targets: Object.entries(destinations).map(([name, place]) => ({
+        name,
+        id: neighbors[name] ?? null,
+        place,
+        point: placePoint(place, swapping ? 0.18 : 0),
+      })),
+    };
+    if (!control) {
+      report.participants = [checkPlace(view.frameId, 'a', base, false)];
+      for (const [name, id] of Object.entries(neighbors)) {
+        report.participants.push(checkPlace(view.frameId, id, destinations[name], false));
       }
-    });
+    }
+    const surface = host.querySelector('canvas').parentElement;
+    surface.addEventListener('pointerdown', () => (pressed = engine.getStats().frameId), true);
+    for (const [type, name] of [
+      ['pointermove', 'preview'],
+      ['pointerup', operation],
+    ]) {
+      surface.addEventListener(type, () => {
+        if (armed && step?.name === name) {
+          step.finished = now();
+        }
+      });
+    }
+  } catch (error) {
+    timing.abort();
+    throw error;
   }
 
   async function pan(dx, dy) {
@@ -615,6 +627,7 @@ export async function open(profile) {
       check(row.release.dynamicLines === (row.k ? 3 : 0), 'Unexpected retained contours');
     },
     async close() {
+      timing.abort();
       check(!armed && !step && !checkedFrame && !marker, 'Unfinished sequence');
       engine.dispose();
       localStorage.removeItem('pair');

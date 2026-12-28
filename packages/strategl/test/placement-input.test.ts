@@ -5459,6 +5459,377 @@ it('interrupts active edits when capture release throws and rejects child DOM co
         Reflect.deleteProperty(surface, 'getBoundingClientRect');
         expect(runtime.editor!.revision, `up-shift-occ-rev-${mode}`).toBe(0);
       }
+
+      // Surface shifts in a later window capture pointermove listener must not hide leaving
+      // a shown swap (final or coalesced sample) in drag, armed, or choice mode.
+      for (const gestureKind of ['drag', 'armed', 'choice'] as const) {
+        for (const sampleKind of ['final', 'coalesced'] as const) {
+          const id = shiftId++;
+          if (gestureKind === 'drag') {
+            dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+            expect(showFrame(), `move-shift-frame-${gestureKind}-${sampleKind}`).toBe(16);
+          } else {
+            expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+            expect(showFrame(), `move-shift-frame-${gestureKind}-${sampleKind}`).toBe(16);
+            if (gestureKind === 'choice') {
+              dispatch('pointerdown', insideN1, p1.y, id, { capture: true });
+            }
+          }
+          let shifted = false;
+          const onCaptureMove = () => {
+            win.removeEventListener('pointermove', onCaptureMove);
+            shifted = true;
+            surface.getBoundingClientRect = () =>
+              ({
+                left: 3,
+                top: 0,
+                right: 603,
+                bottom: 600,
+                width: 600,
+                height: 600,
+              }) as DOMRect;
+          };
+          win.addEventListener('pointermove', onCaptureMove, { capture: true });
+          const finalX = sampleKind === 'final' ? aisleRight : insideN1;
+          dispatch('pointermove', finalX, p1.y, id, {
+            capture: true,
+            buttons: gestureKind === 'armed' ? 0 : 1,
+            ...(sampleKind === 'coalesced'
+              ? {
+                  coalesced: [
+                    { x: aisleRight, y: p1.y },
+                    { x: insideN1, y: p1.y },
+                  ],
+                }
+              : {}),
+          });
+          win.removeEventListener('pointermove', onCaptureMove);
+          expect(shifted, `move-shift-ran-${gestureKind}-${sampleKind}`).toBe(true);
+          if (gestureKind === 'choice') {
+            expect(runtimeInput.placement.active, `move-shift-choice-cancelled-${sampleKind}`).toBe(
+              false,
+            );
+            dispatch('pointerup', finalX, p1.y, id, { capture: true });
+          } else {
+            if (gestureKind === 'armed') {
+              dispatch('pointerdown', finalX, p1.y, id, { capture: true });
+            }
+            dispatch('pointerup', finalX, p1.y, id, { capture: true });
+          }
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          expect(
+            runtimeInput.placement.active,
+            `move-shift-inactive-${gestureKind}-${sampleKind}`,
+          ).toBe(false);
+          expect(runtime.editor!.revision, `move-shift-rev-${gestureKind}-${sampleKind}`).toBe(0);
+        }
+      }
+
+      // Surface shifts in a later window capture pointerdown listener during armed mode must
+      // not let an aisle press start a swap or an occupied press anchor a free slot.
+      for (const scenario of ['aisleToSwap', 'nodeToFree', 'stableSwap'] as const) {
+        const id = shiftId++;
+        expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        if (scenario !== 'nodeToFree') {
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+          expect(showFrame(), `down-shift-frame-${scenario}`).toBe(16);
+        }
+        let shifted = false;
+        const onCaptureDown = () => {
+          win.removeEventListener('pointerdown', onCaptureDown);
+          shifted = true;
+          surface.getBoundingClientRect = () =>
+            (scenario === 'aisleToSwap'
+              ? { left: 3, top: 0, right: 603, bottom: 600, width: 600, height: 600 }
+              : {
+                  left: 0,
+                  top: -120,
+                  right: 600,
+                  bottom: 480,
+                  width: 600,
+                  height: 600,
+                }) as DOMRect;
+        };
+        if (scenario !== 'stableSwap') {
+          win.addEventListener('pointerdown', onCaptureDown, { capture: true });
+        }
+        const pressX =
+          scenario === 'aisleToSwap' ? aisleRight : scenario === 'nodeToFree' ? p0.x : insideN1;
+        const pressY = scenario === 'nodeToFree' ? p0.y : p1.y;
+        dispatch('pointerdown', pressX, pressY, id, { capture: true });
+        win.removeEventListener('pointerdown', onCaptureDown);
+        if (scenario === 'stableSwap') {
+          expect(runtimeInput.placement.active, 'down-shift-stable-active').toBe(true);
+          expect(previews.at(-1)?.swap?.[1].nodeId, 'down-shift-stable-swap').toBe('n1');
+          expect(runtime.editor!.cancel(), 'down-shift-stable-cancel').toBe(true);
+        } else {
+          expect(shifted, `down-shift-ran-${scenario}`).toBe(true);
+          expect(runtimeInput.placement.active, `down-shift-cancelled-${scenario}`).toBe(false);
+          dispatch('pointerup', pressX, pressY, id, { capture: true });
+          expect(runtime.editor!.revision, `down-shift-rev-${scenario}`).toBe(0);
+        }
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+      }
+
+      // Single-jump pointerdown -> pointerup (no intermediate pointermove) with a disappearing
+      // DOM cover over the destination in releasePointerCapture or canMove must reject the move.
+      for (const uncoverIn of ['releaseCapture', 'canMove'] as const) {
+        const id = shiftId++;
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        let covered = true;
+        let uncovered = false;
+        const origElementFromPoint = doc.elementFromPoint.bind(doc);
+        doc.elementFromPoint = (x?: number, y?: number) =>
+          covered &&
+          x !== undefined &&
+          y !== undefined &&
+          Math.hypot(x - freePt.x, y - freePt.y) < 10
+            ? childCover
+            : origElementFromPoint(x, y);
+        const origReleaseCapture = surface.releasePointerCapture.bind(surface);
+        if (uncoverIn === 'releaseCapture') {
+          surface.releasePointerCapture = (pid: number) => {
+            origReleaseCapture(pid);
+            uncovered = true;
+            covered = false;
+          };
+        } else {
+          onCanMove = () => {
+            uncovered = true;
+            covered = false;
+            return true;
+          };
+        }
+        dispatch('pointerup', freePt.x, freePt.y, id, {
+          capture: uncoverIn === 'releaseCapture',
+        });
+        onCanMove = undefined;
+        Reflect.deleteProperty(surface, 'releasePointerCapture');
+        Reflect.deleteProperty(doc, 'elementFromPoint');
+        expect(uncovered, `single-jump-uncover-ran-${uncoverIn}`).toBe(true);
+        expect(runtimeInput.placement.active, `single-jump-uncover-inactive-${uncoverIn}`).toBe(
+          false,
+        );
+        expect(showFrame(), `single-jump-uncover-markers-${uncoverIn}`).toBe(0);
+        runtimeInput.placement.flush();
+        expect(runtime.editor!.revision, `single-jump-uncover-rev-${uncoverIn}`).toBe(0);
+      }
+
+      // Throwing inside captureRelease (rect getter or clientX getter) while pointerup continues
+      // to surface must protect setHover, editor.begin, and a reused-pointerId contact, and must
+      // never leave a zombie contact behind.
+      for (const reaction of ['setHover', 'beginArmed', 'reusedContact', 'clientXThrow'] as const) {
+        const id = shiftId++;
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+        expect(showFrame(), `throw-up-frame-${reaction}`).toBe(16);
+        let reacted = false;
+        if (reaction !== 'clientXThrow') {
+          onPreviewHook = (value) => {
+            if (value === null && !reacted) {
+              reacted = true;
+              onPreviewHook = undefined;
+              if (reaction === 'setHover') {
+                controller.setHover('n2', 'programmatic');
+              } else if (reaction === 'beginArmed') {
+                expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+              } else {
+                expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+                dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+              }
+            }
+          };
+          surface.getBoundingClientRect = () => {
+            Reflect.deleteProperty(surface, 'getBoundingClientRect');
+            throw new Error('captureRelease rect failure');
+          };
+        }
+        const upEvent = Object.assign(new Event('pointerup', { cancelable: true }), {
+          pointerId: id,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 0,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        if (reaction === 'clientXThrow') {
+          let thrownOnce = false;
+          Object.defineProperty(upEvent, 'clientX', {
+            get() {
+              if (!thrownOnce) {
+                thrownOnce = true;
+                throw new Error('clientX failure');
+              }
+              return insideN1;
+            },
+          });
+          Object.defineProperty(upEvent, 'clientY', { value: p1.y });
+        } else {
+          Object.defineProperty(upEvent, 'clientX', { value: insideN1 });
+          Object.defineProperty(upEvent, 'clientY', { value: p1.y });
+        }
+        expect(() => win.dispatchEvent(upEvent, true), `throw-up-cap-${reaction}`).toThrow();
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        surface.dispatchEvent(upEvent);
+        onPreviewHook = undefined;
+        if (reaction === 'setHover') {
+          expect(reacted, 'throw-up-hover-ran').toBe(true);
+          expect(controller.hoveredId, 'throw-up-hover-kept').toBe('n2');
+        } else if (reaction === 'beginArmed' || reaction === 'reusedContact') {
+          expect(reacted, `throw-up-${reaction}-ran`).toBe(true);
+          expect(runtimeInput.placement.active, `throw-up-${reaction}-active`).toBe(true);
+          expect(runtime.editor!.cancel(), `throw-up-${reaction}-cancel`).toBe(true);
+        } else {
+          expect(runtimeInput.placement.active, 'throw-up-clientX-inactive').toBe(false);
+          // Reusing the same pointerId proves no zombie contact remained.
+          dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+          expect(runtimeInput.placement.active, 'throw-up-clientX-no-zombie').toBe(true);
+          expect(runtime.editor!.cancel(), 'throw-up-clientX-cleanup').toBe(true);
+        }
+        expect(runtime.editor!.revision, `throw-up-rev-${reaction}`).toBe(0);
+      }
+
+      // Throwing inside captureMove (drag, armed, choice) while pointermove continues to surface
+      // must protect setHover, editor.begin, and a reused-pointerId contact created in onPreview(null).
+      for (const gestureKind of ['drag', 'armed', 'choice'] as const) {
+        for (const reaction of ['setHover', 'beginArmed', 'reusedContact'] as const) {
+          const id = shiftId++;
+          if (gestureKind === 'drag') {
+            dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+            expect(showFrame(), `throw-move-frame-${gestureKind}-${reaction}`).toBe(16);
+          } else {
+            expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+            expect(showFrame(), `throw-move-frame-${gestureKind}-${reaction}`).toBe(16);
+            if (gestureKind === 'choice') {
+              dispatch('pointerdown', insideN1, p1.y, id, { capture: true });
+            }
+          }
+          let reacted = false;
+          onPreviewHook = (value) => {
+            if (value === null && !reacted) {
+              reacted = true;
+              onPreviewHook = undefined;
+              if (reaction === 'setHover') {
+                controller.setHover('n2', 'programmatic');
+              } else if (reaction === 'beginArmed') {
+                expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+              } else {
+                expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+                dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+              }
+            }
+          };
+          surface.getBoundingClientRect = () => {
+            Reflect.deleteProperty(surface, 'getBoundingClientRect');
+            throw new Error('captureMove rect failure');
+          };
+          const moveEvent = Object.assign(new Event('pointermove', { cancelable: true }), {
+            pointerId: id,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: gestureKind === 'armed' ? 0 : 1,
+            clientX: insideN1,
+            clientY: p1.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [doc.hitTarget, surface],
+          });
+          const label = `throw-move-${gestureKind}-${reaction}`;
+          expect(() => win.dispatchEvent(moveEvent, true), `${label}-cap`).toThrow();
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          surface.dispatchEvent(moveEvent);
+          onPreviewHook = undefined;
+          expect(reacted, `${label}-ran`).toBe(true);
+          if (reaction === 'setHover') {
+            expect(controller.hoveredId, `${label}-hover`).toBe('n2');
+            expect(runtimeInput.placement.active, `${label}-inactive`).toBe(false);
+          } else {
+            expect(runtimeInput.placement.active, `${label}-active`).toBe(true);
+            expect(runtime.editor!.cancel(), `${label}-cancel`).toBe(true);
+          }
+          expect(runtime.editor!.revision, `${label}-rev`).toBe(0);
+        }
+      }
+
+      // Window-capture pointermove, pointerup, and pointercancel arriving while startingId is
+      // active must interrupt the in-flight press (even if stopped before surface) and protect
+      // setHover, editor.begin, and a reused-pointerId contact created in onPreview(null).
+      for (const interruptType of ['pointermove', 'pointerup', 'pointercancel'] as const) {
+        for (const mode of ['stopped', 'setHover', 'beginArmed', 'reusedContact'] as const) {
+          const id = shiftId++;
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+          expect(showFrame(), `start-int-frame-${interruptType}-${mode}`).toBe(16);
+          let nestedFired = false;
+          let reacted = false;
+          const origRect = surface.getBoundingClientRect.bind(surface);
+          let rectCalls = 0;
+          surface.getBoundingClientRect = () => {
+            rectCalls++;
+            // Calls #1 and #2 belong to window-capture targetsSurface + capturePress;
+            // call #3 runs inside surface down()'s watchFocus while startingId === id.
+            if (rectCalls === 3 && !nestedFired) {
+              nestedFired = true;
+              Reflect.deleteProperty(surface, 'getBoundingClientRect');
+              if (mode === 'stopped') {
+                const stopNested = (event: Event) => {
+                  win.removeEventListener(interruptType, stopNested);
+                  event.stopPropagation();
+                };
+                win.addEventListener(interruptType, stopNested, { capture: true });
+              } else {
+                onPreviewHook = (value) => {
+                  if (value === null && !reacted) {
+                    reacted = true;
+                    onPreviewHook = undefined;
+                    if (mode === 'setHover') {
+                      controller.setHover('n2', 'programmatic');
+                    } else if (mode === 'beginArmed') {
+                      expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+                    } else {
+                      expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+                      dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+                    }
+                  }
+                };
+              }
+              dispatch(interruptType, insideN1, p1.y, id, { capture: true, buttons: 0 });
+            }
+            return origRect();
+          };
+          dispatch('pointerdown', insideN1, p1.y, id, { capture: true });
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          onPreviewHook = undefined;
+          const label = `start-int-${interruptType}-${mode}`;
+          expect(nestedFired, label).toBe(true);
+          if (mode === 'stopped') {
+            expect(runtimeInput.placement.active, `${label}-inactive`).toBe(false);
+            dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+            expect(runtimeInput.placement.active, `${label}-no-zombie`).toBe(true);
+            expect(runtime.editor!.cancel(), `${label}-cleanup`).toBe(true);
+          } else if (mode === 'setHover') {
+            expect(reacted, `${label}-ran`).toBe(true);
+            expect(controller.hoveredId, `${label}-hover`).toBe('n2');
+            expect(runtimeInput.placement.active, `${label}-inactive`).toBe(false);
+          } else {
+            expect(reacted, `${label}-ran`).toBe(true);
+            expect(runtimeInput.placement.active, `${label}-active`).toBe(true);
+            expect(runtime.editor!.cancel(), `${label}-cancel`).toBe(true);
+          }
+          expect(runtime.editor!.revision, `${label}-rev`).toBe(0);
+        }
+      }
     }
 
     // Nested flush() inside canMove during free-slot accept() when canMove denies must report

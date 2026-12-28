@@ -96,6 +96,13 @@ interface PlacementInput {
   ): PointerAction | undefined;
   cancel(this: void): boolean;
   missMove(this: void): void;
+  capturePress(this: void, event: MousePress): boolean;
+  captureMove(
+    this: void,
+    event: PointerEvent,
+    remember?: (event: PointerEvent) => ReleaseHoverMode,
+    beforeProbe?: () => boolean,
+  ): void;
   detach(): Notice;
   release(renderer: MarkerBackend): void;
   hover(
@@ -296,6 +303,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   let pendingRelease: DeferredRelease | undefined;
   let capturedInitial:
     | { readonly admission: NonNullable<ReleaseAdmission>; readonly initial: Destination }
+    | undefined;
+  let capturedPresses:
+    | WeakMap<
+        MousePress,
+        { readonly token: number; readonly step: number; readonly initial: Destination }
+      >
     | undefined;
   let attempt = 0;
   const { preview } = host;
@@ -623,6 +636,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     gesture = prepared = invalid = undefined;
     preparedIntent = undefined;
     capturedInitial = undefined;
+    capturedPresses = undefined;
     if (pendingRelease?.gesture === s) {
       pendingRelease = undefined;
     }
@@ -1184,7 +1198,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     let s: Gesture;
     if (gesture) {
-      if (gesture.phase !== 'armed' || (moving === gesture && gesture.intent?.swap)) {
+      const pre = capturedPresses?.get(event);
+      if (pre) {
+        capturedPresses!.delete(event);
+      }
+      if (
+        gesture.phase !== 'armed' ||
+        (moving === gesture && gesture.intent?.swap) ||
+        (pre && (pre.token !== gesture.token || pre.step !== gesture.step))
+      ) {
         input.abandon(event.pointerId);
         cancel();
         return;
@@ -1203,6 +1225,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         const pressed = { x, y, hit };
         const initial = locate(s, pressed, stillStep);
         if (!stillStep()) {
+          return;
+        }
+        if (pre && !sameDestination(pre.initial, initial)) {
+          finish(s, 'cancelled');
           return;
         }
         samePoint = s.x === event.clientX && s.y === event.clientY;
@@ -1438,6 +1464,102 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     missMove() {
       if (gesture && gesture.phase === 'armed' && current(gesture)) {
         revokeSwap(gesture);
+      }
+    },
+    capturePress(event) {
+      const s = gesture;
+      if (!s || s.phase !== 'armed' || !current(s)) {
+        return false;
+      }
+      const step = s.step;
+      const stillStep = () => currentStep(s, step);
+      const previousResolving = resolving;
+      resolving = s;
+      let initial: Destination;
+      try {
+        initial = locate(s, sample(s, event.clientX, event.clientY), stillStep);
+      } catch (error) {
+        fail(s, error);
+      } finally {
+        resolving = previousResolving;
+      }
+      if (!stillStep()) {
+        return false;
+      }
+      (capturedPresses ??= new WeakMap()).set(event, { token: s.token, step, initial });
+      return true;
+    },
+    captureMove(event, remember, beforeProbe) {
+      const s = gesture;
+      if (
+        !s ||
+        !current(s) ||
+        s.phase === 'released' ||
+        event.pointerType !== 'mouse' ||
+        (s.phase === 'armed' ? event.buttons !== 0 : event.pointerId !== s.pointer)
+      ) {
+        return;
+      }
+      const nested = moving === s && (s.phase === 'choice' || !!s.intent?.swap);
+      if (!nested && !s.choice && !s.shown?.swap) {
+        return;
+      }
+      const previousMoving = moving;
+      moving = s;
+      const previousResolving = resolving;
+      resolving = s;
+      try {
+        if (event.pointerId === s.pointer || (nested && s.phase === 'armed')) {
+          const step = s.step;
+          const mode = remember ? remember(event) : 'remember';
+          if (!currentStep(s, step)) {
+            return;
+          }
+          if (mode !== 'skip') {
+            s.moved = true;
+            if (mode === 'position') {
+              input.remember(event.clientX, event.clientY, undefined, true);
+            } else {
+              input.remember(event.clientX, event.clientY, event);
+            }
+            if (!currentStep(s, step)) {
+              return;
+            }
+          }
+        }
+        if (nested) {
+          finish(s, 'cancelled');
+          return;
+        }
+        if (beforeProbe && !beforeProbe()) {
+          return;
+        }
+        const step = s.step;
+        const stillStep = () => currentStep(s, step);
+        const samples = event.getCoalescedEvents?.();
+        if (!stillStep()) {
+          return;
+        }
+        if (samples && !probe(s, samples, event.clientX, event.clientY)) {
+          return;
+        }
+        if (!stillStep() || (!s.choice && !s.shown?.swap)) {
+          return;
+        }
+        const hit = locate(s, sample(s, event.clientX, event.clientY), stillStep);
+        if (!stillStep()) {
+          return;
+        }
+        if (s.choice && !matches(s.choice, hit)) {
+          finish(s, 'cancelled');
+        } else if (s.shown?.swap && !sameDestination(s.shown, hit)) {
+          revokeSwap(s);
+        }
+      } catch (error) {
+        fail(s, error);
+      } finally {
+        resolving = previousResolving;
+        moving = previousMoving;
       }
     },
     detach: () => detach('cancelled'),
