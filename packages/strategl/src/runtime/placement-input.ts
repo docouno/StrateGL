@@ -515,12 +515,20 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
 
   function report(s: Gesture): boolean {
     const intent = s.intent!;
-    const next = covers(intent, available)
-      ? intent
-      : Object.freeze({ ...intent, reason: 'unavailable' as const, swap: null });
-    if (sameDestination(s.reported, next)) {
+    const fit = covers(intent, available);
+    if (
+      fit
+        ? sameDestination(s.reported, intent)
+        : s.reported?.reason === 'unavailable' &&
+          !s.reported.swap &&
+          (s.reported.target === intent.target ||
+            (!!s.reported.target && !!intent.target && sameSlot(s.reported.target, intent.target)))
+    ) {
       return false;
     }
+    const next = fit
+      ? intent
+      : Object.freeze({ ...intent, reason: 'unavailable' as const, swap: null });
     s.reported = next;
     const notify = s.scene.placementOptions!.onPreview;
     if (!notify) {
@@ -564,7 +572,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (over !== undefined && s.phase !== 'armed' && input.needsHover(over?.hit ?? null)) {
         host.invalidate();
       }
-      return false;
+      return current(s) ? report(s) : false;
     }
     s.intent = Object.freeze({
       nodeId: s.nodeId,
@@ -593,9 +601,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     const token = s.intent ? ++preview.revision : preview.revision;
     const notify = s.scene.placementOptions!.onPreview;
     const finalIntent =
-      s.intent && reason ? Object.freeze({ ...s.intent, reason, swap: null }) : undefined;
+      s.intent && notify && reason ? Object.freeze({ ...s.intent, reason, swap: null }) : undefined;
     const final =
-      finalIntent && notify && !sameDestination(s.reported, finalIntent) ? finalIntent : undefined;
+      finalIntent && !sameDestination(s.reported, finalIntent) ? finalIntent : undefined;
     const deliver: Notice =
       s.intent && notify
         ? () => {
@@ -778,6 +786,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     const step = s.step;
     const stillShown = () =>
       current(s) && s.step === step && s.shown === intent && s.intent === intent;
+    const previous = resolving;
+    resolving = s;
     try {
       // A control may have covered the destination after the button went up.
       const release = fresh !== undefined ? fresh : sample(s, s.x!, s.y!);
@@ -819,6 +829,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
     } catch (error) {
       fail(s, error);
+    } finally {
+      resolving = previous;
     }
   }
 
@@ -875,47 +887,51 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     try {
       let initial: Destination | undefined;
       if (s.phase === 'pressed') {
-        const original = sample(s, s.x!, s.y!);
-        if (!stillStep()) {
-          return;
-        }
-        if (
-          original?.hit.kind !== 'node' ||
-          original.hit.id !== s.nodeId ||
-          input.exposed(s.camera, original.x, original.y, false, original.rect) === null ||
-          !stillStep() ||
-          !participantVisible(input, s, s.camera, host.regions(), host.directDetail(), stillStep)
-        ) {
-          if (stillStep()) {
-            resolving = previousResolving;
-            finish(s, 'cancelled');
-          }
-          return;
-        }
-        if (releasing) {
-          initial = locate(s, sample(s, x, y), stillStep);
+        if (releasing && previousResolving === s) {
+          s.phase = 'drag';
+        } else {
+          const original = sample(s, s.x!, s.y!);
           if (!stillStep()) {
             return;
           }
-        }
-        s.phase = 'drag';
-        const blocked = host.checkMove(s.nodeId);
-        if (blocked) {
-          if (current(s)) {
-            s.intent = Object.freeze({
-              nodeId: s.nodeId,
-              from: s.from,
-              target: null,
-              reason: blocked,
-              swap: null,
-            });
-            resolving = previousResolving;
-            finish(s, blocked);
+          if (
+            original?.hit.kind !== 'node' ||
+            original.hit.id !== s.nodeId ||
+            input.exposed(s.camera, original.x, original.y, false, original.rect) === null ||
+            !stillStep() ||
+            !participantVisible(input, s, s.camera, host.regions(), host.directDetail(), stillStep)
+          ) {
+            if (stillStep()) {
+              finish(s, 'cancelled');
+            }
+            return;
           }
-          return;
+          if (releasing) {
+            initial = locate(s, sample(s, x, y), stillStep);
+            if (!stillStep()) {
+              return;
+            }
+          }
+          const blocked = host.checkMove(s.nodeId);
+          if (blocked) {
+            if (current(s)) {
+              s.intent = Object.freeze({
+                nodeId: s.nodeId,
+                from: s.from,
+                target: null,
+                reason: blocked,
+                swap: null,
+              });
+              finish(s, blocked);
+            }
+            return;
+          }
+          if (!stillStep()) {
+            return;
+          }
+          s.phase = 'drag';
         }
       } else if (s.phase === 'choice' && dragging) {
-        resolving = previousResolving;
         finish(s, 'cancelled');
         return;
       }
@@ -947,7 +963,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           )) ||
         (initial && !sameDestination(initial, next))
       ) {
-        resolving = previousResolving;
         finish(s, 'cancelled');
         return;
       }
@@ -967,7 +982,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
               reason: 'unavailable',
             });
           }
-          resolving = previousResolving;
           finish(s, next.reason ?? 'unavailable');
           return;
         }
@@ -975,8 +989,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         s.y = y;
         if (!samePoint) {
           s.resynced = false;
+          s.exited = false;
         }
-        s.exited = false;
         return { over, notified: false, step };
       }
       proposed = propose(s, x, y, next, over, stillStep);
@@ -990,8 +1004,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     s.y = y;
     if (!samePoint) {
       s.resynced = false;
+      s.exited = false;
     }
-    s.exited = false;
     if (releasing && proposed.reason) {
       s.intent = Object.freeze({
         nodeId: s.nodeId,
@@ -1107,7 +1121,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           !matches(stationary, initial) &&
           !readyRecovery(stationary, initial, unrendered)
         ) {
-          resolving = previousResolving;
           finish(s, 'cancelled');
           return;
         }
@@ -1120,7 +1133,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         const blocked = initial.swap ? undefined : host.checkMove(s.nodeId);
         if (blocked) {
           if (current(s)) {
-            resolving = previousResolving;
             finish(s, blocked);
           }
           return;
@@ -1140,7 +1152,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return;
         }
         if (!sameDestination(next, initial)) {
-          resolving = previousResolving;
           finish(s, 'cancelled');
           return;
         }
@@ -1151,8 +1162,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.y = event.clientY;
       if (!samePoint) {
         s.resynced = false;
+        s.exited = false;
       }
-      s.exited = false;
       show(s, proposed, over, samePoint);
       if (!stillStep()) {
         return;

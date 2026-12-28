@@ -864,8 +864,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (index < 0) {
       if (captured) {
         settleReleaseHover(event, intent, sample, !acceptsSurfacePointer(event, view));
-      } else if (currentHover(intent, sample)) {
-        reportHover(event);
+      } else {
+        if (contacts.length === 0 && event.pointerType === 'mouse') {
+          flushArmedMove();
+        }
+        if (currentHover(intent, sample)) {
+          reportHover(event);
+        }
       }
       return;
     }
