@@ -57,6 +57,7 @@ interface SurfaceSample {
 interface SurfaceInput {
   view(): CameraView | null;
   presented(): CameraView | null;
+  frameId(): number;
   canPick(): boolean;
   shapeRevision(): number;
   rect(): DOMRectReadOnly;
@@ -1603,7 +1604,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   }
 
   function sameFrame(before: SourceSnapshot | null, scene: ExplicitSceneBinding): boolean {
-    if (!before || before.scene !== scene || before.shapeRevision !== input.shapeRevision()) {
+    if (
+      !before ||
+      before.scene !== scene ||
+      before.frameId !== input.frameId() ||
+      before.shapeRevision !== input.shapeRevision()
+    ) {
       return false;
     }
     const regions = host.regions();
@@ -1710,6 +1716,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         scene,
         regions,
         regionRevision: regions?.revision ?? -1,
+        frameId: input.frameId(),
         shapeRevision: input.shapeRevision(),
         mode: camera.mode,
         zoom: camera.zoom,
