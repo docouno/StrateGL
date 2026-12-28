@@ -345,7 +345,7 @@ it('prices both arrows, preserves a displayed proposal by value and publishes ex
   drag.move(332, 210, true);
   expect(events).toHaveLength(1);
   expect(renderer.setOverlay).toHaveBeenCalledTimes(2);
-  const capture = drag.captureRelease();
+  const capture = drag.captureRelease(331, 210);
   drag.release(331, 210, true, capture);
   drag.release(331, 210, true, capture);
   expect(events.slice(1)).toEqual(['change', null]);
@@ -370,15 +370,17 @@ it.each(['early', 'during', 'missing', 'budget', 'change', 'free', 'nested'] as 
     } else if (variant !== 'early' && variant !== 'during') {
       expect(frame()).toBe(16);
     }
-    const before = variant === 'missing' ? undefined : drag.captureRelease();
+    const free = variant === 'free' || variant === 'nested';
+    const rx = free ? 210 : variant === 'change' ? 450 : 330;
+    const ry = free ? 330 : 210;
+    const before = variant === 'missing' ? undefined : drag.captureRelease(rx, ry);
     if (variant === 'during') {
       expect(frame()).toBe(16);
     }
     if (variant === 'nested') {
       drag.move(210, 330, true);
     }
-    const free = variant === 'free' || variant === 'nested';
-    drag.release(free ? 210 : variant === 'change' ? 450 : 330, free ? 330 : 210, true, before);
+    drag.release(rx, ry, true, before);
     expect(input.active).toBe(false);
     expect(frame()).toBe(0);
     expect(events.at(-2)).toMatchObject({
@@ -397,7 +399,7 @@ it('does not convert a free move into an exchange at release or on a later frame
   const drag = press(210, 210)!;
   drag.move(210, 330, true);
   expect(frame()).toBe(8);
-  drag.release(330, 210, true, drag.captureRelease());
+  drag.release(330, 210, true, drag.captureRelease(330, 210));
   expect(frame()).toBe(0);
   expect(input.active).toBe(false);
   expect(events).not.toContain('change');
@@ -426,7 +428,7 @@ it.each(['neighbor', 'pair', 'throw', 'granted-late', 'covered'] as const)(
     expect(frame()).toBe(variant === 'granted-late' ? 10 : 16);
     host.canMove = (id) => id !== 'n1' || variant !== 'neighbor';
     releasing = true;
-    drag.release(330, 210, true, drag.captureRelease());
+    drag.release(330, 210, true, drag.captureRelease(330, 210));
     expect(events.at(-2)).toMatchObject({
       reason: variant === 'covered' ? 'unavailable' : 'denied',
       swap: null,
@@ -470,7 +472,7 @@ it.each(['drag', 'armed', 'choice'] as const)(
         frame();
       }
       action ??= start();
-      action.release(330, 210, dragging, action.captureRelease());
+      action.release(330, 210, dragging, action.captureRelease(330, 210));
       expect(editor.revision).toBe(
         visit === 'same' || (phase !== 'choice' && visit === 'redraw') ? 1 : 0,
       );
@@ -489,7 +491,7 @@ it.each([true, false])(
     frame();
     host.onSample = () => {
       host.onSample = undefined;
-      drag.release(330, 210, true, drag.captureRelease());
+      drag.release(330, 210, true, drag.captureRelease(330, 210));
     };
     const away = { clientX: 450, clientY: 210 } as PointerEvent;
     const move = input.guardMotion((event) => {
@@ -525,7 +527,7 @@ it.each(['move', 'release'])(
     const move = input.guardMotion((event) => {
       choice.move(event.clientX, event.clientY, false, event.getCoalescedEvents?.());
     });
-    const release = () => choice.release(239, 330, false, choice.captureRelease());
+    const release = () => choice.release(239, 330, false, choice.captureRelease(239, 330));
     const interrupt = vi.fn(() => {
       host.onSample = undefined;
       if (nested === 'move') {
@@ -557,7 +559,7 @@ it('retires a displayed pair if an intervening sample fails', () => {
   };
   const move = input.guardMotion((event) => drag.move(event.clientX, event.clientY, true));
   expect(() => move({ clientX: 450, clientY: 210 } as PointerEvent)).toThrow(failure);
-  drag.release(330, 210, true, drag.captureRelease());
+  drag.release(330, 210, true, drag.captureRelease(330, 210));
   expect(events.at(-1)).toBeNull();
   expect(input.active).toBe(false);
   expect(frame()).toBe(0);
@@ -590,7 +592,7 @@ it.each(['drag', 'armed', 'choice', 'release'] as const)(
     } else if (phase === 'choice') {
       press(330, 210);
     } else if (phase === 'release') {
-      drag!.release(330, 210, true, drag!.captureRelease());
+      drag!.release(330, 210, true, drag!.captureRelease(330, 210));
     } else {
       drag!.move(330, 210, true);
     }
@@ -656,7 +658,7 @@ it.each(['before', 'during'])(
     host.canMove = undefined;
     drag.move(330, 210, true);
     expect(frame()).toBe(16);
-    drag.release(330, 210, true, drag.captureRelease());
+    drag.release(330, 210, true, drag.captureRelease(330, 210));
     expect(policy).toHaveBeenCalledTimes(2);
     expect(editor.revision).toBe(1);
   },
@@ -3887,7 +3889,7 @@ it('reuses the active swap pair on coalesced samples inside the same target', ()
     { pointerId: 7, pointerType: 'mouse', clientX: 450, clientY: 210 } as PointerEvent,
   ]);
   expect(spy).toHaveBeenCalledTimes(1);
-  drag.release(330, 210, true, drag.captureRelease());
+  drag.release(330, 210, true, drag.captureRelease(330, 210));
   expect(editor.revision).toBe(0);
   expect(input.active).toBe(false);
 
@@ -3902,7 +3904,7 @@ it('reuses the active swap pair on coalesced samples inside the same target', ()
   const deniedSpy = vi.spyOn(denied.scene.placement!, 'exchange');
   choice.move(330, 210, false, samples);
   expect(deniedSpy).not.toHaveBeenCalled();
-  choice.release(330, 210, false, choice.captureRelease());
+  choice.release(330, 210, false, choice.captureRelease(330, 210));
   expect(denied.editor.revision).toBe(0);
   expect(denied.input.active).toBe(false);
 
@@ -3919,7 +3921,7 @@ it('reuses the active swap pair on coalesced samples inside the same target', ()
   const hiddenSpy = vi.spyOn(unavailable.scene.placement!, 'exchange');
   hiddenChoice.move(330, 210, false, samples);
   expect(hiddenSpy).not.toHaveBeenCalled();
-  hiddenChoice.release(330, 210, false, hiddenChoice.captureRelease());
+  hiddenChoice.release(330, 210, false, hiddenChoice.captureRelease(330, 210));
   expect(unavailable.editor.revision).toBe(0);
   expect(unavailable.input.active).toBe(false);
 });
@@ -3956,7 +3958,7 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
   expect(frame()).toBe(0);
   expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
   expect(events.at(-1)).toBeNull();
-  drag.release(330, 210, true, drag.captureRelease());
+  drag.release(330, 210, true, drag.captureRelease(330, 210));
   expect(editor.revision).toBe(0);
   expect(input.active).toBe(false);
 
@@ -3969,7 +3971,7 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
   hiddenPoint = { x: 331, y: 210 };
   occludedPair.move(331, 210, true);
   expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
-  occludedPair.release(330, 330, true, occludedPair.captureRelease());
+  occludedPair.release(330, 330, true, occludedPair.captureRelease(330, 330));
   expect(frame()).toBe(0);
   expect(input.active).toBe(false);
   expect(editor.revision).toBe(0);
@@ -3981,7 +3983,7 @@ it('rejects a swap when the pointer pixel itself is occluded in the drawing buff
   expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
   freeAfterPair.move(330, 330, true);
   expect(events.at(-1)).toMatchObject({ reason: null, swap: null });
-  freeAfterPair.release(330, 330, true, freeAfterPair.captureRelease());
+  freeAfterPair.release(330, 330, true, freeAfterPair.captureRelease(330, 330));
   expect(frame()).toBe(8);
   expect(editor.revision).toBe(1);
 });
@@ -3994,7 +3996,7 @@ it('finishes an invalidated gesture synchronously on release before flush', () =
   host.visible = false;
   expect(input.prepare(renderer, camera, undefined, 100, 'full')).toBeUndefined();
   input.commit();
-  const admission = drag.captureRelease();
+  const admission = drag.captureRelease(330, 210);
   expect(admission.shown).toBe(false);
   drag.release(330, 210, true, admission);
   expect(input.active).toBe(false);
@@ -5299,6 +5301,164 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       runtimeInput.placement.flush();
       Reflect.deleteProperty(surface, 'getBoundingClientRect');
       expect(runtime.editor!.revision, `deferred-release-shift-rev-${shiftIn}`).toBe(0);
+    }
+
+    // Surface shifts or DOM cover removals inside pointerup (in a later window capture listener,
+    // composedPath, or releasePointerCapture) must not let an off-target or covered release commit
+    // a swap or convert an occupied-node drop into a free-slot move.
+    {
+      let n1Right = Math.floor(p1.x);
+      while (n1Right < p1.x + 80) {
+        dispatch('pointermove', n1Right + 1, p1.y, 1300, { buttons: 0 });
+        if (controller.hoveredId !== 'n1') {
+          break;
+        }
+        n1Right++;
+      }
+      const insideN1 = n1Right - 1;
+      const aisleRight = n1Right + 2;
+
+      for (const gestureKind of ['drag', 'choice'] as const) {
+        for (const shiftAt of ['capture', 'releaseCapture'] as const) {
+          const id = shiftId++;
+          if (gestureKind === 'drag') {
+            dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+            expect(showFrame(), `up-shift-swap-frame-${gestureKind}-${shiftAt}`).toBe(16);
+          } else {
+            expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+            dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+            expect(showFrame(), `up-shift-swap-frame-${gestureKind}-${shiftAt}`).toBe(16);
+            dispatch('pointerdown', insideN1, p1.y, id, { capture: true });
+          }
+          let shifted = false;
+          const shiftRight = () => {
+            shifted = true;
+            surface.getBoundingClientRect = () =>
+              ({
+                left: 3,
+                top: 0,
+                right: 603,
+                bottom: 600,
+                width: 600,
+                height: 600,
+              }) as DOMRect;
+          };
+          const origReleaseCapture = surface.releasePointerCapture.bind(surface);
+          const onCaptureUp = () => {
+            win.removeEventListener('pointerup', onCaptureUp);
+            shiftRight();
+          };
+          if (shiftAt === 'capture') {
+            win.addEventListener('pointerup', onCaptureUp, { capture: true });
+          } else {
+            surface.releasePointerCapture = (pid: number) => {
+              origReleaseCapture(pid);
+              shiftRight();
+            };
+          }
+          dispatch('pointerup', aisleRight, p1.y, id, { capture: true });
+          win.removeEventListener('pointerup', onCaptureUp);
+          Reflect.deleteProperty(surface, 'releasePointerCapture');
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          expect(shifted, `up-shift-swap-ran-${gestureKind}-${shiftAt}`).toBe(true);
+          expect(
+            runtimeInput.placement.active,
+            `up-shift-swap-inactive-${gestureKind}-${shiftAt}`,
+          ).toBe(false);
+          expect(runtime.editor!.revision, `up-shift-swap-rev-${gestureKind}-${shiftAt}`).toBe(0);
+        }
+      }
+
+      // Disappearing DOM cover inside releasePointerCapture must still reject the swap.
+      {
+        const id = shiftId++;
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+        expect(showFrame(), 'up-uncover-swap-frame').toBe(16);
+        doc.hitTarget = childCover;
+        let uncovered = false;
+        const origReleaseCapture = surface.releasePointerCapture.bind(surface);
+        surface.releasePointerCapture = (pid: number) => {
+          origReleaseCapture(pid);
+          uncovered = true;
+          doc.hitTarget = canvas;
+        };
+        dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+        Reflect.deleteProperty(surface, 'releasePointerCapture');
+        doc.hitTarget = canvas;
+        expect(uncovered, 'up-uncover-swap-ran').toBe(true);
+        expect(runtimeInput.placement.active, 'up-uncover-swap-inactive').toBe(false);
+        expect(runtime.editor!.revision, 'up-uncover-swap-rev').toBe(0);
+      }
+
+      // Occupied drop shifted onto a free slot inside composedPath or releasePointerCapture
+      // (both regular drag and deferred nested pointerup in canMove) must cancel without move.
+      for (const mode of ['dragPath', 'dragReleaseCapture', 'deferredReleaseCapture'] as const) {
+        const id = shiftId++;
+        dispatch('pointerdown', p1.x, p1.y, id, { capture: true });
+        if (mode !== 'deferredReleaseCapture') {
+          dispatch('pointermove', p1.x + 10, p1.y, id, { capture: true });
+        }
+        const beforeOcc = previews.length;
+        let shifted = false;
+        const shiftUp = () => {
+          shifted = true;
+          surface.getBoundingClientRect = () =>
+            ({
+              left: 0,
+              top: -120,
+              right: 600,
+              bottom: 480,
+              width: 600,
+              height: 600,
+            }) as DOMRect;
+        };
+        const origReleaseCapture = surface.releasePointerCapture.bind(surface);
+        if (mode !== 'dragPath') {
+          surface.releasePointerCapture = (pid: number) => {
+            origReleaseCapture(pid);
+            shiftUp();
+          };
+        }
+        if (mode === 'deferredReleaseCapture') {
+          let nestedUp = false;
+          onCanMove = () => {
+            if (!nestedUp) {
+              nestedUp = true;
+              dispatch('pointerup', p0.x, p0.y, id, { capture: true });
+            }
+            return true;
+          };
+          dispatch('pointermove', p1.x + 10, p1.y, id, { capture: true });
+          onCanMove = undefined;
+          expect(nestedUp, 'up-shift-deferred-nested-ran').toBe(true);
+        } else {
+          dispatch('pointerup', p0.x, p0.y, id, {
+            capture: true,
+            ...(mode === 'dragPath'
+              ? {
+                  onPath: () => {
+                    if (!shifted) {
+                      shiftUp();
+                    }
+                  },
+                }
+              : {}),
+          });
+        }
+        Reflect.deleteProperty(surface, 'releasePointerCapture');
+        expect(shifted, `up-shift-occ-ran-${mode}`).toBe(true);
+        expect(
+          previews.slice(beforeOcc).some((item) => item && item.target && !item.reason),
+          `up-shift-occ-no-free-preview-${mode}`,
+        ).toBe(false);
+        expect(runtimeInput.placement.active, `up-shift-occ-inactive-${mode}`).toBe(false);
+        expect(showFrame(), `up-shift-occ-markers-${mode}`).toBe(0);
+        runtimeInput.placement.flush();
+        Reflect.deleteProperty(surface, 'getBoundingClientRect');
+        expect(runtime.editor!.revision, `up-shift-occ-rev-${mode}`).toBe(0);
+      }
     }
 
     // Nested flush() inside canMove during free-slot accept() when canMove denies must report

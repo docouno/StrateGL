@@ -35,7 +35,7 @@ export interface PointerAction {
   readonly blocksTap: boolean;
   move(x: number, y: number, dragging: boolean, samples?: readonly PointerEvent[]): void;
   missMove(): boolean;
-  captureRelease(): ReleaseSnapshot;
+  captureRelease(x: number, y: number): ReleaseSnapshot;
   release(
     x: number,
     y: number,
@@ -1351,12 +1351,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const contact = contacts[contactIndex(event.pointerId)];
         if (contact?.action && !contact.releasing) {
           contact.releasing = true;
-          const admission = contact.action.captureRelease();
+          const hoverRevision = pointer.hoverRevision;
+          const hoverSample = pointer.hoverSample;
+          const admission = contact.action.captureRelease(event.clientX, event.clientY);
           (releases ??= new WeakMap()).set(event, {
             contact,
             admission,
-            hoverRevision: pointer.hoverRevision,
-            hoverSample: pointer.hoverSample,
+            hoverRevision,
+            hoverSample,
           });
         }
       },

@@ -294,6 +294,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   let resolving: Gesture | undefined;
   let authorizing: Gesture | undefined;
   let pendingRelease: DeferredRelease | undefined;
+  let capturedInitial:
+    | { readonly admission: NonNullable<ReleaseAdmission>; readonly initial: Destination }
+    | undefined;
   let attempt = 0;
   const { preview } = host;
   let overlay: ReturnType<typeof createPlacementOverlay> | undefined;
@@ -619,6 +622,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     gesture = prepared = invalid = undefined;
     preparedIntent = undefined;
+    capturedInitial = undefined;
     if (pendingRelease?.gesture === s) {
       pendingRelease = undefined;
     }
@@ -966,7 +970,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           return;
         }
-        if (releasing) {
+        if (releasing && !initial) {
           initial = locate(s, sample(s, x, y), stillStep);
           if (!stillStep()) {
             return;
@@ -1283,13 +1287,35 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         revokeSwap(s);
         return current(s);
       },
-      captureRelease() {
-        return {
+      captureRelease(x, y) {
+        const admission = {
           token: s.token,
           step: s.step,
           revision: preview.revision,
           shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
         };
+        if (
+          current(s) &&
+          s.phase !== 'released' &&
+          (s.phase !== 'pressed' || authorizing === s || s.x !== x || s.y !== y)
+        ) {
+          const step = s.step;
+          const stillStep = () => currentStep(s, step);
+          const previousResolving = resolving;
+          resolving = s;
+          let initial: Destination;
+          try {
+            initial = locate(s, sample(s, x, y), stillStep);
+          } catch (error) {
+            fail(s, error);
+          } finally {
+            resolving = previousResolving;
+          }
+          if (stillStep()) {
+            capturedInitial = { admission, initial };
+          }
+        }
+        return admission;
       },
       release(x, y, dragging, admission, hoverMode = 'remember', unclassified = false) {
         if (gesture !== s || s.phase === 'released') {
@@ -1323,24 +1349,30 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         } else if (hoverMode === 'position') {
           input.remember(x, y, undefined, true);
         }
+        let initial: Destination | undefined;
+        if (admission && capturedInitial?.admission === admission) {
+          initial = capturedInitial.initial;
+          capturedInitial = undefined;
+        }
         if (authorizing === s) {
           if (pendingRelease?.gesture !== s) {
-            const step = s.step;
-            const stillStep = () => currentStep(s, step);
-            let initial: Destination;
-            try {
-              initial = locate(s, sample(s, x, y), stillStep);
-            } catch (error) {
-              fail(s, error);
-            }
-            if (!stillStep() || pendingRelease?.gesture === s) {
-              return remembered;
+            if (!initial) {
+              const step = s.step;
+              const stillStep = () => currentStep(s, step);
+              try {
+                initial = locate(s, sample(s, x, y), stillStep);
+              } catch (error) {
+                fail(s, error);
+              }
+              if (!stillStep() || pendingRelease?.gesture === s) {
+                return remembered;
+              }
             }
             pendingRelease = { gesture: s, x, y, dragging, admission, unclassified, initial };
           }
           return remembered;
         }
-        finishRelease(s, x, y, dragging, admission, unclassified);
+        finishRelease(s, x, y, dragging, admission, unclassified, initial);
         return remembered;
       },
     };
