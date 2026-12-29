@@ -701,26 +701,8 @@ export function attachRuntimeInput(
       return;
     }
     const beforeGeneration = generation;
-    const beforeRevision = hover.revision;
-    const beforeSample = hoverSample;
-    const beforeMotion = motionSeq;
-    const beforeToken = placement.token;
-    const hadContacts = navigation.hasContacts;
     const x = event?.clientX ?? 0;
     const y = event?.clientY ?? 0;
-    if (
-      disposed ||
-      generation !== beforeGeneration ||
-      hoverSample !== beforeSample ||
-      motionSeq !== beforeMotion ||
-      placement.token !== beforeToken ||
-      (!held && !hadContacts && navigation.hasContacts)
-    ) {
-      return;
-    }
-    if (!keepHover && hover.revision !== beforeRevision) {
-      keepHover = true;
-    }
     const hoverToken = keepHover ? hover.revision - generation : ++hover.revision - generation;
     if (!event) {
       clearPointerLocation();
@@ -729,39 +711,28 @@ export function attachRuntimeInput(
     }
     const sample = hoverSample;
     const afterMotion = motionSeq;
-    // The host can set its own highlight while we read the event or the
-    // view. Only a newer pointer sample or gesture supersedes the trip.
+    // The host can set its own highlight while we read the view.
+    // Only a newer pointer sample or gesture supersedes the trip.
     const gesture = event
       ? event.pointerType === 'mouse'
-        ? beforeToken
+        ? placement.token
         : 0
       : notifyPlacement
-        ? beforeToken
+        ? placement.token
         : 0;
     const samples =
       gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
-    if (
-      disposed ||
-      generation !== beforeGeneration ||
-      !isCurrentPointer(sample) ||
-      motionSeq !== afterMotion ||
-      (!held && !hadContacts && navigation.hasContacts)
-    ) {
-      return;
-    }
     const accepted = event && acceptsHover(event, sample, afterMotion, beforeGeneration);
     if (
       disposed ||
       generation !== beforeGeneration ||
       !isCurrentPointer(sample) ||
       motionSeq !== afterMotion ||
-      (!held && !hadContacts && navigation.hasContacts) ||
       !options.view() ||
       disposed ||
       generation !== beforeGeneration ||
       !isCurrentPointer(sample) ||
-      motionSeq !== afterMotion ||
-      (!held && !hadContacts && navigation.hasContacts)
+      motionSeq !== afterMotion
     ) {
       return;
     }
@@ -818,7 +789,6 @@ export function attachRuntimeInput(
     startTap,
     interrupt: placement.cancel,
     missMove: placement.missMove,
-    captureMoveRect: placement.captureMoveRect,
     snapshotRelease: placement.snapshotRelease,
     snapshotFrame: placement.snapshotFrame,
     capturePress: placement.capturePress,

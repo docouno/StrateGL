@@ -113,7 +113,6 @@ interface PlacementInput {
   ): PointerAction | undefined;
   cancel(this: void): boolean;
   missMove(this: void): void;
-  captureMoveRect(this: void): DOMRectReadOnly | undefined;
   snapshotRelease(this: void): ReleaseSnapshot | null;
   snapshotFrame(this: void): SourceSnapshot | null;
   capturePress(
@@ -1592,16 +1591,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           s.moved = true;
           const x = event.clientX;
           const y = event.clientY;
-          if (!currentStep(s, step)) {
-            return;
-          }
-          const finalMode = remember ? remember(event) : mode;
-          if (!currentStep(s, step)) {
-            return;
-          }
-          if (finalMode === 'position') {
+          if (mode === 'position') {
             input.remember(x, y, undefined, true);
-          } else if (finalMode === 'remember') {
+          } else {
             input.remember(x, y, event, false, onRemember);
           }
           if (!currentStep(s, step)) {
@@ -1685,31 +1677,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     missMove() {
       if (gesture && gesture.phase === 'armed' && current(gesture)) {
         revokeSwap(gesture);
-      }
-    },
-    captureMoveRect() {
-      const s = gesture;
-      if (
-        !s ||
-        !current(s) ||
-        s.phase === 'released' ||
-        (!s.choice && !activeSwap(s)) ||
-        moving === s
-      ) {
-        return undefined;
-      }
-      const previousMoving = moving;
-      const previousResolving = resolving;
-      moving = s;
-      resolving = s;
-      try {
-        return input.rect();
-      } catch (error) {
-        fail(s, error);
-        return undefined;
-      } finally {
-        resolving = previousResolving;
-        moving = previousMoving;
       }
     },
     snapshotRelease() {
