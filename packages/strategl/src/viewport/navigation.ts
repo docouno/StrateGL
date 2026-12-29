@@ -182,9 +182,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   const contacts: Contact[] = [];
   let nextContactSeq = 0;
   let eventCutoff: WeakMap<PointerEvent, number> | undefined;
-  const pendingEvents: (PointerEvent | undefined)[] = Array.from({ length: 16 });
-  const pendingSeqs: number[] = Array.from({ length: 16 }, () => 0);
-  let pendingPos = 0;
+  const activeEvents: PointerEvent[] = [];
+  const activeSeqs: number[] = [];
   const style = view.getComputedStyle(surface);
   let startX = 0;
   let startY = 0;
@@ -214,7 +213,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         PointerEvent,
         {
           contact: Contact | undefined;
-          readonly id: number | undefined;
+          readonly id: number;
           admission: ReleaseSnapshot | undefined;
           hoverRevision: number;
           hoverSample: number;
@@ -227,10 +226,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         PointerEvent,
         {
           readonly contact: Contact | undefined;
-          readonly id: number | undefined;
+          readonly id: number;
           readonly hoverRevision: number;
           hoverSample: number;
-          hadContact: boolean;
         }
       >
     | undefined;
@@ -238,6 +236,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let armedMove: PointerEvent | null | undefined;
   let armedLastMove: PointerEvent | undefined;
   let armedToken: number | undefined;
+  let armedSeq = 0;
   let armedMoves:
     | WeakMap<
         PointerEvent,
@@ -254,27 +253,68 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
 
+  function pruneFinishedEvents(): void {
+    for (let i = activeEvents.length - 1; i >= 0; i--) {
+      const ev = activeEvents[i]!;
+      if (ev.target !== null && ev.eventPhase === 0) {
+        activeEvents.splice(i, 1);
+        activeSeqs.splice(i, 1);
+      }
+    }
+  }
+
+  function offSurfaceLightTarget(event: PointerEvent): boolean {
+    const target = event.target;
+    if (
+      target === null ||
+      typeof view.Node !== 'function' ||
+      !(target instanceof view.Node) ||
+      typeof surface.contains !== 'function' ||
+      typeof surface.ownerDocument?.contains !== 'function'
+    ) {
+      return false;
+    }
+    return (
+      surface.ownerDocument.contains(surface) && target !== surface && !surface.contains(target)
+    );
+  }
+
   function recordCutoff(event: PointerEvent, beforeSeq: number): void {
+    pruneFinishedEvents();
     eventCutoff?.delete(event);
-    for (let i = 0; i < pendingEvents.length; i++) {
-      if (pendingEvents[i] === event) {
-        pendingSeqs[i] = beforeSeq;
+    if (offSurfaceLightTarget(event)) {
+      return;
+    }
+    for (let i = activeEvents.length - 1; i >= 0; i--) {
+      if (activeEvents[i] === event) {
+        activeSeqs[i] = beforeSeq;
         return;
       }
     }
-    pendingEvents[pendingPos] = event;
-    pendingSeqs[pendingPos] = beforeSeq;
-    pendingPos = (pendingPos + 1) & 15;
+    activeEvents.push(event);
+    activeSeqs.push(beforeSeq);
+  }
+
+  function releaseCutoff(event: PointerEvent): void {
+    for (let i = activeEvents.length - 1; i >= 0; i--) {
+      if (activeEvents[i] === event) {
+        activeEvents.splice(i, 1);
+        activeSeqs.splice(i, 1);
+        return;
+      }
+    }
   }
 
   function freezePendingCutoffs(): void {
-    for (let i = 0; i < pendingEvents.length; i++) {
-      const ev = pendingEvents[i];
-      if (ev !== undefined) {
-        pendingEvents[i] = undefined;
-        (eventCutoff ??= new WeakMap()).set(ev, pendingSeqs[i]!);
+    for (let i = 0; i < activeEvents.length; i++) {
+      const ev = activeEvents[i]!;
+      if (ev.target !== null && ev.eventPhase === 0) {
+        continue;
       }
+      (eventCutoff ??= new WeakMap()).set(ev, activeSeqs[i]!);
     }
+    activeEvents.length = 0;
+    activeSeqs.length = 0;
   }
 
   function peekEventCutoff(event: PointerEvent): number | undefined {
@@ -282,28 +322,29 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (saved !== undefined) {
       return saved;
     }
-    for (let i = 0; i < pendingEvents.length; i++) {
-      if (pendingEvents[i] === event) {
-        return pendingSeqs[i];
+    for (let i = activeEvents.length - 1; i >= 0; i--) {
+      if (activeEvents[i] === event) {
+        return activeSeqs[i];
       }
     }
     return undefined;
   }
 
   function takeEventCutoff(event: PointerEvent): number | undefined {
-    let saved = eventCutoff?.get(event);
+    const saved = eventCutoff?.get(event);
     if (saved !== undefined) {
       eventCutoff!.delete(event);
+      return saved;
     }
-    for (let i = 0; i < pendingEvents.length; i++) {
-      if (pendingEvents[i] === event) {
-        if (saved === undefined) {
-          saved = pendingSeqs[i];
-        }
-        pendingEvents[i] = undefined;
+    for (let i = activeEvents.length - 1; i >= 0; i--) {
+      if (activeEvents[i] === event) {
+        const seq = activeSeqs[i]!;
+        activeEvents.splice(i, 1);
+        activeSeqs.splice(i, 1);
+        return seq;
       }
     }
-    return saved;
+    return undefined;
   }
 
   function currentHover(intent: number | undefined, sample: number | undefined): boolean {
@@ -549,7 +590,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     const receive = pointer.guardMotion(handle, remember, onRemember);
     return (event) => {
-      if (press === null || contacts[0]?.id !== event.pointerId) {
+      if (press === null) {
+        return receive(event);
+      }
+      const prior = cancelHover?.get(event);
+      let id: number;
+      try {
+        id = prior ? prior.id : event.pointerId;
+      } catch (error) {
+        press = null;
+        const current = contacts[0];
+        if (current?.action && pointer.gestureToken) {
+          try {
+            pointer.interrupt();
+          } catch {
+            // Preserve the original failure from reading event.pointerId.
+          }
+        }
+        throw error;
+      }
+      if (contacts[0]?.id !== id) {
         return receive(event);
       }
       const previous = checkingTravel;
@@ -593,24 +653,48 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (cutoff !== undefined && contact.seq > cutoff) {
         return;
       }
-      if (event.pointerId !== contact.id) {
-        return;
+      const releaseRecord = releases?.get(event);
+      const priorId = releaseRecord?.id ?? cancelHover?.get(event)?.id;
+      const owner = pointer?.gestureToken;
+      try {
+        const id = priorId !== undefined ? priorId : event.pointerId;
+        if (id !== contact.id) {
+          return;
+        }
+        verifyPending(contact, event);
+      } catch (error) {
+        if (releaseRecord && releaseRecord.contact === contact) {
+          releaseRecord.admission = undefined;
+        }
+        const liveIndex = contacts.indexOf(contact);
+        try {
+          if (liveIndex >= 0) {
+            runBoth(
+              () => end(liveIndex),
+              () => {
+                if (!disposed && contact.action && owner && owner === pointer?.gestureToken) {
+                  pointer.interrupt();
+                }
+              },
+            );
+          } else if (!disposed && contact.action && owner && owner === pointer?.gestureToken) {
+            pointer.interrupt();
+          }
+        } catch {
+          // Preserve the original failure from pending capture verification.
+        }
+        throw error;
       }
-      verifyPending(contact, event);
     }
     const guardedVerify = guardMotion(
       verify,
       (event) => {
-        const cutoff = peekEventCutoff(event);
-        if (cutoff !== undefined && contact.seq > cutoff) {
-          return 'skip';
-        }
         const prior = cancelHover?.get(event);
         if (!prior) {
           return 'remember';
         }
         return prior.contact &&
-          prior.contact === contacts[contactIndex(event.pointerId)] &&
+          prior.contact === contacts[contactIndex(prior.id)] &&
           prior.contact.lastMove === event &&
           prior.hoverRevision === pointer?.hoverRevision
           ? 'remember'
@@ -872,11 +956,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function reportHover(event: PointerEvent, held = false, keepHover = false): void {
+  function reportHover(
+    event: PointerEvent,
+    held = false,
+    keepHover = false,
+    expectedIntent?: number,
+    expectedSample?: number,
+  ): void {
     if (
       !disposed &&
       (held || (contacts.length === 0 && event.buttons === 0)) &&
-      event.pointerType !== 'touch'
+      event.pointerType !== 'touch' &&
+      (expectedSample === undefined ||
+        (pointer?.hoverSample === expectedSample &&
+          (keepHover || expectedIntent === undefined || pointer?.hoverRevision === expectedIntent)))
     ) {
       pointer?.hover(event, held, keepHover);
     }
@@ -924,6 +1017,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       armedMove = undefined;
       return;
     }
+    if (armedMove !== undefined || armedLastMove !== undefined) {
+      armedSeq++;
+    }
     armedLastMove = undefined;
     if (armedMove !== undefined) {
       armedMove = undefined;
@@ -939,7 +1035,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const cutoff = takeEventCutoff(event);
     const intent = prior ? prior.hoverRevision : pointer?.hoverRevision;
     const preSample = prior ? prior.hoverSample : pointer?.hoverSample;
-    const id = prior?.id !== undefined ? prior.id : event.pointerId;
+    const id = prior ? prior.id : event.pointerId;
     interruptStart(id);
     let index = contactIndex(id);
     const sample = index < 0 ? preSample : pointer?.hoverSample;
@@ -954,7 +1050,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             if (event.defaultPrevented) {
               pointer?.clearHover();
             } else {
-              reportHover(event);
+              reportHover(event, false, false, armedPrior.hoverRevision, armedPrior.hoverSample);
             }
           } else if (
             event.defaultPrevented &&
@@ -973,7 +1069,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           if (event.defaultPrevented) {
             pointer?.clearHover();
           } else {
-            reportHover(event);
+            reportHover(event, false, false, intent, sample);
           }
         } else if (event.defaultPrevented && pointer && pointer.hoverSample === sample) {
           pointer.rejectMotion();
@@ -988,9 +1084,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         armedPrior.hoverSample === pointer?.hoverSample &&
         armedPrior.hoverRevision !== pointer?.hoverRevision
       ) {
-        reportHover(event, false, true);
+        reportHover(event, false, true, undefined, armedPrior.hoverSample);
       } else if (currentHover(intent, sample)) {
-        reportHover(event);
+        reportHover(event, false, false, intent, sample);
       }
       return;
     }
@@ -1097,7 +1193,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             flushPendingMove(c);
           }
           if (!movedNested && contacts[0] === undefined && currentHover(intent, sample)) {
-            reportHover(event, true);
+            reportHover(event, true, false, intent, sample);
           }
           return;
         }
@@ -1131,7 +1227,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
       }
       if (!dragging && currentHover(intent, sample)) {
-        reportHover(event, true);
+        reportHover(event, true, false, intent, sample);
       }
       return;
     }
@@ -1222,7 +1318,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (blocked || event.defaultPrevented) {
         pointer?.clearHover();
       } else {
-        reportHover(event);
+        reportHover(event, false, false, intent, sample);
       }
     }
   }
@@ -1243,48 +1339,22 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     const intent = captured ? captured.hoverRevision : pointer?.hoverRevision;
     let sample = captured ? captured.hoverSample : pointer?.hoverSample;
-    let id: number;
-    if (captured?.id !== undefined) {
-      id = captured.id;
-    } else {
-      try {
-        id = event.pointerId;
-      } catch (error) {
-        const orphan = captured?.contact;
-        if (orphan) {
-          const orphanOwner = pointer?.gestureToken;
-          const orphanIndex = contacts.indexOf(orphan);
-          try {
-            if (orphanIndex >= 0) {
-              runBoth(
-                () => end(orphanIndex),
-                () => {
-                  if (!disposed && orphan.action && orphanOwner === pointer?.gestureToken) {
-                    pointer!.interrupt();
-                  }
-                },
-              );
-            } else if (!disposed && orphan.action && orphanOwner === pointer?.gestureToken) {
-              pointer!.interrupt();
-            }
-          } catch {
-            // Preserve the original failure from reading event.pointerId.
-          }
-        }
-        throw error;
-      }
-    }
+    const id = captured ? captured.id : event.pointerId;
     interruptStart(id);
     const index = contactIndex(id);
     if (index < 0) {
       if (captured?.hadContact) {
         settleReleaseHover(event, intent, sample, !acceptsSurfacePointer(event, view));
       } else {
-        if (contacts.length === 0 && event.pointerType !== 'touch') {
+        if (
+          currentHover(intent, sample) &&
+          contacts.length === 0 &&
+          event.pointerType !== 'touch'
+        ) {
           flushArmedMove();
         }
         if (currentHover(intent, sample)) {
-          reportHover(event);
+          reportHover(event, false, false, intent, sample);
         }
       }
       return;
@@ -1293,6 +1363,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     let unclassified = contact.pendingMove !== undefined;
     if (captured) {
       if (captured.contact !== contact) {
+        return;
+      }
+      if (contact.cancelling) {
+        const owner = pointer?.gestureToken;
+        runBoth(
+          () => end(index),
+          () => {
+            if (!disposed && contact.action && owner === pointer?.gestureToken) {
+              pointer!.interrupt();
+            }
+            settleReleaseHover(event, intent, sample, true);
+          },
+        );
         return;
       }
       if (contact.action && !captured.admission) {
@@ -1482,7 +1565,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     // A hit getter or selection callback may already have moved the
     // pointer, redirected focus, started a new edit or replaced the scene.
     if (currentHover(intent, sample) && (!pointer?.active || owner === pointer.gestureToken)) {
-      reportHover(event);
+      reportHover(event, false, false, intent, sample);
     }
   }
 
@@ -1553,7 +1636,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     ) {
       return;
     }
-    const id = prior?.id !== undefined ? prior.id : event.pointerId;
+    const id = prior ? prior.id : event.pointerId;
     interruptStart(id);
     const index = contactIndex(id);
     if (index >= 0) {
@@ -1590,8 +1673,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
         },
       );
-    } else if (prior?.hadContact && !pointer?.active && contacts[0] === undefined) {
-      if (currentHover(prior.hoverRevision, prior.hoverSample)) {
+    } else if (
+      (releasePrior ? releasePrior.hadContact : Boolean(cancelPrior)) &&
+      !pointer?.active &&
+      contacts[0] === undefined
+    ) {
+      if (currentHover(prior!.hoverRevision, prior!.hoverSample)) {
         pointer?.clearHover();
       }
     }
@@ -1611,9 +1698,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     dragging = false;
     if (contacts.length) {
       const previous = contacts.splice(0);
+      for (const contact of previous) {
+        contact.pendingCapture?.abort();
+        contact.pendingCapture = undefined;
+      }
       return () => {
+        let failed = false;
+        let primary: unknown;
         for (const contact of previous) {
-          release(contact.id, contact.pendingCapture);
+          try {
+            release(contact.id);
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              primary = error;
+            }
+          }
+        }
+        if (failed) {
+          throw primary;
         }
       };
     }
@@ -1739,7 +1842,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     if (
       !prior.contact ||
-      prior.contact !== contacts[contactIndex(event.pointerId)] ||
+      prior.contact !== contacts[contactIndex(prior.id)] ||
       prior.contact.lastMove !== event
     ) {
       return 'skip';
@@ -1753,7 +1856,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const sample = pointer?.hoverSample;
     return acceptsSurfacePointer(event, view) &&
       !event.defaultPrevented &&
-      prior.contact === contacts[contactIndex(event.pointerId)] &&
+      prior.contact === contacts[contactIndex(prior.id)] &&
       prior.contact.lastMove === event &&
       pointer?.hoverSample === sample
       ? 'position'
@@ -1874,10 +1977,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         let moveRecord:
           | {
               readonly contact: Contact | undefined;
-              readonly id: number | undefined;
+              readonly id: number;
               readonly hoverRevision: number;
               hoverSample: number;
-              hadContact: boolean;
             }
           | undefined;
         let prevLastMove: PointerEvent | undefined = activeContact?.lastMove;
@@ -1891,6 +1993,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const prevArmedToken = armedToken;
         const prevArmedMove = armedMove;
         const prevArmedLastMove = armedLastMove;
+        const prevArmedSeq = armedSeq;
         const rollbackMove = (deleteMap = true): void => {
           if (moveRecord) {
             if (deleteMap) {
@@ -1916,6 +2019,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 armedToken = prevArmedToken;
                 armedMove = prevArmedMove;
                 armedLastMove = prevArmedLastMove;
+                armedSeq = prevArmedSeq;
               }
             }
             armedRecord = undefined;
@@ -1934,7 +2038,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               id: activeContact.id,
               hoverRevision,
               hoverSample,
-              hadContact: true,
             };
             (cancelHover ??= new WeakMap()).set(event, moveRecord);
           } else if (contacts.length === 0 && !ending) {
@@ -1943,6 +2046,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               armedMove = undefined;
               armedLastMove = undefined;
             }
+            armedSeq++;
             armedMove = armedMove === undefined ? event : null;
             armedLastMove = event;
             armedRecord = {
@@ -1977,7 +2081,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               id,
               hoverRevision,
               hoverSample,
-              hadContact: true,
             });
             interruptStart(id);
             return;
@@ -1992,7 +2095,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               id,
               hoverRevision,
               hoverSample,
-              hadContact: true,
             });
             return;
           }
@@ -2043,7 +2145,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 id: contact.id,
                 hoverRevision,
                 hoverSample,
-                hadContact: true,
               });
             }
             return;
@@ -2062,7 +2163,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               id,
               hoverRevision,
               hoverSample,
-              hadContact: true,
             };
             if (!moveRecord) {
               (cancelHover ??= new WeakMap()).set(event, record);
@@ -2097,7 +2197,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             }
           } else {
             if (
-              (armedToken === token && armedLastMove !== prevArmedLastMove) ||
+              (armedToken === token && armedSeq !== prevArmedSeq) ||
               pointer.hoverSample !== hoverSample
             ) {
               (armedMoves ??= new WeakMap()).set(event, {
@@ -2112,6 +2212,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               armedMove = undefined;
               armedLastMove = undefined;
             }
+            armedSeq++;
             armedMove = armedMove === undefined ? event : null;
             armedLastMove = event;
             record = {
@@ -2206,7 +2307,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             }
             const record: {
               contact: Contact | undefined;
-              readonly id: number | undefined;
+              readonly id: number;
               admission: ReleaseSnapshot | undefined;
               hoverRevision: number;
               hoverSample: number;
@@ -2241,7 +2342,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         const interruptedProbe = probingDown && interruptProbe();
         const existing = contacts[contactIndex(id)];
-        if (interruptedProbe && (!existing || existing.seq > beforeSeq)) {
+        const preExisting = existing && existing.seq <= beforeSeq ? existing : undefined;
+        if (preExisting) {
+          (releases ??= new WeakMap()).set(event, {
+            contact: preExisting,
+            id,
+            admission: undefined,
+            hoverRevision,
+            hoverSample,
+            hadContact: true,
+          });
+        } else if (interruptedProbe) {
           (releases ??= new WeakMap()).set(event, {
             contact: undefined,
             id,
@@ -2250,146 +2361,158 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             hoverSample,
             hadContact: true,
           });
+        } else if (pointer.active) {
+          (releases ??= new WeakMap()).set(event, {
+            contact: undefined,
+            id,
+            admission: undefined,
+            hoverRevision,
+            hoverSample,
+            hadContact: false,
+          });
         }
       },
       { ...options, capture: true, passive: true },
     );
-    const captureCancel = (event: PointerEvent): void => {
-      const beforeSeq = nextContactSeq;
-      recordCutoff(event, beforeSeq);
-      const explicitCancel = event.type === 'pointercancel';
-      const activeContact = contacts.find((entry) => entry.action);
-      const initialPress = press;
-      const trackedCancel = activeContact ?? (initialPress !== null ? contacts[0] : undefined);
-      const endingContact = explicitCancel ? ending : undefined;
-      const cancelToken = pointer.gestureToken;
-      const hoverRevision = pointer.hoverRevision;
-      const hoverSample = pointer.hoverSample;
-      const wasCancelling = Boolean(trackedCancel?.cancelling);
-      if (trackedCancel) {
-        trackedCancel.cancelling = true;
-      }
-      let id: number;
-      try {
-        id = event.pointerId;
-      } catch (error) {
-        if (trackedCancel && !trackedCancel.action && !wasCancelling) {
-          trackedCancel.cancelling = false;
+    const makeCaptureCancel =
+      (explicitCancel: boolean) =>
+      (event: PointerEvent): void => {
+        const beforeSeq = nextContactSeq;
+        recordCutoff(event, beforeSeq);
+        const activeContact = contacts.find((entry) => entry.action);
+        const initialPress = press;
+        const trackedCancel = activeContact ?? (initialPress !== null ? contacts[0] : undefined);
+        const endingContact = explicitCancel ? ending : undefined;
+        const cancelToken = pointer.gestureToken;
+        const hoverRevision = pointer.hoverRevision;
+        const hoverSample = pointer.hoverSample;
+        const wasCancelling = Boolean(trackedCancel?.cancelling);
+        if (trackedCancel) {
+          trackedCancel.cancelling = true;
         }
-        if (initialPress !== null && press === initialPress) {
-          press = null;
-        }
-        interruptInFlightPress();
-        if (
-          (activeContact || endingContact?.action) &&
-          cancelToken &&
-          pointer.gestureToken === cancelToken
-        ) {
+        let id: number;
+        try {
+          id = event.pointerId;
+        } catch (error) {
+          if (trackedCancel && !trackedCancel.action && !wasCancelling) {
+            trackedCancel.cancelling = false;
+          }
+          if (initialPress !== null && press === initialPress) {
+            press = null;
+          }
           if (endingContact) {
             endingContact.cancelling = true;
           }
-          try {
-            pointer.interrupt();
-          } catch {
-            // Preserve the original failure from the cancel probe.
+          interruptInFlightPress();
+          if (
+            (activeContact || endingContact?.action) &&
+            cancelToken &&
+            pointer.gestureToken === cancelToken
+          ) {
+            try {
+              pointer.interrupt();
+            } catch {
+              // Preserve the original failure from the cancel probe.
+            }
           }
-        } else if (endingContact) {
-          endingContact.cancelling = true;
+          throw error;
         }
-        throw error;
-      }
-      if (trackedCancel && id !== trackedCancel.id && !wasCancelling) {
-        trackedCancel.cancelling = false;
-      }
-      invalidatePendingDown(id);
-      if (startingId === id) {
-        (cancelHover ??= new WeakMap()).set(event, {
-          contact: undefined,
-          id,
-          hoverRevision,
-          hoverSample,
-          hadContact: true,
-        });
-        interruptStart(id);
-        return;
-      }
-      const interruptedProbe = probingDown && interruptProbe();
-      const liveIndex = contactIndex(id);
-      const liveContact = liveIndex >= 0 ? contacts[liveIndex] : undefined;
-      const matchedEnding = !liveContact && endingContact?.id === id ? endingContact : undefined;
-      const contact = liveContact ?? matchedEnding;
-      if (!contact || contact.seq > beforeSeq) {
-        if (interruptedProbe) {
+        if (trackedCancel && id !== trackedCancel.id && !wasCancelling) {
+          trackedCancel.cancelling = false;
+        }
+        invalidatePendingDown(id);
+        if (startingId === id) {
           (cancelHover ??= new WeakMap()).set(event, {
             contact: undefined,
             id,
             hoverRevision,
             hoverSample,
-            hadContact: true,
           });
+          interruptStart(id);
+          return;
         }
-        return;
-      }
-      if (contact.action) {
-        contact.cancelling = true;
+        const interruptedProbe = probingDown && interruptProbe();
+        const liveIndex = contactIndex(id);
+        const liveContact = liveIndex >= 0 ? contacts[liveIndex] : undefined;
+        const matchedEnding = !liveContact && endingContact?.id === id ? endingContact : undefined;
+        const contact = liveContact ?? matchedEnding;
+        if (!contact || contact.seq > beforeSeq) {
+          if (interruptedProbe) {
+            (cancelHover ??= new WeakMap()).set(event, {
+              contact: undefined,
+              id,
+              hoverRevision,
+              hoverSample,
+            });
+          }
+          return;
+        }
+        if (contact.action) {
+          contact.cancelling = true;
+          (cancelHover ??= new WeakMap()).set(event, {
+            contact,
+            id,
+            hoverRevision,
+            hoverSample,
+          });
+          if (cancelToken && pointer.gestureToken === cancelToken) {
+            if (currentHover(hoverRevision, hoverSample)) {
+              const hoverToken = pointer.hoverToken;
+              pointer.clearPointer();
+              interruptAndExit(hoverToken, pointer.hoverSample);
+            } else {
+              pointer.interrupt();
+            }
+          }
+          return;
+        }
+        if (contact === matchedEnding) {
+          contact.cancelling = true;
+          return;
+        }
         (cancelHover ??= new WeakMap()).set(event, {
           contact,
           id,
           hoverRevision,
           hoverSample,
-          hadContact: true,
         });
-        if (cancelToken && pointer.gestureToken === cancelToken) {
-          if (currentHover(hoverRevision, hoverSample)) {
-            const hoverToken = pointer.hoverToken;
-            pointer.clearPointer();
-            interruptAndExit(hoverToken, pointer.hoverSample);
-          } else {
-            pointer.interrupt();
-          }
-        }
-        return;
-      }
-      if (contact === matchedEnding) {
-        contact.cancelling = true;
-        return;
-      }
-      (cancelHover ??= new WeakMap()).set(event, {
-        contact,
-        id,
-        hoverRevision,
-        hoverSample,
-        hadContact: true,
-      });
-      runBoth(
-        () => {
-          const currentIdx = contacts.indexOf(contact);
-          if (currentIdx >= 0) {
-            end(currentIdx);
-          }
-        },
-        () => {
-          if (
-            !disposed &&
-            !pointer.active &&
-            contacts[0] === undefined &&
-            currentHover(hoverRevision, hoverSample)
-          ) {
-            pointer.clearHover();
-          }
-        },
-      );
-    };
-    view.addEventListener('pointercancel', captureCancel, {
+        runBoth(
+          () => {
+            const currentIdx = contacts.indexOf(contact);
+            if (currentIdx >= 0) {
+              end(currentIdx);
+            }
+          },
+          () => {
+            if (
+              !disposed &&
+              !pointer.active &&
+              contacts[0] === undefined &&
+              currentHover(hoverRevision, hoverSample)
+            ) {
+              pointer.clearHover();
+            }
+          },
+        );
+      };
+    view.addEventListener('pointercancel', makeCaptureCancel(true), {
       ...options,
       capture: true,
       passive: true,
     });
-    view.addEventListener('lostpointercapture', captureCancel, {
+    view.addEventListener('lostpointercapture', makeCaptureCancel(false), {
       ...options,
       capture: true,
       passive: true,
     });
+    for (const type of [
+      'pointermove',
+      'pointerup',
+      'pointercancel',
+      'lostpointercapture',
+    ] as const) {
+      view.addEventListener(type, releaseCutoff, { ...options, passive: true });
+    }
     view.addEventListener(
       'pointerdown',
       (event) => {
@@ -2681,7 +2804,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return;
       }
       disposed = true;
-      pendingEvents.fill(undefined);
+      activeEvents.length = 0;
+      activeSeqs.length = 0;
       abort.abort();
       reset();
     },

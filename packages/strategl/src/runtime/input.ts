@@ -683,9 +683,13 @@ export function attachRuntimeInput(
     if (captured && motionToken !== hover.revision - generation) {
       return;
     }
-    const hoverToken = keepHover ? hover.revision - generation : ++hover.revision - generation;
+    const beforeSample = hoverSample;
     const x = event?.clientX ?? 0;
     const y = event?.clientY ?? 0;
+    if (hoverSample !== beforeSample) {
+      return;
+    }
+    const hoverToken = keepHover ? hover.revision - generation : ++hover.revision - generation;
     if (!event) {
       clearPointerLocation();
     } else if (!captured) {

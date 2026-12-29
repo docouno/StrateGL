@@ -8290,8 +8290,11 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           win.dispatchEvent(upEv, true);
           Object.defineProperty(upEv, 'defaultPrevented', {
             get() {
-              propRan = true;
-              throw new Error('up defaultPrevented throw');
+              if (!surface.captured.has(id)) {
+                propRan = true;
+                throw new Error('up defaultPrevented throw');
+              }
+              return false;
             },
           });
         } else {
@@ -8460,7 +8463,24 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           }
           globalThis.Set = OrigSet;
           dispatch('pointerup', aisleRight + 20, p1.y, id, { capture: true });
-          const weakMapSpy = vi.spyOn(WeakMap.prototype, 'set');
+          const wmDesc = Object.getOwnPropertyDescriptor(WeakMap.prototype, 'set')!;
+          const origWmSet = wmDesc.value as (
+            this: WeakMap<WeakKey, unknown>,
+            key: WeakKey,
+            value: unknown,
+          ) => WeakMap<WeakKey, unknown>;
+          let weakMapTotal = 0;
+          let weakMapNumbers = 0;
+          Object.defineProperty(WeakMap.prototype, 'set', {
+            ...wmDesc,
+            value(this: WeakMap<WeakKey, unknown>, key: WeakKey, value: unknown) {
+              weakMapTotal++;
+              if (typeof value === 'number') {
+                weakMapNumbers++;
+              }
+              return origWmSet.call(this, key, value);
+            },
+          });
           try {
             for (let i = 0; i < 20; i++) {
               const idleUp = Object.assign(new Event('pointerup', { cancelable: true }), {
@@ -8478,10 +8498,16 @@ it('interrupts active edits when capture release throws and rejects child DOM co
                 composedPath: () => [doc.hitTarget, surface],
               });
               win.dispatchEvent(idleUp, true);
+              win.dispatchEvent(idleUp, false);
             }
-            expect(weakMapSpy, 'idle-pointerup-zero-weakmap-writes').not.toHaveBeenCalled();
+            expect(weakMapTotal, 'idle-pointerup-zero-weakmap-writes').toBe(0);
+            // Subsequent pointerdown after bubble-completed off-surface pointerups must not incur
+            // deferred eventCutoff (number-valued) WeakMap writes for those finished events.
+            dispatch('pointerdown', aisleRight, p1.y, id, { capture: true });
+            expect(weakMapNumbers, 'post-idle-down-zero-deferred-cutoff-writes').toBe(0);
+            dispatch('pointerup', aisleRight, p1.y, id, { capture: true });
           } finally {
-            weakMapSpy.mockRestore();
+            Object.defineProperty(WeakMap.prototype, 'set', wmDesc);
           }
         } finally {
           globalThis.Set = OrigSet;
@@ -8491,6 +8517,340 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           (camera.centerU - beforeU) * camera.zoom,
           (camera.centerV - beforeV) * camera.zoom,
         );
+      }
+
+      // (g) Lossless event-cutoff stack across 15, 16, and 32 nested moves inside a later capture
+      //     listener on idle pointerup and idle pointermove.
+      for (const nestedCount of [15, 16, 32] as const) {
+        const id = shiftId++;
+        controller.select('n2', 'replace', 'programmatic');
+        const freeSlot = camera.project(1.5, 3.5, 0, { x: 0, y: 0 });
+        let startedLate = false;
+        const lateNestedUp = () => {
+          win.removeEventListener('pointerup', lateNestedUp);
+          startedLate = true;
+          for (let i = 0; i < nestedCount; i++) {
+            dispatch('pointermove', aisleRight, p1.y, id, { capture: true, buttons: 0 });
+          }
+          dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        };
+        win.addEventListener('pointerup', lateNestedUp, { capture: true });
+        dispatch('pointerup', freeSlot.x, freeSlot.y, id, { capture: true });
+        win.removeEventListener('pointerup', lateNestedUp);
+        expect(startedLate, `nested-cutoff-up-ran-${nestedCount}`).toBe(true);
+        expect(surface.captured.has(id), `nested-cutoff-up-captured-${nestedCount}`).toBe(true);
+        expect(showFrame(), `nested-cutoff-up-no-preview-${nestedCount}`).toBe(0);
+        runtimeInput.placement.flush();
+        expect(runtime.editor!.revision, `nested-cutoff-up-rev-${nestedCount}`).toBe(0);
+        expect(runtime.editor!.cancel(), `nested-cutoff-up-cleanup-${nestedCount}`).toBe(true);
+        controller.clearSelection('programmatic');
+      }
+
+      // (h) captureCancel must not read event.type before marking the tracked contact cancelling,
+      //     and watchPendingCapture.verify must reuse capture pointerId and revoke admission on
+      //     hasPointerCapture failure.
+      {
+        const id = shiftId++;
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+        dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+        expect(showFrame(), 'cancel-type-getter-frame').toBe(16);
+        let typeGetterRan = false;
+        const cancelEv = Object.assign(new Event('pointercancel', { cancelable: true }), {
+          pointerId: id,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: insideN1,
+          clientY: p1.y,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        Object.defineProperty(cancelEv, 'type', {
+          get() {
+            if (!typeGetterRan) {
+              typeGetterRan = true;
+              dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+            }
+            return 'pointercancel';
+          },
+        });
+        const map = (
+          win as unknown as {
+            map: Map<string, Set<{ fn: (e: Event) => void; capture: boolean }>>;
+          }
+        ).map;
+        for (const entry of [...(map.get('pointercancel') ?? [])]) {
+          if (entry.capture) {
+            entry.fn(cancelEv);
+          }
+        }
+        expect(typeGetterRan, 'cancel-type-getter-not-read').toBe(false);
+        expect(runtime.editor!.revision, 'cancel-type-getter-rev').toBe(0);
+        expect(runtimeInput.placement.active, 'cancel-type-getter-inactive').toBe(false);
+      }
+      for (const mode of ['pidReread', 'hasCaptureThrow'] as const) {
+        const id = shiftId++;
+        expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+        expect(showFrame(), `verify-pending-frame-${mode}`).toBe(16);
+        dispatch('pointerdown', insideN1, p1.y, id, { capture: true, trusted: true });
+        surface.captured.delete(id);
+        let pidReads = 0;
+        const upEv = Object.assign(new Event('pointerup', { cancelable: true }), {
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 0,
+          clientX: insideN1,
+          clientY: p1.y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        if (mode === 'pidReread') {
+          Object.defineProperty(upEv, 'pointerId', {
+            get() {
+              pidReads++;
+              if (pidReads === 2) {
+                throw new Error('verify pointerId reread');
+              }
+              return id;
+            },
+          });
+          win.dispatchEvent(upEv, true);
+          surface.dispatchEvent(upEv);
+          expect(pidReads, 'verify-pending-single-pid-read').toBe(1);
+        } else {
+          Object.assign(upEv, { pointerId: id });
+          surface.hasPointerCapture = () => {
+            Reflect.deleteProperty(surface, 'hasPointerCapture');
+            throw new Error('hasPointerCapture failure');
+          };
+          expect(() => win.dispatchEvent(upEv, true), 'verify-pending-hasCapture-throws').toThrow(
+            'hasPointerCapture failure',
+          );
+          Reflect.deleteProperty(surface, 'hasPointerCapture');
+          surface.dispatchEvent(upEv);
+        }
+        expect(runtime.editor!.revision, `verify-pending-no-swap-${mode}`).toBe(0);
+        expect(runtimeInput.placement.active, `verify-pending-inactive-${mode}`).toBe(false);
+      }
+
+      // (i) Live non-action contacts and armed idle pointerup preserve capture pointerId and
+      //     hoverRevision/hoverSample so up() neither orphans on reread nor clobbers newer hover.
+      {
+        const id = shiftId++;
+        dispatch('pointerdown', p0.x, p0.y, id, { capture: true, pointerType: 'pen' });
+        let pidReads = 0;
+        const upEv = Object.assign(new Event('pointerup', { cancelable: true }), {
+          pointerType: 'pen',
+          isPrimary: true,
+          button: 0,
+          buttons: 0,
+          clientX: p0.x,
+          clientY: p0.y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        Object.defineProperty(upEv, 'pointerId', {
+          get() {
+            pidReads++;
+            if (pidReads === 2) {
+              throw new Error('non-action up pointerId reread');
+            }
+            return id;
+          },
+        });
+        const lateSetHover = () => {
+          win.removeEventListener('pointerup', lateSetHover);
+          controller.setHover('n2', 'programmatic');
+        };
+        win.addEventListener('pointerup', lateSetHover, { capture: true });
+        win.dispatchEvent(upEv, true);
+        win.removeEventListener('pointerup', lateSetHover);
+        surface.dispatchEvent(upEv);
+        expect(pidReads, 'non-action-up-single-pid-read').toBe(1);
+        expect(surface.captured.has(id), 'non-action-up-released').toBe(false);
+        expect(controller.hoveredId, 'non-action-up-preserves-setHover').toBe('n2');
+        controller.clearSelection('programmatic');
+      }
+      {
+        const id = shiftId++;
+        const p2 = pt('n2');
+        expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        const lateMove = () => {
+          win.removeEventListener('pointerup', lateMove);
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+        };
+        win.addEventListener('pointerup', lateMove, { capture: true });
+        dispatch('pointerup', p2.x, p2.y, id, { capture: true, buttons: 0 });
+        win.removeEventListener('pointerup', lateMove);
+        expect(controller.hoveredId, 'armed-idle-up-keeps-newer-hover').toBe('n1');
+        expect(previews.at(-1)?.swap?.[1]?.nodeId, 'armed-idle-up-keeps-newer-preview').toBe('n1');
+        expect(runtime.editor!.cancel(), 'armed-idle-up-cleanup').toBe(true);
+      }
+
+      // (j) Armed supersession survives flushArmedMove() resetting armedLastMove alongside
+      //     keepHover, and re-entrant buttons getter dispatching pointerleave/pointermove does not
+      //     resurrect a stale armed preview.
+      {
+        const id = shiftId++;
+        const p2 = pt('n2');
+        expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        let nestedRan = false;
+        const m1 = Object.assign(new Event('pointermove', { cancelable: true }), {
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 0,
+          clientX: insideN1,
+          clientY: p1.y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        Object.defineProperty(m1, 'pointerId', {
+          get() {
+            if (!nestedRan) {
+              nestedRan = true;
+              const stopped = Object.assign(new Event('pointermove', { cancelable: true }), {
+                pointerId: id,
+                pointerType: 'mouse',
+                isPrimary: true,
+                button: 0,
+                buttons: 0,
+                clientX: aisleRight,
+                clientY: p1.y,
+                altKey: false,
+                ctrlKey: false,
+                metaKey: false,
+                shiftKey: false,
+                composedPath: () => [doc.hitTarget, surface],
+              });
+              win.dispatchEvent(stopped, true);
+              const setHov = () => {
+                win.removeEventListener('pointermove', setHov);
+                controller.setHover('n0', 'programmatic');
+              };
+              win.addEventListener('pointermove', setHov, { capture: true });
+              dispatch('pointermove', p2.x, p2.y, id, { capture: true, buttons: 0 });
+              win.removeEventListener('pointermove', setHov);
+            }
+            return id;
+          },
+        });
+        win.dispatchEvent(m1, true);
+        surface.dispatchEvent(m1);
+        expect(nestedRan, 'armed-seq-flush-ran').toBe(true);
+        expect(previews.at(-1)?.swap?.[1]?.nodeId, 'armed-seq-keeps-n2').toBe('n2');
+        expect(runtime.editor!.cancel(), 'armed-seq-cleanup').toBe(true);
+      }
+      for (const nestedKind of ['pointerleave', 'pointermove'] as const) {
+        const id = shiftId++;
+        const p2 = pt('n2');
+        expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        let buttonsRan = false;
+        const outerEv = Object.assign(new Event('pointermove', { cancelable: true }), {
+          pointerId: id,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          clientX: p2.x,
+          clientY: p2.y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        Object.defineProperty(outerEv, 'buttons', {
+          get() {
+            if (!buttonsRan) {
+              buttonsRan = true;
+              if (nestedKind === 'pointerleave') {
+                const leaveEv = Object.assign(new Event('pointerleave', { cancelable: true }), {
+                  pointerId: id,
+                  pointerType: 'mouse',
+                  isPrimary: true,
+                  clientX: aisleRight,
+                  clientY: p1.y,
+                });
+                surface.dispatchEvent(leaveEv);
+              } else {
+                dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+              }
+            }
+            return 0;
+          },
+        });
+        win.dispatchEvent(outerEv, true);
+        surface.dispatchEvent(outerEv);
+        expect(buttonsRan, `buttons-reenter-ran-${nestedKind}`).toBe(true);
+        if (nestedKind === 'pointerleave') {
+          expect(showFrame(), 'buttons-reenter-leave-source-only').toBe(4);
+          expect(controller.hoveredId, 'buttons-reenter-leave-hover').toBeNull();
+          expect(previews.at(-1)?.swap ?? null, 'buttons-reenter-leave-no-swap').toBeNull();
+        } else {
+          expect(showFrame(), 'buttons-reenter-move-frame').toBe(16);
+          expect(controller.hoveredId, 'buttons-reenter-move-hover').toBe('n1');
+          expect(previews.at(-1)?.swap?.[1]?.nodeId, 'buttons-reenter-move-preview').toBe('n1');
+        }
+        expect(runtime.editor!.cancel(), `buttons-reenter-cleanup-${nestedKind}`).toBe(true);
+      }
+
+      // (k) detach() synchronously aborts pendingCapture listeners before the returned release
+      //     thunk runs, and throwing releasePointerCapture on contact 1 still releases contact 2.
+      {
+        const id = shiftId++;
+        expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+        expect(showFrame(), 'detach-pending-abort-frame').toBe(16);
+        dispatch('pointerdown', insideN1, p1.y, id, { capture: true, trusted: true });
+        const deferredRelease: (() => void)[] = [];
+        runtimeInput.detach(true, deferredRelease);
+        let hasCaptureCalls = 0;
+        const origHasCapture = surface.hasPointerCapture.bind(surface);
+        surface.hasPointerCapture = (pid: number) => {
+          hasCaptureCalls++;
+          return origHasCapture(pid);
+        };
+        dispatch('pointermove', aisleRight, p1.y, id, { capture: true });
+        Reflect.deleteProperty(surface, 'hasPointerCapture');
+        expect(hasCaptureCalls, 'detach-pending-aborted-synchronously').toBe(0);
+        for (const fn of deferredRelease) {
+          fn();
+        }
+        expect(surface.captured.has(id), 'detach-pending-released').toBe(false);
+      }
+      {
+        const id1 = shiftId++;
+        const id2 = shiftId++;
+        dispatch('pointerdown', aisleRight, p1.y, id1, { capture: true, pointerType: 'touch' });
+        dispatch('pointerdown', p0.x, p0.y, id2, { capture: true, pointerType: 'touch' });
+        expect(surface.captured.has(id1), 'detach-multi-cap1').toBe(true);
+        expect(surface.captured.has(id2), 'detach-multi-cap2').toBe(true);
+        const origRelease = surface.releasePointerCapture.bind(surface);
+        surface.releasePointerCapture = (pid: number) => {
+          if (pid === id1) {
+            throw new Error('release contact 1 failure');
+          }
+          origRelease(pid);
+        };
+        const deferredRelease: (() => void)[] = [];
+        runtimeInput.detach(true, deferredRelease);
+        expect(() => {
+          for (const fn of deferredRelease) {
+            fn();
+          }
+        }, 'detach-multi-rethrows-first').toThrow('release contact 1 failure');
+        Reflect.deleteProperty(surface, 'releasePointerCapture');
+        expect(surface.captured.has(id2), 'detach-multi-released-contact2').toBe(false);
+        surface.captured.delete(id1);
       }
 
       // Surface shift inside event.pointerId getter during pointermove (final or coalesced)
@@ -9795,6 +10155,51 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           expect(lostFired, 'commit-control-lost-fired').toBe(true);
         }
         expect(runtime.editor!.revision, `commit-control-swapped-${control}`).toBe(revBefore + 1);
+      }
+
+      // (b) Replacement contact created inside an outer departing pointermove's pointerId getter
+      //     must remain unpoisoned and still commit its own swap on release.
+      {
+        const revBefore = runtime.editor!.revision;
+        const id1 = replaceId++;
+        const id2 = replaceId++;
+        const n0Cur = pt('n0');
+        const n1Cur = pt('n1');
+        dispatch('pointerdown', n0Cur.x, n0Cur.y, id1, { capture: true });
+        dispatch('pointermove', n1Cur.x, n1Cur.y, id1, { capture: true });
+        expect(showFrame(), 'rollback-reserved-commit-frame1').toBe(16);
+        let replaced = false;
+        const moveEv = Object.assign(new Event('pointermove', { cancelable: true }), {
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 1,
+          clientX: (n0Cur.x + n1Cur.x) / 2,
+          clientY: n1Cur.y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          composedPath: () => [doc.hitTarget, surface],
+        });
+        Object.defineProperty(moveEv, 'pointerId', {
+          get() {
+            if (!replaced) {
+              replaced = true;
+              dispatch('pointermove', n1Cur.x, n1Cur.y, id1, { capture: true });
+              expect(runtime.editor!.cancel()).toBe(true);
+              expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+              dispatch('pointerdown', n1Cur.x, n1Cur.y, id2, { capture: true });
+            }
+            return id2;
+          },
+        });
+        win.dispatchEvent(moveEv, true);
+        surface.dispatchEvent(moveEv);
+        expect(replaced, 'rollback-reserved-commit-ran').toBe(true);
+        expect(showFrame(), 'rollback-reserved-commit-frame2').toBe(16);
+        dispatch('pointerup', n1Cur.x, n1Cur.y, id2, { capture: true });
+        expect(runtime.editor!.revision, 'rollback-reserved-commit-swapped').toBe(revBefore + 1);
       }
     }
   } finally {
