@@ -1514,6 +1514,40 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         return admission;
       },
+      checkRelease(x, y, rect, owned) {
+        if (!current(s) || s.phase === 'released' || (!s.choice && !activeSwap(s))) {
+          return;
+        }
+        if (!owned) {
+          if (s.choice) {
+            finish(s, 'cancelled');
+          } else {
+            revokeSwap(s);
+          }
+          return;
+        }
+        const step = s.step;
+        const stillStep = () => currentStep(s, step);
+        const previousResolving = resolving;
+        resolving = s;
+        let out: 'cancel' | 'revoke' | 'revokeMoved' | null;
+        try {
+          out = departed(s, undefined, x, y, true, stillStep, rect);
+        } catch (error) {
+          fail(s, error);
+          return;
+        } finally {
+          resolving = previousResolving;
+        }
+        if (!stillStep()) {
+          return;
+        }
+        if (out === 'cancel') {
+          finish(s, 'cancelled');
+        } else if (out === 'revoke' || out === 'revokeMoved') {
+          revokeSwap(s, out === 'revokeMoved');
+        }
+      },
       release(x, y, dragging, admission, hoverMode = 'remember', unclassified = false) {
         if (gesture !== s || s.phase === 'released') {
           return undefined;
@@ -1536,6 +1570,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return;
         }
         if (s.phase === 'pressed' && !dragging) {
+          if (hoverMode === 'position') {
+            input.remember(x, y, undefined, true);
+          }
           detach();
           return undefined;
         }

@@ -162,6 +162,29 @@ export function attachRuntimeInput(
     return accepted;
   }
 
+  function ownsPoint(clientX: number, clientY: number, rect: DOMRectReadOnly): boolean {
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      clientX < rect.left ||
+      clientX >= rect.right ||
+      clientY < rect.top ||
+      clientY >= rect.bottom
+    ) {
+      return false;
+    }
+    const localX = ((clientX - rect.left) * camera.widthCss) / rect.width;
+    const localY = ((clientY - rect.top) * camera.heightCss) / rect.height;
+    return (
+      localX >= 0 &&
+      localY >= 0 &&
+      localX < camera.widthCss &&
+      localY < camera.heightCss &&
+      !options.previews.contains(localX, localY, false) &&
+      surfaceOwnsPoint(clientX, clientY)
+    );
+  }
+
   function allowsPoint(
     x: number,
     y: number,
@@ -490,9 +513,14 @@ export function attachRuntimeInput(
           break;
         }
         const { press, x, y, toggle } = tap;
+        if (press.generation !== generation) {
+          continue;
+        }
+        const rect = surface.getBoundingClientRect();
         if (
           press.generation === generation &&
-          allowsPoint(x, y, surface.getBoundingClientRect()) &&
+          ((x === press.x && y === press.y) || ownsPoint(press.x, press.y, rect)) &&
+          allowsPoint(x, y, rect) &&
           press.generation === generation
         ) {
           const { x: localX, y: localY } = local;
@@ -823,41 +851,35 @@ export function attachRuntimeInput(
       }
     },
     checkTap,
+    ownsPoint,
     ownsTap(press, x, y, rect) {
-      const ownsPoint = (clientX: number, clientY: number): boolean => {
-        if (
-          rect.width <= 0 ||
-          rect.height <= 0 ||
-          clientX < rect.left ||
-          clientX >= rect.right ||
-          clientY < rect.top ||
-          clientY >= rect.bottom
-        ) {
-          return false;
-        }
-        const localX = ((clientX - rect.left) * camera.widthCss) / rect.width;
-        const localY = ((clientY - rect.top) * camera.heightCss) / rect.height;
-        return (
-          localX >= 0 &&
-          localY >= 0 &&
-          localX < camera.widthCss &&
-          localY < camera.heightCss &&
-          !options.previews.contains(localX, localY, false) &&
-          surfaceOwnsPoint(clientX, clientY)
-        );
-      };
       return (
         press.generation === generation &&
-        ownsPoint(x, y) &&
-        ((x === press.x && y === press.y) || ownsPoint(press.x, press.y))
+        ownsPoint(x, y, rect) &&
+        ((x === press.x && y === press.y) || ownsPoint(press.x, press.y, rect))
       );
     },
     tap(press, x, y, toggle) {
       if (disposed) {
         return;
       }
-      taps.push({ press, x, y, toggle });
+      const entry: Tap = { press, x, y, toggle };
+      taps.push(entry);
       drain();
+      if (!disposed && taps.includes(entry)) {
+        const rect = surface.getBoundingClientRect();
+        if (
+          disposed ||
+          press.generation !== generation ||
+          !ownsPoint(x, y, rect) ||
+          ((x !== press.x || y !== press.y) && !ownsPoint(press.x, press.y, rect))
+        ) {
+          const idx = taps.indexOf(entry);
+          if (idx >= 0) {
+            taps.splice(idx, 1);
+          }
+        }
+      }
     },
     hover: (event, held = false, keepHover = false) =>
       updateHover(event, held, NaN, NaN, true, keepHover),
