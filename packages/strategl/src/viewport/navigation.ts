@@ -229,6 +229,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     readonly generation: number;
     readonly token: number;
     readonly hadContact: boolean;
+    tapRect?: DOMRectReadOnly | undefined;
   };
   let releases: WeakMap<PointerEvent, ReleaseRecord> | undefined;
   type CancelHoverRecord = {
@@ -809,6 +810,33 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
+  function captureReleaseTap(
+    event: PointerEvent,
+    contact: Contact,
+    record: ReleaseRecord,
+    measured?: DOMRectReadOnly,
+  ): void {
+    if (
+      press === null ||
+      contact !== contacts[0] ||
+      dragging ||
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      exceedsRadius(event.clientX, event.clientY)
+    ) {
+      return;
+    }
+    const rect = measured ?? surface.getBoundingClientRect();
+    const checked = press;
+    checkTap(event.clientX, event.clientY, rect);
+    if (press === checked && !dragging) {
+      record.tapRect = rect;
+    }
+  }
+
   function trackTravel(x: number, y: number, rect: DOMRectReadOnly): void {
     if (exceedsRadius(x, y)) {
       press = null;
@@ -1377,12 +1405,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         : null;
     const blocked =
       (!!contact.action || tapCandidate !== null) && !acceptsSurfacePointer(event, view);
+    const tapChecked =
+      captured?.tapRect !== undefined &&
+      captured.tapRect.left === rect.left &&
+      captured.tapRect.top === rect.top &&
+      captured.tapRect.width === rect.width &&
+      captured.tapRect.height === rect.height;
     const tap =
       tapCandidate !== null &&
       !blocked &&
       press === tapCandidate &&
       !dragging &&
-      pointer!.checkTap(tapCandidate, x, y, rect) &&
+      (tapChecked || pointer!.checkTap(tapCandidate, x, y, rect)) &&
       press === tapCandidate &&
       !dragging &&
       contact.pendingMoveSeq === 0
@@ -2042,13 +2076,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           contact.releasing = true;
           try {
             const initialRect = surface.getBoundingClientRect();
-            if (
-              press !== null &&
-              contact === contacts[0] &&
-              !exceedsRadius(event.clientX, event.clientY)
-            ) {
-              checkTap(event.clientX, event.clientY, initialRect);
-            }
+            captureReleaseTap(event, contact, record, initialRect);
             if (pointer.gestureToken === pre.token && contacts.includes(contact)) {
               record.admission = contact.action.captureRelease(event, pre, initialRect);
             }
@@ -2062,12 +2090,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             }
             throw error;
           }
-        } else if (
-          press !== null &&
-          contact === contacts[0] &&
-          !exceedsRadius(event.clientX, event.clientY)
-        ) {
-          checkTap(event.clientX, event.clientY, surface.getBoundingClientRect());
+        } else {
+          captureReleaseTap(event, contact, record);
         }
       },
       { ...options, capture: true, passive: true },
