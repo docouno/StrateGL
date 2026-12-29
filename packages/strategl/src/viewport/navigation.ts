@@ -1457,8 +1457,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return;
       }
     } else if (
-      dispatchedActiveEvents.has(event) ||
-      (event.eventPhase !== 0 && surface.isConnected)
+      pointer &&
+      (dispatchedActiveEvents.has(event) || (event.eventPhase !== 0 && surface.isConnected))
     ) {
       return;
     } else if (contact.releasing || contact.cancelling) {
@@ -1693,6 +1693,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           return;
         }
       } else if (
+        pointer &&
         fallbackIntent === undefined &&
         (dispatchedActiveEvents.has(event) || (event.eventPhase !== 0 && surface.isConnected))
       ) {
