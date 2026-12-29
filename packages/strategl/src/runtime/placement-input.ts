@@ -87,6 +87,7 @@ interface SurfaceInput {
   preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
+  focused(): boolean;
   abandon(pointer: number): void;
 }
 
@@ -205,6 +206,8 @@ interface Gesture {
   shown: PlacementPreview | undefined;
   evaluated?: PlacementPreview | undefined;
   revoked?: boolean;
+  revokedX?: number | undefined;
+  revokedY?: number | undefined;
 }
 
 function sameDestination(a: Destination | undefined, b: Destination): boolean {
@@ -342,6 +345,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   let moving: Gesture | undefined;
   let resolving: Gesture | undefined;
   let authorizing: Gesture | undefined;
+  let proposingSwap: Gesture | undefined;
   let pendingRelease: DeferredRelease | undefined;
   let capturedInitial:
     | { readonly admission: NonNullable<ReleaseAdmission>; readonly initial: Destination }
@@ -581,7 +585,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     // A policy can move the host or cover the pointer without changing
     // the installation. Do not ask the next policy about a stale hit.
     const previous = resolving;
+    const previousProposing = proposingSwap;
     resolving = s;
+    proposingSwap = s;
     let lost = false;
     let reason: PlacementReason | undefined;
     try {
@@ -593,6 +599,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return !lost && stillCurrent();
       });
     } finally {
+      proposingSwap = previousProposing;
       resolving = previous;
     }
     if (lost && stillCurrent()) {
@@ -935,9 +942,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const drop = {
         current(final: boolean) {
           if (!final && !intent.swap) {
-            return stillShown();
+            return stillShown() && input.focused();
           }
-          if (!stillShown() || !input.owns(s.x!, s.y!, release)) {
+          if (!stillShown() || !input.focused() || !input.owns(s.x!, s.y!, release)) {
             return false;
           }
           if (!final) {
@@ -975,7 +982,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   // pointer travel, except when an unrendered unavailable frame becomes ready
   // on the same pair.
   function stationaryPair(s: Gesture, x: number, y: number) {
-    if (s.x !== x || s.y !== y) {
+    const sameCoords =
+      (s.x === x && s.y === y) || (s.x === undefined && s.revokedX === x && s.revokedY === y);
+    if (!sameCoords) {
       return undefined;
     }
     if (s.shown?.swap || s.shown?.reason === 'denied') {
@@ -1174,6 +1183,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           s.x = x;
           s.y = y;
+          s.revokedX = s.revokedY = undefined;
           if (!samePoint) {
             s.resynced = false;
             s.exited = false;
@@ -1202,6 +1212,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     s.x = x;
     s.y = y;
+    s.revokedX = s.revokedY = undefined;
     if (!samePoint) {
       s.resynced = false;
       s.exited = false;
@@ -1420,6 +1431,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       s.x = details.clientX;
       s.y = details.clientY;
+      s.revokedX = s.revokedY = undefined;
       if (!samePoint) {
         s.resynced = false;
       }
@@ -1566,7 +1578,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     pointerType?: string,
   ): void {
     const previousMoving = moving;
-    const nested = previousMoving === s && (s.phase === 'choice' || !!s.intent?.swap);
+    const nested =
+      proposingSwap === s || (previousMoving === s && (s.phase === 'choice' || !!s.intent?.swap));
     moving = s;
     const previousResolving = resolving;
     if (includeResolving) {
@@ -1666,7 +1679,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return !!host.scene()?.placement;
     },
     get tracksMove() {
-      return !!gesture && (!!gesture.choice || !!activeSwap(gesture));
+      return !!gesture && (!!gesture.choice || !!activeSwap(gesture) || proposingSwap === gesture);
     },
     get token() {
       return gesture ? gesture.token : 0;
@@ -1825,7 +1838,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       ) {
         return;
       }
-      const nested = moving === s && (s.phase === 'choice' || !!s.intent?.swap);
+      const nested =
+        proposingSwap === s || (moving === s && (s.phase === 'choice' || !!s.intent?.swap));
       if (!nested && !s.choice && !activeSwap(s)) {
         return;
       }
@@ -1881,10 +1895,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           s.step++;
           const samePoint =
             Boolean(s.intentPair || s.exited || (s.intent?.target && !s.intent.reason)) &&
-            s.x === x &&
-            s.y === y;
+            ((s.x === x && s.y === y) ||
+              (s.x === undefined && s.revokedX === x && s.revokedY === y));
           if (!samePoint) {
             s.x = s.y = undefined;
+            s.revokedX = s.revokedY = undefined;
           }
           s.exited = samePoint;
           s.resynced = false;
@@ -1977,6 +1992,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!current(s)) {
         finish(s, 'cancelled');
       } else if (s.revoked && resolving !== s) {
+        s.revokedX = s.x;
+        s.revokedY = s.y;
         s.x = s.y = undefined;
         s.revoked = false;
         s.intent = Object.freeze({

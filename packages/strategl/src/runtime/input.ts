@@ -680,6 +680,7 @@ export function attachRuntimeInput(
     },
     needsHover: (hit) => needsHover(targetId(hit)),
     focus: () => navigation.focus(),
+    focused: () => navigation.focused(),
     abandon: (id) => navigation.abandon(id),
   });
 
