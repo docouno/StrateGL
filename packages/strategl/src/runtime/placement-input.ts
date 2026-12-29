@@ -205,6 +205,7 @@ interface Gesture {
   reported?: PlacementPreview;
   shown: PlacementPreview | undefined;
   evaluated?: PlacementPreview | undefined;
+  revoked?: boolean;
 }
 
 function sameDestination(a: Destination | undefined, b: Destination): boolean {
@@ -675,6 +676,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!current(s)) {
       return false;
     }
+    s.revoked = false;
     if (sameDestination(s.intent, next)) {
       s.intentPair = Boolean(next.swap || next.pair || (keepPair && s.intentPair));
       // Captured moves bypass normal hover handling. Different objects can
@@ -1233,8 +1235,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   }
 
   function revokeSwap(s: Gesture): void {
-    if (s.shown?.swap) {
+    if (s.shown?.swap || (s.intent?.swap && !s.revoked)) {
       s.shown = s.evaluated = undefined;
+      s.revoked = true;
       preview.revision++;
       host.invalidate();
     }
@@ -1922,33 +1925,43 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         current(s) &&
         participantVisible(input, s, camera, view, detail, () => current(s), true)
       ) {
-        const intent = s.intent;
-        if (
-          !intent?.target ||
-          intent.reason ||
-          (openSlot(s, intent.target, view) &&
-            (intent.swap
-              ? pairVisible(
-                  s,
-                  intent.swap,
-                  () => current(s) && s.intent === intent,
-                  view,
-                  detail,
-                  true,
-                )
-              : targetVisible(s, intent.target, () => current(s) && s.intent === intent, true)))
-        ) {
+        if (s.revoked) {
           prepared = s;
-          preparedIntent = intent;
-          const to =
-            intent?.target && (!intent.reason || openSlot(s, intent.target, view))
-              ? s.model.world(intent.target)
-              : undefined;
-          if (intent && markerCost(!!to, !!intent.reason, !!intent.swap) <= budget) {
+          if (markerCost(false, true, false) <= budget) {
             overlay ??= createPlacementOverlay();
-            const hint = overlay(renderer, camera, s.origin, to, !!intent.reason, !!intent.swap);
+            const hint = overlay(renderer, camera, s.origin, undefined, true, false);
             drewHint = !!hint;
             return hint;
+          }
+        } else {
+          const intent = s.intent;
+          if (
+            !intent?.target ||
+            intent.reason ||
+            (openSlot(s, intent.target, view) &&
+              (intent.swap
+                ? pairVisible(
+                    s,
+                    intent.swap,
+                    () => current(s) && s.intent === intent,
+                    view,
+                    detail,
+                    true,
+                  )
+                : targetVisible(s, intent.target, () => current(s) && s.intent === intent, true)))
+          ) {
+            prepared = s;
+            preparedIntent = intent;
+            const to =
+              intent?.target && (!intent.reason || openSlot(s, intent.target, view))
+                ? s.model.world(intent.target)
+                : undefined;
+            if (intent && markerCost(!!to, !!intent.reason, !!intent.swap) <= budget) {
+              overlay ??= createPlacementOverlay();
+              const hint = overlay(renderer, camera, s.origin, to, !!intent.reason, !!intent.swap);
+              drewHint = !!hint;
+              return hint;
+            }
           }
         }
       }
@@ -1978,6 +1991,21 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       if (!current(s)) {
         finish(s, 'cancelled');
+      } else if (s.revoked && resolving !== s) {
+        s.x = s.y = undefined;
+        s.revoked = false;
+        s.intent = Object.freeze({
+          nodeId: s.nodeId,
+          from: s.from,
+          target: null,
+          swap: null,
+          reason: 'outside',
+        });
+        s.intentPair = false;
+        s.evaluated = s.intent;
+        s.shown = covers(s.intent, available) ? s.intent : undefined;
+        preview.revision++;
+        report(s);
       } else if (s.evaluated === s.intent && s.intent && resolving !== s) {
         // A later detail cut or a control can hide the stationary target
         // without pointer travel. Losing a valid target ends this attempt,

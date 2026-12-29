@@ -108,6 +108,7 @@ export function attachRuntimeInput(
   const { hover } = native;
   let proposed: string | null | undefined;
   let hoverSample = 0;
+  let motionSeq = 0;
   let settledHoverSample = 0;
   let preparedHoverRevision = -1;
   let preparedHoverSample = -1;
@@ -350,12 +351,14 @@ export function attachRuntimeInput(
       ) {
         proposed = controller.hoveredId;
       }
+      motionSeq++;
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
       return hoverSample;
     }
     hoverSample++;
+    motionSeq++;
     pointerKnown = true;
     pointerX = x;
     pointerY = y;
@@ -532,6 +535,7 @@ export function attachRuntimeInput(
 
   function clearPointerLocation(): void {
     hoverSample++;
+    motionSeq++;
     pointerKnown = false;
     const index = getControllerTargetIndex(controller);
     if (index?.view === null && !isResident(index.snapshot)) {
@@ -683,11 +687,22 @@ export function attachRuntimeInput(
     if (captured && motionToken !== hover.revision - generation) {
       return;
     }
+    const beforeGeneration = generation;
+    const beforeRevision = hover.revision;
     const beforeSample = hoverSample;
+    const beforeMotion = motionSeq;
     const x = event?.clientX ?? 0;
     const y = event?.clientY ?? 0;
-    if (hoverSample !== beforeSample) {
+    if (
+      disposed ||
+      generation !== beforeGeneration ||
+      hoverSample !== beforeSample ||
+      motionSeq !== beforeMotion
+    ) {
       return;
+    }
+    if (!keepHover && hover.revision !== beforeRevision) {
+      keepHover = true;
     }
     const hoverToken = keepHover ? hover.revision - generation : ++hover.revision - generation;
     if (!event) {
@@ -696,6 +711,7 @@ export function attachRuntimeInput(
       remember(x, y, undefined, keepHover);
     }
     const sample = hoverSample;
+    const afterMotion = motionSeq;
     // The host can set its own highlight while we read the event or the
     // view. Only a newer pointer sample or gesture supersedes the trip.
     const gesture = event
@@ -708,12 +724,22 @@ export function attachRuntimeInput(
     const samples =
       gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
     const accepted = event && acceptsHover(event, sample);
-    if (!isCurrentPointer(sample) || !options.view() || !isCurrentPointer(sample)) {
+    if (
+      disposed ||
+      generation !== beforeGeneration ||
+      !isCurrentPointer(sample) ||
+      motionSeq !== afterMotion ||
+      !options.view() ||
+      disposed ||
+      generation !== beforeGeneration ||
+      !isCurrentPointer(sample) ||
+      motionSeq !== afterMotion
+    ) {
       return;
     }
     const active = gesture !== 0 && gesture === placement.token;
     if (!accepted) {
-      if (keepHover) {
+      if (keepHover || !isCurrentHoverIntent(hoverToken, sample)) {
         if (active) {
           placement.hover(event ? x : leaveX, event ? y : leaveY, false);
         }
@@ -732,7 +758,8 @@ export function attachRuntimeInput(
         options.canResolve() &&
         !disposed &&
         afterView === hover.revision &&
-        sample === hoverSample
+        sample === hoverSample &&
+        afterMotion === motionSeq
       ) {
         publishHover(sampled, sample);
       }
@@ -750,6 +777,9 @@ export function attachRuntimeInput(
     },
     get hoverSample() {
       return hoverSample;
+    },
+    get motionSeq() {
+      return motionSeq;
     },
     keys,
     canNavigate: () => options.view() !== null,
@@ -1002,6 +1032,7 @@ export function attachRuntimeInput(
       previewSample = -1;
       if (clearPointer) {
         hoverSample++;
+        motionSeq++;
         pointerKnown = false;
         settledHoverSample = hoverSample;
         hover.pending = false;
