@@ -206,6 +206,7 @@ interface Gesture {
   shown: PlacementPreview | undefined;
   evaluated?: PlacementPreview | undefined;
   revoked?: boolean;
+  releaseFailed?: PlacementReason;
   revokedX?: number | undefined;
   revokedY?: number | undefined;
 }
@@ -914,7 +915,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return current(s) ? null : 'cancelled';
   }
 
-  function accept(s: Gesture, fresh?: SurfaceSample | null): void {
+  function accept(s: Gesture, fresh?: SurfaceSample | null, eventActive?: () => boolean): void {
     const intent = s.intent!;
     const target = intent.target;
     if (s.phase !== 'released' || !target) {
@@ -941,6 +942,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       const drop = {
         current(final: boolean) {
+          if (eventActive && !eventActive()) {
+            return false;
+          }
           if (!final && !intent.swap) {
             return stillShown() && input.focused();
           }
@@ -960,7 +964,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 host.directDetail(),
                 stillShown,
               ) && targetVisible(s, target, stillShown);
-          return visible && host.previewsReady() && stillShown();
+          return visible && host.previewsReady() && stillShown() && (!eventActive || eventActive());
         },
         accepted: () => detach(),
       };
@@ -1020,6 +1024,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     admission: ReleaseAdmission,
     unclassified: boolean,
     initial?: Destination,
+    eventActive?: () => boolean,
   ): void {
     const before = s.intent;
     let sampled: ReturnType<typeof travel>;
@@ -1031,8 +1036,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!sampled || !currentStep(s, sampled.step)) {
       return;
     }
+    if (eventActive && !eventActive()) {
+      finish(s, 'cancelled');
+      return;
+    }
     if (s.intent!.reason) {
       finish(s, covers(s.intent!, available) ? s.intent!.reason : 'unavailable');
+      return;
+    }
+    if (s.releaseFailed) {
+      finish(s, s.releaseFailed);
       return;
     }
     if (
@@ -1047,7 +1060,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return;
     }
     s.phase = 'released';
-    accept(s, !sampled.notified ? sampled.over : undefined);
+    accept(s, !sampled.notified ? sampled.over : undefined, eventActive);
   }
 
   function travel(
@@ -1514,41 +1527,74 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         return admission;
       },
-      checkRelease(x, y, rect, owned) {
-        if (!current(s) || s.phase === 'released' || (!s.choice && !activeSwap(s))) {
-          return;
-        }
-        if (!owned) {
-          if (s.choice) {
-            finish(s, 'cancelled');
-          } else {
-            revokeSwap(s);
-          }
+      checkRelease(x, y, rect) {
+        if (!current(s) || s.phase === 'released') {
           return;
         }
         const step = s.step;
         const stillStep = () => currentStep(s, step);
         const previousResolving = resolving;
         resolving = s;
-        let out: 'cancel' | 'revoke' | 'revokeMoved' | null;
         try {
-          out = departed(s, undefined, x, y, true, stillStep, rect);
+          if (s.choice || activeSwap(s)) {
+            const out = departed(s, undefined, x, y, true, stillStep, rect);
+            if (!stillStep()) {
+              return;
+            }
+            if (out === 'cancel') {
+              finish(s, 'cancelled');
+            } else if (out === 'revoke' || out === 'revokeMoved') {
+              revokeSwap(s, out === 'revokeMoved');
+            }
+            return;
+          }
+          if (s.phase === 'drag' || s.phase === 'pressed') {
+            const hit = locate(s, sample(s, x, y, rect), stillStep);
+            if (!stillStep()) {
+              return;
+            }
+            const sourceHidden =
+              !hit.reason &&
+              !hit.swap &&
+              !participantVisible(
+                input,
+                s,
+                s.camera,
+                host.regions(),
+                host.directDetail(),
+                stillStep,
+                false,
+                s.nodeId,
+                s.pressPoint,
+                rect,
+              );
+            const stationary = stationaryPair(s, x, y);
+            if (hit.reason) {
+              s.releaseFailed = hit.reason;
+            } else if (hit.swap || sourceHidden) {
+              s.releaseFailed = 'unavailable';
+            } else if (
+              (capturedInitial && !sameDestination(capturedInitial.initial, hit)) ||
+              (stationary && !matches(stationary, hit))
+            ) {
+              s.releaseFailed = 'cancelled';
+            }
+          }
         } catch (error) {
           fail(s, error);
-          return;
         } finally {
           resolving = previousResolving;
         }
-        if (!stillStep()) {
-          return;
-        }
-        if (out === 'cancel') {
-          finish(s, 'cancelled');
-        } else if (out === 'revoke' || out === 'revokeMoved') {
-          revokeSwap(s, out === 'revokeMoved');
-        }
       },
-      release(x, y, dragging, admission, hoverMode = 'remember', unclassified = false) {
+      release(
+        x,
+        y,
+        dragging,
+        admission,
+        hoverMode = 'remember',
+        unclassified = false,
+        eventActive,
+      ) {
         if (gesture !== s || s.phase === 'released') {
           return undefined;
         }
@@ -1570,11 +1616,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return;
         }
         if (s.phase === 'pressed' && !dragging) {
-          if (hoverMode === 'position') {
-            input.remember(x, y, undefined, true);
-          }
+          const remembered =
+            hoverMode !== 'skip' ? input.remember(x, y, undefined, true) : undefined;
           detach();
-          return undefined;
+          return hoverMode === 'remember' ? remembered : undefined;
         }
         s.moved = true;
         let remembered: number | undefined;
@@ -1602,11 +1647,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 return remembered;
               }
             }
+            if (eventActive && !eventActive()) {
+              finish(s, 'cancelled');
+              return remembered;
+            }
             pendingRelease = { gesture: s, x, y, dragging, admission, unclassified, initial };
           }
           return remembered;
         }
-        finishRelease(s, x, y, dragging, admission, unclassified, initial);
+        finishRelease(s, x, y, dragging, admission, unclassified, initial, eventActive);
         return remembered;
       },
     };

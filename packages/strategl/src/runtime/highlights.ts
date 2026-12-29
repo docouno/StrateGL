@@ -1019,27 +1019,47 @@ export function createHighlights(
   // Distinct wrapper IDs may all be selected. Draw their coincident
   // perimeter once, retaining focus dashes and hidden selection state.
   const wrappers = new Map<string, HighlightTarget>();
+  const groups = new Set<readonly string[]>();
   function coalesce(
     changes: readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget>,
   ): readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget> {
     if (!docked?.size) {
       return changes;
     }
-    const groups = new Set<readonly string[]>();
-    const result: (HighlightTarget | string)[] = [];
+    groups.clear();
+    let result: (HighlightTarget | string)[] | undefined;
+    let prefix = 0;
     for (const change of isHighlightMap(changes) ? changes.values() : changes) {
       const id = typeof change === 'string' ? change : change.id;
       const group = docked.get(id);
       if (group) {
+        if (!result) {
+          result = [];
+          if (prefix > 0) {
+            let copied = 0;
+            for (const prior of isHighlightMap(changes) ? changes.values() : changes) {
+              if (copied >= prefix) {
+                break;
+              }
+              result.push(prior);
+              copied++;
+            }
+          }
+        }
         groups.add(group);
         if (typeof change === 'string') {
           wrappers.delete(id);
         } else {
           wrappers.set(id, change);
         }
-      } else {
+      } else if (result) {
         result.push(change);
+      } else {
+        prefix++;
       }
+    }
+    if (!result) {
+      return changes;
     }
     for (const group of groups) {
       let chosen: HighlightTarget | undefined;
@@ -1058,6 +1078,7 @@ export function createHighlights(
         }
       }
     }
+    groups.clear();
     return result;
   }
 

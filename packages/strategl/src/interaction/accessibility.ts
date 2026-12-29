@@ -1,6 +1,11 @@
 import { check } from '../guards.js';
 import type { CameraView } from '../viewport/camera.js';
-import { acceptsSurfaceKey, type Surface, type SurfaceKeys } from '../viewport/surface-events.js';
+import {
+  acceptsSurfaceKey,
+  pathHasControl,
+  type Surface,
+  type SurfaceKeys,
+} from '../viewport/surface-events.js';
 import {
   acceptsKeyboardInput,
   awaitingFocus,
@@ -519,6 +524,7 @@ function createAccessibility(
   let placement = placementVersion(index);
   let traversal = installedTraversal(index);
   let cancelledWithEscape = false;
+  let handledEscape: WeakSet<KeyboardEvent> | undefined;
   let fallbackIndex: TargetIndex | undefined;
   let fallbackScanWork = 0;
   let refreshing = false;
@@ -547,6 +553,15 @@ function createAccessibility(
     unsubscribe = unsub;
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
     surface.addEventListener('keydown', keydown, listenerOptions);
+    if (cancelPlacement) {
+      view.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
+      let rootNode = surface.getRootNode();
+      while (rootNode instanceof view.ShadowRoot) {
+        rootNode.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
+        rootNode = rootNode.host.getRootNode();
+      }
+      doc.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
+    }
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
     // Finish attaching input before the first description. A nested scene
@@ -1122,7 +1137,58 @@ function createAccessibility(
   function resetKeyIntent(event: KeyboardEvent): void {
     if (!event.repeat) {
       pending = null;
-      cancelledWithEscape = false;
+      if (!handledEscape?.has(event)) {
+        cancelledWithEscape = false;
+      }
+    }
+  }
+
+  function acceptsEscapeTarget(event: KeyboardEvent): boolean {
+    if (event.defaultPrevented || event.isComposing || !surface.matches(':focus')) {
+      return false;
+    }
+    const path = event.composedPath();
+    if (path[0] === surface) {
+      return !pathHasControl(path, view) && (keys?.accepts(event) ?? true);
+    }
+    let node = surface.getRootNode();
+    while (node instanceof view.ShadowRoot) {
+      if (node.mode === 'closed' && path[0] === node.host) {
+        return !pathHasControl(path, view) && (keys?.accepts(event) ?? true);
+      }
+      node = node.host.getRootNode();
+    }
+    return false;
+  }
+
+  function captureEscape(raw: Event): void {
+    const event = raw as KeyboardEvent;
+    if (!cancelPlacement || handledEscape?.has(event)) {
+      return;
+    }
+    const unmodified = !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
+    if (event.key !== 'Escape' || !unmodified) {
+      if (!event.repeat && surface.matches(':focus')) {
+        cancelledWithEscape = false;
+      }
+      return;
+    }
+    const owner = getControllerTargetIndex(controller);
+    if (!acceptsEscapeTarget(event) || !acceptsKeyboardInput(controller) || owner?.view === null) {
+      return;
+    }
+    (handledEscape ??= new WeakSet()).add(event);
+    if (!event.repeat) {
+      try {
+        cancelledWithEscape = cancelPlacement();
+      } catch (error) {
+        cancelledWithEscape = true;
+        event.preventDefault();
+        throw error;
+      }
+    }
+    if (cancelledWithEscape) {
+      event.preventDefault();
     }
   }
 
@@ -1240,7 +1306,7 @@ function createAccessibility(
         break;
       case 'Escape': {
         if (unmodified && cancelPlacement) {
-          if (!repeat) {
+          if (!repeat && !handledEscape?.has(event)) {
             try {
               cancelledWithEscape = cancelPlacement();
             } catch (error) {

@@ -101,6 +101,16 @@ export function attachRuntimeInput(
   let draining = false;
   let pointerKnown = false;
   let captureMoves: WeakSet<PointerEvent> | undefined;
+  let capturedTapHits:
+    | WeakMap<
+        PointerEvent,
+        {
+          readonly generation: number;
+          readonly kind: PickResult['kind'] | null;
+          readonly id: string | null;
+        }
+      >
+    | undefined;
   let motionToken = -1;
   let pointerX = 0;
   let pointerY = 0;
@@ -441,7 +451,19 @@ export function attachRuntimeInput(
     ) {
       return null;
     }
+    const capturedTap = capturedTapHits?.get(event);
+    if (capturedTap) {
+      capturedTapHits!.delete(event);
+    }
     const target = targetId(hit);
+    if (
+      capturedTap &&
+      (capturedTap.generation !== owner ||
+        capturedTap.kind !== hit.kind ||
+        capturedTap.id !== target)
+    ) {
+      return null;
+    }
     const action = placement.press(
       event,
       details,
@@ -517,12 +539,35 @@ export function attachRuntimeInput(
           continue;
         }
         const rect = surface.getBoundingClientRect();
-        if (
-          press.generation === generation &&
-          ((x === press.x && y === press.y) || ownsPoint(press.x, press.y, rect)) &&
-          allowsPoint(x, y, rect) &&
-          press.generation === generation
-        ) {
+        if (press.generation !== generation) {
+          continue;
+        }
+        let startOk = true;
+        if (x !== press.x || y !== press.y) {
+          if (!allowsPoint(press.x, press.y, rect) || press.generation !== generation) {
+            startOk = false;
+          } else {
+            const startX = local.x;
+            const startY = local.y;
+            if (!options.canPick()) {
+              if (press.generation === generation) {
+                taps.unshift(tap);
+                break;
+              }
+              continue;
+            }
+            if (press.generation !== generation) {
+              continue;
+            }
+            const startHit = resolve('displayed', startX, startY);
+            startOk =
+              startHit !== null &&
+              press.generation === generation &&
+              startHit.kind === press.kind &&
+              !press.changed(targetId(startHit));
+          }
+        }
+        if (startOk && allowsPoint(x, y, rect) && press.generation === generation) {
           const { x: localX, y: localY } = local;
           if (!options.canPick()) {
             if (press.generation === generation) {
@@ -822,6 +867,29 @@ export function attachRuntimeInput(
     snapshotFrame: placement.snapshotFrame,
     capturePress: placement.capturePress,
     captureSource: placement.captureSource,
+    captureTap(event, rect) {
+      const owner = generation;
+      if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
+        return;
+      }
+      if (!allowsPoint(event.clientX, event.clientY, rect) || owner !== generation) {
+        (capturedTapHits ??= new WeakMap()).set(event, {
+          generation: owner,
+          kind: null,
+          id: null,
+        });
+        return;
+      }
+      const hit = resolve('displayed', local.x, local.y);
+      if (owner !== generation) {
+        return;
+      }
+      (capturedTapHits ??= new WeakMap()).set(event, {
+        generation: owner,
+        kind: hit ? hit.kind : null,
+        id: targetId(hit),
+      });
+    },
     captureMove: placement.captureMove,
     guardMotion: placement.guardMotion,
     get active() {
@@ -851,7 +919,6 @@ export function attachRuntimeInput(
       }
     },
     checkTap,
-    ownsPoint,
     ownsTap(press, x, y, rect) {
       return (
         press.generation === generation &&
