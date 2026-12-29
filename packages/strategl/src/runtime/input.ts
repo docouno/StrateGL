@@ -310,10 +310,21 @@ export function attachRuntimeInput(
     }
   }
 
-  function acceptsHover(event: PointerEvent, sample: number): boolean {
+  function acceptsHover(
+    event: PointerEvent,
+    sample: number,
+    motion = motionSeq,
+    ownerGeneration = generation,
+  ): boolean {
     // Navigation has already admitted the press and prevented native focus.
     const accepted = event.type === 'pointerdown' || acceptsSurfacePointer(event, view);
-    if (!accepted && isCurrentPointer(sample)) {
+    if (
+      !accepted &&
+      !disposed &&
+      generation === ownerGeneration &&
+      isCurrentPointer(sample) &&
+      motionSeq === motion
+    ) {
       pointerKnown = false;
     }
     return accepted;
@@ -364,9 +375,11 @@ export function attachRuntimeInput(
     pointerY = y;
     hover.pending = true;
     const sample = hoverSample;
+    const motion = motionSeq;
+    const ownerGeneration = generation;
     onSample?.(sample);
     if (event) {
-      acceptsHover(event, sample);
+      acceptsHover(event, sample, motion, ownerGeneration);
     }
     return sample;
   }
@@ -691,13 +704,17 @@ export function attachRuntimeInput(
     const beforeRevision = hover.revision;
     const beforeSample = hoverSample;
     const beforeMotion = motionSeq;
+    const beforeToken = placement.token;
+    const hadContacts = navigation.hasContacts;
     const x = event?.clientX ?? 0;
     const y = event?.clientY ?? 0;
     if (
       disposed ||
       generation !== beforeGeneration ||
       hoverSample !== beforeSample ||
-      motionSeq !== beforeMotion
+      motionSeq !== beforeMotion ||
+      placement.token !== beforeToken ||
+      (!held && !hadContacts && navigation.hasContacts)
     ) {
       return;
     }
@@ -716,24 +733,35 @@ export function attachRuntimeInput(
     // view. Only a newer pointer sample or gesture supersedes the trip.
     const gesture = event
       ? event.pointerType === 'mouse'
-        ? placement.token
+        ? beforeToken
         : 0
       : notifyPlacement
-        ? placement.token
+        ? beforeToken
         : 0;
     const samples =
       gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
-    const accepted = event && acceptsHover(event, sample);
     if (
       disposed ||
       generation !== beforeGeneration ||
       !isCurrentPointer(sample) ||
       motionSeq !== afterMotion ||
+      (!held && !hadContacts && navigation.hasContacts)
+    ) {
+      return;
+    }
+    const accepted = event && acceptsHover(event, sample, afterMotion, beforeGeneration);
+    if (
+      disposed ||
+      generation !== beforeGeneration ||
+      !isCurrentPointer(sample) ||
+      motionSeq !== afterMotion ||
+      (!held && !hadContacts && navigation.hasContacts) ||
       !options.view() ||
       disposed ||
       generation !== beforeGeneration ||
       !isCurrentPointer(sample) ||
-      motionSeq !== afterMotion
+      motionSeq !== afterMotion ||
+      (!held && !hadContacts && navigation.hasContacts)
     ) {
       return;
     }

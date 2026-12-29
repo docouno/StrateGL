@@ -676,12 +676,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!current(s)) {
       return false;
     }
+    const wasRevoked = Boolean(s.revoked);
     s.revoked = false;
     if (sameDestination(s.intent, next)) {
       s.intentPair = Boolean(next.swap || next.pair || (keepPair && s.intentPair));
-      // Captured moves bypass normal hover handling. Different objects can
-      // produce the same refusal and thus no new preview to draw.
-      if (over !== undefined && s.phase !== 'armed' && input.needsHover(over?.hit ?? null)) {
+      if (wasRevoked) {
+        preview.revision++;
+        host.invalidate();
+      } else if (over !== undefined && s.phase !== 'armed' && input.needsHover(over?.hit ?? null)) {
+        // Captured moves bypass normal hover handling. Different objects can
+        // produce the same refusal and thus no new preview to draw.
         host.invalidate();
       }
       return current(s) ? report(s) : false;
@@ -1234,6 +1238,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return probe(s, samples, x, y) ? travel(s, x, y, dragging) : undefined;
   }
 
+  function activeSwap(s: Gesture): PlacementPreview | undefined {
+    return s.shown?.swap ? s.shown : !s.revoked && s.intent?.swap ? s.intent : undefined;
+  }
+
   function revokeSwap(s: Gesture): void {
     if (s.shown?.swap || (s.intent?.swap && !s.revoked)) {
       s.shown = s.evaluated = undefined;
@@ -1252,7 +1260,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     stillStep: () => boolean,
     measured?: DOMRectReadOnly,
   ): 'cancel' | 'revoke' | null {
-    if (!s.choice && !s.shown?.swap) {
+    if (!s.choice && !activeSwap(s)) {
       return null;
     }
     const checkPoint = (cx: number, cy: number): 'cancel' | 'revoke' | null => {
@@ -1263,7 +1271,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (s.choice && !matches(s.choice, hit)) {
         return 'cancel';
       }
-      if (s.shown?.swap && !sameDestination(s.shown, hit)) {
+      const swap = activeSwap(s);
+      if (swap && !sameDestination(swap, hit)) {
         return 'revoke';
       }
       return null;
@@ -1279,7 +1288,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
       }
     }
-    return includeFinal && (s.choice || s.shown?.swap) ? checkPoint(x, y) : null;
+    return includeFinal && (s.choice || activeSwap(s)) ? checkPoint(x, y) : null;
   }
 
   function probe(
@@ -1581,10 +1590,19 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         if (mode !== 'skip') {
           s.moved = true;
-          if (mode === 'position') {
-            input.remember(event.clientX, event.clientY, undefined, true);
-          } else {
-            input.remember(event.clientX, event.clientY, event, false, onRemember);
+          const x = event.clientX;
+          const y = event.clientY;
+          if (!currentStep(s, step)) {
+            return;
+          }
+          const finalMode = remember ? remember(event) : mode;
+          if (!currentStep(s, step)) {
+            return;
+          }
+          if (finalMode === 'position') {
+            input.remember(x, y, undefined, true);
+          } else if (finalMode === 'remember') {
+            input.remember(x, y, event, false, onRemember);
           }
           if (!currentStep(s, step)) {
             return;
@@ -1656,7 +1674,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return !!host.scene()?.placement;
     },
     get tracksMove() {
-      return !!gesture && (!!gesture.choice || !!gesture.shown?.swap);
+      return !!gesture && (!!gesture.choice || !!activeSwap(gesture));
     },
     get token() {
       return gesture ? gesture.token : 0;
@@ -1675,7 +1693,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         !s ||
         !current(s) ||
         s.phase === 'released' ||
-        (!s.choice && !s.shown?.swap) ||
+        (!s.choice && !activeSwap(s)) ||
         moving === s
       ) {
         return undefined;
@@ -1841,7 +1859,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return;
       }
       const nested = moving === s && (s.phase === 'choice' || !!s.intent?.swap);
-      if (!nested && !s.choice && !s.shown?.swap) {
+      if (!nested && !s.choice && !activeSwap(s)) {
         return;
       }
       runMotion(
@@ -2001,7 +2019,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           swap: null,
           reason: 'outside',
         });
-        s.intentPair = false;
+        s.intentPair = true;
         s.evaluated = s.intent;
         s.shown = covers(s.intent, available) ? s.intent : undefined;
         preview.revision++;
