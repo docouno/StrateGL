@@ -977,14 +977,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
   }
 
+  function sameCoords(s: Gesture, x: number, y: number): boolean {
+    return (s.x === x && s.y === y) || (s.x === undefined && s.revokedX === x && s.revokedY === y);
+  }
+
   // A new hit at the same pointer position can come from the host moving
   // its surface. Never replace a displayed destination or refused pair without
   // pointer travel, except when an unrendered unavailable frame becomes ready
   // on the same pair.
   function stationaryPair(s: Gesture, x: number, y: number) {
-    const sameCoords =
-      (s.x === x && s.y === y) || (s.x === undefined && s.revokedX === x && s.revokedY === y);
-    if (!sameCoords) {
+    if (!sameCoords(s, x, y)) {
       return undefined;
     }
     if (s.shown?.swap || s.shown?.reason === 'denied') {
@@ -1134,7 +1136,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (!stillStep()) {
           return;
         }
-        samePoint = s.x === x && s.y === y;
+        samePoint = sameCoords(s, x, y);
         const stationary = stationaryPair(s, x, y);
         const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
         over = sample(s, x, y);
@@ -1252,7 +1254,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return s.shown?.swap ? s.shown : !s.revoked && s.intent?.swap ? s.intent : undefined;
   }
 
-  function revokeSwap(s: Gesture): void {
+  function revokeSwap(s: Gesture, moved = false): void {
+    if (moved) {
+      s.x = s.y = undefined;
+      s.revokedX = s.revokedY = undefined;
+    }
     if (s.shown?.swap || (s.intent?.swap && !s.revoked)) {
       s.shown = s.evaluated = undefined;
       s.revoked = true;
@@ -1269,12 +1275,19 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     includeFinal: boolean,
     stillStep: () => boolean,
     measured?: DOMRectReadOnly,
-  ): 'cancel' | 'revoke' | null {
+  ): 'cancel' | 'revoke' | 'revokeMoved' | null {
     if (!s.choice && !activeSwap(s)) {
       return null;
     }
-    const checkPoint = (cx: number, cy: number): 'cancel' | 'revoke' | null => {
-      const hit = locate(s, sample(s, cx, cy, measured), stillStep);
+    let rect = measured;
+    const checkPoint = (cx: number, cy: number): 'cancel' | 'revoke' | 'revokeMoved' | null => {
+      if (rect === undefined) {
+        rect = input.rect();
+        if (!stillStep()) {
+          return null;
+        }
+      }
+      const hit = locate(s, sample(s, cx, cy, rect), stillStep);
       if (!stillStep()) {
         return null;
       }
@@ -1283,7 +1296,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       const swap = activeSwap(s);
       if (swap && !sameDestination(swap, hit)) {
-        return 'revoke';
+        return s.x !== cx || s.y !== cy ? 'revokeMoved' : 'revoke';
       }
       return null;
     };
@@ -1312,11 +1325,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const step = s.step;
     const stillStep = () => currentStep(s, step);
-    const initialRect = input.rect();
-    if (!stillStep()) {
-      return false;
-    }
-    const out = departed(s, samples, x, y, false, stillStep, initialRect);
+    const out = departed(s, samples, x, y, false, stillStep);
     if (!stillStep()) {
       return false;
     }
@@ -1324,8 +1333,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       finish(s, 'cancelled');
       return false;
     }
-    if (out === 'revoke') {
-      revokeSwap(s);
+    if (out === 'revoke' || out === 'revokeMoved') {
+      revokeSwap(s, out === 'revokeMoved');
       return stillStep();
     }
     return true;
@@ -1382,7 +1391,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           finish(s, 'cancelled');
           return;
         }
-        samePoint = s.x === details.clientX && s.y === details.clientY;
+        samePoint = sameCoords(s, details.clientX, details.clientY);
         const stationary = stationaryPair(s, details.clientX, details.clientY);
         const unrendered = !s.shown && s.evaluated !== s.intent && !s.resynced;
         if (
@@ -1579,7 +1588,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   ): void {
     const previousMoving = moving;
     const nested =
-      proposingSwap === s || (previousMoving === s && (s.phase === 'choice' || !!s.intent?.swap));
+      proposingSwap === s ||
+      authorizing === s ||
+      (previousMoving === s && (s.phase === 'choice' || !!s.intent?.swap));
     moving = s;
     const previousResolving = resolving;
     if (includeResolving) {
@@ -1679,7 +1690,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return !!host.scene()?.placement;
     },
     get tracksMove() {
-      return !!gesture && (!!gesture.choice || !!activeSwap(gesture) || proposingSwap === gesture);
+      return (
+        !!gesture &&
+        (!!gesture.choice ||
+          !!activeSwap(gesture) ||
+          proposingSwap === gesture ||
+          authorizing === gesture)
+      );
     },
     get token() {
       return gesture ? gesture.token : 0;
@@ -1839,7 +1856,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return;
       }
       const nested =
-        proposingSwap === s || (moving === s && (s.phase === 'choice' || !!s.intent?.swap));
+        proposingSwap === s ||
+        authorizing === s ||
+        (moving === s && (s.phase === 'choice' || !!s.intent?.swap));
       if (!nested && !s.choice && !activeSwap(s)) {
         return;
       }
@@ -1867,8 +1886,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           if (out === 'cancel') {
             finish(s, 'cancelled');
-          } else if (out === 'revoke') {
-            revokeSwap(s);
+          } else if (out === 'revoke' || out === 'revokeMoved') {
+            revokeSwap(s, out === 'revokeMoved');
           }
         },
         onRemember,
@@ -1895,8 +1914,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           s.step++;
           const samePoint =
             Boolean(s.intentPair || s.exited || (s.intent?.target && !s.intent.reason)) &&
-            ((s.x === x && s.y === y) ||
-              (s.x === undefined && s.revokedX === x && s.revokedY === y));
+            sameCoords(s, x, y);
           if (!samePoint) {
             s.x = s.y = undefined;
             s.revokedX = s.revokedY = undefined;

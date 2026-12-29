@@ -808,10 +808,13 @@ export function attachRuntimeInput(
     get gestureToken() {
       return placement.token;
     },
-    rejectMotion() {
+    rejectMotion(x?: number, y?: number) {
       // Consumption revokes the location. Only the original hover
       // intent can still publish an exit for this sample.
       pointerKnown = false;
+      if (x !== undefined && y !== undefined && placement.active) {
+        placement.hover(x, y, false);
+      }
       return motionToken;
     },
     clearPointer() {
@@ -820,6 +823,35 @@ export function attachRuntimeInput(
       }
     },
     checkTap,
+    ownsTap(press, x, y, rect) {
+      const ownsPoint = (clientX: number, clientY: number): boolean => {
+        if (
+          rect.width <= 0 ||
+          rect.height <= 0 ||
+          clientX < rect.left ||
+          clientX >= rect.right ||
+          clientY < rect.top ||
+          clientY >= rect.bottom
+        ) {
+          return false;
+        }
+        const localX = ((clientX - rect.left) * camera.widthCss) / rect.width;
+        const localY = ((clientY - rect.top) * camera.heightCss) / rect.height;
+        return (
+          localX >= 0 &&
+          localY >= 0 &&
+          localX < camera.widthCss &&
+          localY < camera.heightCss &&
+          !options.previews.contains(localX, localY, false) &&
+          surfaceOwnsPoint(clientX, clientY)
+        );
+      };
+      return (
+        press.generation === generation &&
+        ownsPoint(x, y) &&
+        ((x === press.x && y === press.y) || ownsPoint(press.x, press.y))
+      );
+    },
     tap(press, x, y, toggle) {
       if (disposed) {
         return;
