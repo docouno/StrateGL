@@ -2618,24 +2618,33 @@ it('releases detached closed shadow root and surface after standalone navigation
       addEventListener: winTarget.addEventListener.bind(winTarget),
       removeEventListener: winTarget.removeEventListener.bind(winTarget),
     };
-    const hostEl = new MockEl(doc, doc);
-    const shadow = new MockShadowRoot(hostEl);
-    const surf = new MockEl(doc, shadow);
-    surf.parentNode = shadow;
-    shadowRef = new WeakRef(shadow);
-    surfaceRef = new WeakRef(surf);
-    retainedHandle = attachViewportNavigation(surf as unknown as HTMLElement, camera);
-    // Reparent surface to document and refresh before disposing.
-    surf.root = doc;
+    const surf = new MockEl(doc, doc);
     surf.parentNode = doc;
-    retainedHandle.refreshSize();
-    retainedHandle.dispose();
+    surfaceRef = new WeakRef(surf);
+    (() => {
+      const hostEl = new MockEl(doc, doc);
+      const shadow = new MockShadowRoot(hostEl);
+      surf.root = shadow;
+      surf.parentNode = shadow;
+      shadowRef = new WeakRef(shadow);
+      retainedHandle = attachViewportNavigation(surf as unknown as HTMLElement, camera);
+      // Reparent surface to document and refresh while navigation stays active.
+      surf.root = doc;
+      surf.parentNode = doc;
+      retainedHandle.refreshSize();
+    })();
   })();
+  // The detached closed ShadowRoot must be collectable before dispose().
   for (let i = 0; i < 4; i++) {
     await new Promise((resolve) => setTimeout(resolve, 0));
     runGc();
   }
   expect(shadowRef.deref()).toBeUndefined();
+  retainedHandle.dispose();
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    runGc();
+  }
   expect(surfaceRef.deref()).toBeUndefined();
   // Retained disposed handle remains safe to call.
   expect(() => retainedHandle.refreshSize()).not.toThrow();

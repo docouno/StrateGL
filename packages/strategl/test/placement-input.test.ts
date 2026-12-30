@@ -12927,6 +12927,9 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     elementFromPoint() {
       return this.hitTarget;
     }
+    getElementById() {
+      return null;
+    }
   }
 
   class MockEl extends Target {
@@ -12993,6 +12996,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     readonly HTMLLabelElement = class {};
     readonly HTMLDetailsElement = class {};
     readonly ShadowRoot = MockShadowRoot;
+    readonly DocumentFragment = MockShadowRoot;
     readonly Document = MockDoc;
     readonly AbortController = AbortController;
     readonly AbortSignal = AbortSignal;
@@ -13178,6 +13182,84 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       sendFull(win, doc, surface, 'pointerup', 40, 200, 1, { pointerType: 'touch', buttons: 0 });
       sendFull(win, doc, surface, 'pointerup', 182, 200, 2, { pointerType: 'touch', buttons: 0 });
       expect(cam.centerU).toBeCloseTo(centerBeforeLift, 6);
+
+      // (d) Alternating contact move after an unprevented stopped pinch move must not jump on 2->1 release
+      //     and must pan by the exact delta on a subsequent 1 px move.
+      for (const followWithMove of [false, true]) {
+        const subCam = createViewportCamera({
+          mode: 'plan',
+          centerU: 0,
+          centerV: 0,
+          widthCss: 600,
+          heightCss: 600,
+          zoom: 32,
+        });
+        const subEnv = makeEnv();
+        const subNav = attachViewportNavigation(subEnv.surface as unknown as HTMLElement, subCam);
+        let subStop = false;
+        const subBlocker = (e: Event) => {
+          if (subStop) {
+            e.stopPropagation();
+          }
+        };
+        subEnv.win.addEventListener('pointermove', subBlocker, { capture: true });
+        try {
+          sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerdown', 40, 200, 1, {
+            pointerType: 'touch',
+          });
+          sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerdown', 100, 200, 2, {
+            pointerType: 'touch',
+          });
+          sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 120, 200, 2, {
+            pointerType: 'touch',
+          });
+          subStop = true;
+          sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 140, 200, 2, {
+            pointerType: 'touch',
+          });
+          subStop = false;
+          sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 35, 200, 1, {
+            pointerType: 'touch',
+          });
+          const beforeCenterU = subCam.centerU;
+          const refWorld = subCam.unproject(140, 200, 0, { u: 0, v: 0, z: 0 });
+          sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerup', 35, 200, 1, {
+            pointerType: 'touch',
+            buttons: 0,
+          });
+          if (followWithMove) {
+            sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 141, 200, 2, {
+              pointerType: 'touch',
+            });
+            expect(
+              subCam.project(refWorld.u, refWorld.v, 0, { x: 0, y: 0 }).x,
+              'alternating-pinch-1px-pan',
+            ).toBeCloseTo(141, 4);
+            const afterMoveCenterU = subCam.centerU;
+            sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerup', 141, 200, 2, {
+              pointerType: 'touch',
+              buttons: 0,
+            });
+            expect(subCam.centerU, 'alternating-pinch-up-after-move').toBeCloseTo(
+              afterMoveCenterU,
+              6,
+            );
+          } else {
+            sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerup', 140, 200, 2, {
+              pointerType: 'touch',
+              buttons: 0,
+            });
+            expect(subCam.centerU, 'alternating-pinch-stationary-up').toBeCloseTo(beforeCenterU, 6);
+            expect(
+              subCam.project(refWorld.u, refWorld.v, 0, { x: 0, y: 0 }).x,
+              'alternating-pinch-stationary-proj',
+            ).toBeCloseTo(140, 4);
+          }
+        } finally {
+          subEnv.win.removeEventListener('pointermove', subBlocker, { capture: true });
+          subNav.dispose();
+        }
+      }
       win.removeEventListener('pointermove', blocker, { capture: true });
     } finally {
       nav.dispose();
@@ -13253,8 +13335,10 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       begin: (id) => adapter.placement.begin(id),
       cancel: () => adapter.placement.cancel(),
       publish(_b, draft, accepted) {
+        const preparedMove = sceneRef().prepareMove(draft);
         draft.commit();
-        accepted();
+        preparedMove.commit({ installSceneChunk() {}, setChunk() {} });
+        adapter.commitMove(accepted);
       },
     });
     const adapter: ReturnType<typeof attachRuntimeInput> = attachRuntimeInput(
@@ -13455,27 +13539,30 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
   }
 
   // (5) Throwing onPreview(null) or releasePointerCapture() on changed target must settle hover to new node
-  //     for both drag (release/end) and choice (checkRelease), and programmatic setHover in onPreview(null)
-  //     must still record the release pointer position for subsequent camera motion.
+  //     for both drag (release/end) and choice (checkRelease); programmatic setHover, reentrant swap, and
+  //     reentrant scene replacement inside onPreview(null) must still record the release pointer position.
   for (const gestureKind of ['drag', 'choice'] as const) {
-    for (const throwMode of ['onPreview', 'releaseCapture', 'programmaticHover'] as const) {
-      if (gestureKind === 'choice' && throwMode === 'programmaticHover') {
-        continue;
-      }
+    for (const throwMode of [
+      'onPreview',
+      'releaseCapture',
+      'programmaticHover',
+      'reentrantSwap',
+      'reentrantSetScene',
+    ] as const) {
       const env = makeEnv();
       const { win, doc, surface } = env;
       const graph = layoutGraph(
         {
           containers: [{ id: 'root', parentId: null }],
-          nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+          nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({ id, containerId: 'root' })),
           landmarks: [],
           edges: [],
         },
         { minFreeSlots: 1 },
       );
-      let previewNullAction: 'none' | 'throw' | 'setHover' = 'none';
-      const ctrlBox: { current?: ReturnType<typeof makeHarness>['ctrl'] } = {};
-      const scene = prepareScene(
+      let previewNullAction: 'none' | 'throw' | 'setHover' | 'swap' | 'setScene' = 'none';
+      const harnessBox: { current?: ReturnType<typeof makeHarness> } = {};
+      let activeScene = prepareScene(
         packScene(graph),
         world,
         `throw-hover-${gestureKind}-${throwMode}`,
@@ -13491,7 +13578,40 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
                 if (mode === 'throw') {
                   throw new Error('preview-null-boom');
                 }
-                ctrlBox.current?.setHover('n0', 'programmatic');
+                if (mode === 'setHover') {
+                  harnessBox.current?.ctrl.setHover('n0', 'programmatic');
+                } else if (mode === 'swap') {
+                  const res = harnessBox.current?.runtime.editor?.swap('n2', 'n3', 0);
+                  expect(res?.ok).toBe(true);
+                  expect(res?.ok ? res.transaction.revision : -1).toBe(1);
+                } else if (mode === 'setScene') {
+                  const replacement = prepareScene(
+                    packScene(graph),
+                    world,
+                    `throw-hover-next-${gestureKind}`,
+                    {
+                      placement: {
+                        baseKey: `throw-hover-next-${gestureKind}`,
+                        canMove: () => true,
+                        canSwap: () => true,
+                      },
+                    },
+                  );
+                  const draft = replacement.placement!.swap('n2', 'n3', 0);
+                  if (typeof draft === 'string') {
+                    throw new Error('unexpected swap refusal');
+                  }
+                  const prep = replacement.prepareMove(draft);
+                  draft.commit();
+                  prep.commit({ installSceneChunk() {}, setChunk() {} });
+                  activeScene = replacement;
+                  const pending: Array<() => void> = [];
+                  harnessBox.current?.adapter.detach(true, pending);
+                  harnessBox.current?.adapter.reset(false);
+                  for (const fn of pending) {
+                    fn();
+                  }
+                }
               }
             },
           },
@@ -13505,8 +13625,9 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         heightCss: 600,
         zoom: 60,
       });
-      const { ctrl, runtime, adapter, slotCenter } = makeHarness(env, () => scene, cam);
-      ctrlBox.current = ctrl;
+      const harness = makeHarness(env, () => activeScene, cam);
+      const { ctrl, runtime, adapter, slotCenter } = harness;
+      harnessBox.current = harness;
       try {
         const p0 = slotCenter('n0');
         const p1 = slotCenter('n1');
@@ -13536,6 +13657,10 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
           previewNullAction = 'throw';
         } else if (throwMode === 'programmaticHover') {
           previewNullAction = 'setHover';
+        } else if (throwMode === 'reentrantSwap') {
+          previewNullAction = 'swap';
+        } else if (throwMode === 'reentrantSetScene') {
+          previewNullAction = 'setScene';
         } else {
           surface.onReleaseCapture = () => {
             surface.onReleaseCapture = undefined;
@@ -13544,16 +13669,21 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         }
         if (throwMode === 'programmaticHover') {
           sendFull(win, doc, surface, 'pointerup', p2Mid.x, p2Mid.y, 1, { buttons: 0 });
-          expect(ctrl.hoveredId, 'programmatic-hover-preserved-initially').toBe('n0');
+          expect(ctrl.hoveredId, `programmatic-hover-preserved-${gestureKind}`).toBe('n0');
           // A 1 px camera shift without new pointer movement must repick at the release coordinates (n2), not stale n1.
           cam.panBy(1, 0);
           const shiftedHit = adapter.prepareHover(cam, 'full', false);
-          expect(shiftedHit, 'programmatic-hover-shifted-hit').toBeDefined();
+          expect(shiftedHit, `programmatic-hover-shifted-hit-${gestureKind}`).toBeDefined();
           if (shiftedHit) {
             ctrl.applyHoverHit(shiftedHit);
           }
           adapter.commitHover();
-          expect(ctrl.hoveredId, 'programmatic-hover-settled-n2').toBe('n2');
+          expect(ctrl.hoveredId, `programmatic-hover-settled-n2-${gestureKind}`).toBe('n2');
+        } else if (throwMode === 'reentrantSwap' || throwMode === 'reentrantSetScene') {
+          sendFull(win, doc, surface, 'pointerup', p2Mid.x, p2Mid.y, 1, { buttons: 0 });
+          // Next rendered frame flushes hover at the release coordinates (now occupied by n3), not stale n1.
+          adapter.flush(true);
+          expect(ctrl.hoveredId, `${throwMode}-hover-settled-n3-${gestureKind}`).toBe('n3');
         } else {
           expect(() =>
             sendFull(win, doc, surface, 'pointerup', p2Mid.x, p2Mid.y, 1, { buttons: 0 }),
@@ -13737,6 +13867,420 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         win.removeEventListener(t, stopAndLog, { capture: true });
       }
       adapter.dispose();
+    }
+  }
+
+  // (8) Reparenting a mounted runtime surface (input + accessibility) out of a closed ShadowRoot
+  //     must remove all four shadow listeners and allow the detached ShadowRoot and host to GC before dispose().
+  {
+    const env = makeEnv();
+    const { doc, surface } = env;
+    const makeDomEl = () => {
+      const attrs = new Map<string, string>();
+      const el = {
+        style: { cssText: '' },
+        children: [] as unknown[],
+        textContent: '',
+        id: '',
+        setAttribute(name: string, value: string) {
+          attrs.set(name, value);
+        },
+        getAttribute(name: string) {
+          return attrs.get(name) ?? null;
+        },
+        hasAttribute(name: string) {
+          return attrs.has(name);
+        },
+        removeAttribute(name: string) {
+          attrs.delete(name);
+        },
+        append(child: unknown) {
+          el.children.push(child);
+          return child;
+        },
+        appendChild(child: unknown) {
+          el.children.push(child);
+          return child;
+        },
+        remove() {},
+      };
+      return el;
+    };
+    const surfAttrs = new Map<string, string>();
+    Object.assign(surface, {
+      setAttribute(name: string, value: string) {
+        surfAttrs.set(name, value);
+      },
+      getAttribute(name: string) {
+        return surfAttrs.get(name) ?? null;
+      },
+      hasAttribute(name: string) {
+        return surfAttrs.has(name);
+      },
+      removeAttribute(name: string) {
+        surfAttrs.delete(name);
+      },
+      append() {},
+    });
+    Object.assign(doc, {
+      createElement: makeDomEl,
+      getElementById: () => null,
+    });
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const makeShadowScene = (key: string) =>
+      prepareScene(
+        packScene(
+          layoutGraph(
+            {
+              containers: [{ id: 'root', parentId: null }],
+              nodes: ['n0', 'n1'].map((id) => ({ id, containerId: 'root' })),
+              landmarks: [],
+              edges: [],
+            },
+            { minFreeSlots: 1 },
+          ),
+        ),
+        world,
+        key,
+        { placement: { baseKey: key, canMove: () => true, canSwap: () => true } },
+      );
+    let currentScene = makeShadowScene('shadow-reparent-1');
+    let shadowRef!: WeakRef<object>;
+    let hostRef!: WeakRef<object>;
+    let adapter!: ReturnType<typeof makeHarness>['adapter'];
+    let a11y!: ReturnType<typeof attachRuntimeAccessibility>;
+    (() => {
+      const hostEl = new MockEl();
+      hostEl.ownerDocument = doc;
+      const shadow = new MockShadowRoot(hostEl);
+      shadow.hitTarget = env.canvas;
+      surface.rootOverride = shadow;
+      surface.parentNode = shadow as unknown as MockEl;
+      shadowRef = new WeakRef(shadow);
+      hostRef = new WeakRef(hostEl);
+      const harness = makeHarness(env, () => currentScene, cam);
+      adapter = harness.adapter;
+      a11y = attachRuntimeAccessibility(
+        surface as unknown as HTMLElement,
+        { controller: harness.ctrl, camera: cam },
+        createSurfaceKeys(() => true),
+        undefined,
+        undefined,
+        undefined,
+        () => harness.runtime.editor?.cancel() ?? false,
+      );
+      const countListeners = (t: Target) => {
+        let total = 0;
+        for (const set of (t as unknown as { map: Map<string, Set<unknown>> }).map.values()) {
+          total += set.size;
+        }
+        return total;
+      };
+      expect(countListeners(shadow)).toBe(4);
+      // Reparent surface back into document and replace the scene while both handles stay live.
+      surface.rootOverride = null;
+      surface.parentNode = null;
+      currentScene = makeShadowScene('shadow-reparent-2');
+      const pending: Array<() => void> = [];
+      adapter.detach(true, pending);
+      for (const fn of pending) {
+        fn();
+      }
+      surface.dispatch(new Event('blur'));
+      expect(countListeners(shadow)).toBe(0);
+    })();
+    try {
+      for (let i = 0; i < 4; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        runGc();
+      }
+      expect(shadowRef.deref(), 'reparented-shadow-root-gc-before-dispose').toBeUndefined();
+      expect(hostRef.deref(), 'reparented-shadow-host-gc-before-dispose').toBeUndefined();
+    } finally {
+      a11y.dispose();
+      adapter.dispose();
+    }
+  }
+});
+
+it('cancels swap preview when a host policy flushes a frame that demotes the target to SUMMARY while allowing a frame that keeps it concrete', () => {
+  const graph = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: 400 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 1 },
+  );
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 21,
+    centerV: 21,
+    widthCss: 600,
+    heightCss: 600,
+    zoom: 9,
+  });
+
+  for (const demoteOnFlush of [true, false]) {
+    let frameId = 1;
+    const canMoveCalls: string[] = [];
+    let canSwapCalls = 0;
+    const previews: Array<PlacementPreview | null> = [];
+    let onFirstCanMove: (() => void) | undefined;
+
+    const scene = prepareScene(packScene(graph), world, `lod-reenter-${demoteOnFlush}`, {
+      lod: { maxInstances: 440 },
+      placement: {
+        baseKey: `lod-reenter-${demoteOnFlush}`,
+        canMove(id) {
+          canMoveCalls.push(id);
+          const hook = onFirstCanMove;
+          if (hook) {
+            onFirstCanMove = undefined;
+            hook();
+          }
+          return true;
+        },
+        canSwap() {
+          canSwapCalls++;
+          return true;
+        },
+        onPreview(p) {
+          previews.push(p);
+        },
+      },
+    });
+    const overview = scene.overview!;
+    const index = buildTargetIndex(scene.snapshot, scene.targets);
+    const selector = createSelector(index, overview.model);
+    const regionView = createRegionView(index, overview);
+    const prices = {
+      cost(region: number, level: number) {
+        const part = overview.model.regions[region]!;
+        return level === SUMMARY
+          ? Math.max(1, part.cells.length)
+          : level === OPEN
+            ? 1
+            : Math.max(1, part.rows.length);
+      },
+    };
+    const coarseSlice = selector.select(camera, 600, { id: null, revision: 0 }, prices);
+    const coarseRegions = regionView.prepare(camera, coarseSlice);
+    const mixedSlice = createSelector(index, overview.model).select(
+      camera,
+      330,
+      { id: null, revision: 0 },
+      prices,
+    );
+    const mixedRegions = createRegionView(index, overview).prepare(camera, mixedSlice);
+
+    const { slots, containerCount } = scene.targets;
+    const ownerLevel = (rv: RegionView, id: string) =>
+      rv.level[rv.ownerAt(slots.get(id)! - containerCount)];
+    let activeRegions: RegionView = coarseRegions;
+    const doc = Object.assign(new EventTarget(), {
+      defaultView: null as EventTarget | null,
+      hidden: false,
+      activeElement: null as EventTarget | null,
+      elementFromPoint: () => canvas,
+    });
+    class MiniEl extends EventTarget {
+      readonly style = {};
+      offsetWidth = 600;
+      offsetHeight = 600;
+      parentNode: unknown = null;
+      assignedSlot = null;
+      shadowRoot = null;
+      isContentEditable = false;
+      ownerDocument = doc;
+      getRootNode() {
+        return doc;
+      }
+      getBoundingClientRect() {
+        return { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 } as DOMRect;
+      }
+      matches() {
+        return false;
+      }
+      focus() {
+        doc.activeElement = this;
+      }
+      setPointerCapture() {}
+      hasPointerCapture() {
+        return false;
+      }
+      releasePointerCapture() {}
+    }
+    const surface = new MiniEl();
+    const canvas = new MiniEl();
+    canvas.parentNode = surface;
+    doc.activeElement = surface;
+    const win = Object.assign(new EventTarget(), {
+      Document: doc.constructor,
+      ShadowRoot: class {},
+      Element: MiniEl,
+      HTMLElement: MiniEl,
+      HTMLLabelElement: class {},
+      HTMLDetailsElement: class {},
+      AbortController,
+      devicePixelRatio: 1,
+      getComputedStyle: () => ({ width: '600px', height: '600px', boxSizing: 'border-box' }),
+    });
+    doc.defaultView = win;
+
+    const { controller } = createInteractionControllerWithLifetime(
+      {
+        interaction: undefined,
+        snapshot: scene.snapshot,
+        validatedTargets: scene.targets,
+        invalidate() {},
+      },
+      () => true,
+      () => true,
+      (id, settle, hidden) => input.recordHover(id, settle, hidden),
+    );
+    // Find a target node that is COARSE in coarseRegions and becomes a promoted SUMMARY peak in mixedRegions.
+    let targetId: string | undefined;
+    let targetScreen = { x: 0, y: 0 };
+    for (let i = 1; i < 400; i++) {
+      const id = 'n' + i;
+      if (ownerLevel(coarseRegions, id) !== COARSE || ownerLevel(mixedRegions, id) !== SUMMARY) {
+        continue;
+      }
+      const bounds = controller.getTarget(id)!.bounds;
+      const pt = camera.project(
+        (bounds.minU + bounds.maxU) / 2,
+        (bounds.minV + bounds.maxV) / 2,
+        0,
+        { x: 0, y: 0 },
+      );
+      if (pt.x < 10 || pt.x > 590 || pt.y < 10 || pt.y > 590) {
+        continue;
+      }
+      const hitCoarse = pickScene(scene, camera, pt.x, pt.y, 'full', undefined, coarseRegions);
+      const hitMixed = pickScene(scene, camera, pt.x, pt.y, 'full', undefined, mixedRegions);
+      if (
+        hitCoarse?.kind === 'node' &&
+        hitCoarse.id === id &&
+        hitMixed?.kind === 'node' &&
+        hitMixed.id === id
+      ) {
+        targetId = id;
+        targetScreen = pt;
+        break;
+      }
+    }
+    expect(targetId).toBeDefined();
+    expect(ownerLevel(coarseRegions, 'n0')).toBe(COARSE);
+    expect(ownerLevel(mixedRegions, 'n0')).toBe(COARSE);
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => input.placement.active,
+      begin: (id) => input.placement.begin(id),
+      cancel: () => input.placement.cancel(),
+      publish(_b, draft, accepted) {
+        draft.commit();
+        input.commitMove(accepted);
+      },
+    });
+    runtime.install();
+    const input = attachRuntimeInput(
+      surface as unknown as HTMLElement,
+      camera,
+      {
+        canvas: canvas as unknown as HTMLCanvasElement,
+        controller,
+        placement: {
+          scene: () => scene,
+          regions: () => activeRegions,
+          directDetail: () => 'coarse',
+          previewsReady: () => true,
+          checkMove: runtime.checkMove,
+          preview: { revision: 0 },
+          checkSwap: runtime.checkSwap,
+          swap: runtime.swap,
+          move: runtime.move,
+          invalidate() {},
+        },
+        size: () => ({ width: 600, height: 600 }),
+        scale: () => ({ x: 1, y: 1 }),
+        zoomAt() {},
+        view: () => camera,
+        presentedView: () => camera,
+        frameId: () => frameId,
+        shapeRevision: () => 1,
+        canResolve: () => true,
+        canPick: () => true,
+        previews: {
+          contains: () => false,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_s, x, y, needsHit) {
+          return pickScene(scene, camera, x, y, 'coarse', needsHit, activeRegions);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    try {
+      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+      canMoveCalls.length = 0;
+      previews.length = 0;
+      onFirstCanMove = () => {
+        frameId++;
+        if (demoteOnFlush) {
+          activeRegions = mixedRegions;
+        }
+        input.flush(false);
+      };
+      const moveEvent = Object.assign(new Event('pointermove', { cancelable: true }), {
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: 0,
+        clientX: targetScreen.x,
+        clientY: targetScreen.y,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        composedPath: () => [surface],
+        getCoalescedEvents: () => [],
+      });
+      Object.defineProperty(moveEvent, 'target', { value: surface, configurable: true });
+      win.dispatchEvent(moveEvent);
+      surface.dispatchEvent(moveEvent);
+
+      if (demoteOnFlush) {
+        expect(canMoveCalls).toEqual(['n0']);
+        expect(canSwapCalls).toBe(0);
+        expect(previews.some((p) => p?.swap !== null && p?.reason === null)).toBe(false);
+        expect(input.placement.active).toBe(false);
+      } else {
+        expect(canMoveCalls).toEqual(['n0', targetId]);
+        expect(canSwapCalls).toBe(1);
+        expect(previews.some((p) => p?.swap?.[1].nodeId === targetId && p?.reason === null)).toBe(
+          true,
+        );
+        expect(input.placement.active).toBe(true);
+      }
+    } finally {
+      input.dispose();
     }
   }
 });

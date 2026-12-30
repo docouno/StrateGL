@@ -600,12 +600,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!next.swap) {
       return next;
     }
-    // A policy can move the host or cover the pointer without changing
-    // the installation. Do not ask the next policy about a stale hit.
+    // A policy can move the host, cover the pointer, or flush a different
+    // detail cut without changing the installation. Do not ask the next
+    // policy about a stale hit or publish a swap with a summary peak.
     const previous = resolving;
     const previousProposing = proposingSwap;
     resolving = s;
     proposingSwap = s;
+    let frame = input.frameId();
+    let regions = host.regions();
+    let regionRev = regions?.revision ?? -1;
     let lost = false;
     let reason: PlacementReason | undefined;
     try {
@@ -613,8 +617,27 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (!stillCurrent()) {
           return false;
         }
-        lost = !input.owns(x, y, over!) || !host.previewsReady();
-        return !lost && stillCurrent();
+        if (!input.owns(x, y, over!) || !host.previewsReady()) {
+          lost = true;
+          return false;
+        }
+        const nextFrame = input.frameId();
+        const nextRegions = host.regions();
+        const nextRegionRev = nextRegions?.revision ?? -1;
+        if (nextFrame !== frame || nextRegions !== regions || nextRegionRev !== regionRev) {
+          frame = nextFrame;
+          regions = nextRegions;
+          regionRev = nextRegionRev;
+          const refreshed = locate(s, sample(s, x, y), stillCurrent);
+          if (!stillCurrent()) {
+            return false;
+          }
+          if (!sameDestination(next, refreshed)) {
+            lost = true;
+            return false;
+          }
+        }
+        return stillCurrent();
       });
     } finally {
       proposingSwap = previousProposing;
@@ -908,6 +931,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.x = press.clientX;
       s.y = press.clientY;
     }
+    const beforeFrame = input.frameId();
+    const beforeRegions = host.regions();
+    const beforeRegionRev = beforeRegions?.revision ?? -1;
     const blocked = host.checkMove(nodeId);
     if (!canStart()) {
       return 'cancelled';
@@ -917,6 +943,24 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return blocked;
     }
     if ((!press && !input.focus()) || !canStart() || !input.canPick() || !canStart()) {
+      return 'unavailable';
+    }
+    if (
+      (input.frameId() !== beforeFrame ||
+        host.regions() !== beforeRegions ||
+        (host.regions()?.revision ?? -1) !== beforeRegionRev) &&
+      !participantVisible(
+        input,
+        s,
+        camera,
+        host.regions(),
+        host.directDetail(),
+        canStart,
+        false,
+        s.nodeId,
+        s.pressPoint,
+      )
+    ) {
       return 'unavailable';
     }
     gesture = s;
@@ -964,6 +1008,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, hit.reason ?? 'cancelled');
         return;
       }
+      let frame = input.frameId();
+      let regions = host.regions();
+      let regionRev = regions?.revision ?? -1;
       const drop = {
         current(final: boolean) {
           if (!releaseValid(s, eventActive)) {
@@ -976,7 +1023,21 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             return false;
           }
           if (!final) {
-            return host.previewsReady() && stillShown();
+            if (!host.previewsReady() || !stillShown()) {
+              return false;
+            }
+            const nextFrame = input.frameId();
+            const nextRegions = host.regions();
+            const nextRegionRev = nextRegions?.revision ?? -1;
+            if (nextFrame !== frame || nextRegions !== regions || nextRegionRev !== regionRev) {
+              frame = nextFrame;
+              regions = nextRegions;
+              regionRev = nextRegionRev;
+              if (!sameDestination(intent, locate(s, sample(s, s.x!, s.y!), stillShown))) {
+                return false;
+              }
+            }
+            return stillShown();
           }
           const visible = intent.swap
             ? sameDestination(intent, locate(s, sample(s, s.x!, s.y!), stillShown))

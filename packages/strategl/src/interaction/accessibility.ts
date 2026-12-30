@@ -510,6 +510,7 @@ function createAccessibility(
   let unsubscribe: () => void = noop;
   const abort = new view.AbortController();
   const listenerOptions = { signal: abort.signal };
+  const escapeShadowRoots: ShadowRoot[] = [];
   const borrowed: Array<readonly [string, string | null]> = [];
 
   let index = getControllerTargetIndex(controller);
@@ -555,12 +556,8 @@ function createAccessibility(
     surface.addEventListener('keydown', keydown, listenerOptions);
     if (cancelPlacement) {
       view.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
-      let rootNode = surface.getRootNode();
-      while (rootNode instanceof view.ShadowRoot) {
-        rootNode.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
-        rootNode = rootNode.host.getRootNode();
-      }
       doc.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
+      syncEscapeShadowRoots();
     }
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
@@ -768,7 +765,42 @@ function createAccessibility(
 
   // Revocation can happen inside a description or formatter, before refresh
   // is allowed to recurse. Remove both the DOM and its source immediately.
+  function syncEscapeShadowRoots(): void {
+    if (disposed || !cancelPlacement) {
+      return;
+    }
+    let rootNode = surface.getRootNode();
+    if (!(rootNode instanceof view.ShadowRoot)) {
+      if (escapeShadowRoots.length > 0) {
+        for (const root of escapeShadowRoots) {
+          root.removeEventListener('keydown', captureEscape, true);
+        }
+        escapeShadowRoots.length = 0;
+      }
+      return;
+    }
+    const next: ShadowRoot[] = [];
+    while (rootNode instanceof view.ShadowRoot) {
+      next.push(rootNode);
+      rootNode = rootNode.host.getRootNode();
+    }
+    for (let i = escapeShadowRoots.length - 1; i >= 0; i--) {
+      const root = escapeShadowRoots[i]!;
+      if (!next.includes(root)) {
+        root.removeEventListener('keydown', captureEscape, true);
+        escapeShadowRoots.splice(i, 1);
+      }
+    }
+    for (const root of next) {
+      if (!escapeShadowRoots.includes(root)) {
+        root.addEventListener('keydown', captureEscape, true);
+        escapeShadowRoots.push(root);
+      }
+    }
+  }
+
   function resetGraph(): void {
+    syncEscapeShadowRoots();
     revision++;
     announcementRevision++;
     index = getControllerTargetIndex(controller);
@@ -873,6 +905,7 @@ function createAccessibility(
   }
 
   function syncDom(notify: boolean, fallback: boolean): void {
+    syncEscapeShadowRoots();
     const owner = revision;
     const nextIndex = getControllerTargetIndex(controller);
     const nextSnapshot = nextIndex?.snapshot ?? controller.snapshot;
@@ -1130,6 +1163,7 @@ function createAccessibility(
   }
 
   function resetIntent(): void {
+    syncEscapeShadowRoots();
     pending = null;
     cancelledWithEscape = false;
   }
@@ -1338,6 +1372,10 @@ function createAccessibility(
 
   function clear(): void {
     disposed = true;
+    for (const root of escapeShadowRoots) {
+      root.removeEventListener('keydown', captureEscape, true);
+    }
+    escapeShadowRoots.length = 0;
     const unsub = unsubscribe;
     unsubscribe = noop;
     try {
