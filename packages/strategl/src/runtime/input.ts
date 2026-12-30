@@ -819,13 +819,8 @@ export function attachRuntimeInput(
     const afterMotion = motionSeq;
     // The host can set its own highlight while we read the view.
     // Only a newer pointer sample or gesture supersedes the trip.
-    const gesture = event
-      ? event.pointerType === 'mouse'
-        ? placement.token
-        : 0
-      : notifyPlacement
-        ? placement.token
-        : 0;
+    const gesture =
+      notifyPlacement && (!event || event.pointerType === 'mouse') ? placement.token : 0;
     const samples =
       gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
     const accepted = event && acceptsHover(event, sample, afterMotion, beforeGeneration);
@@ -1031,8 +1026,8 @@ export function attachRuntimeInput(
         }
       }
     },
-    hover: (event, held = false, keepHover = false) =>
-      updateHover(event, held, NaN, NaN, true, keepHover),
+    hover: (event, held = false, keepHover = false, notifyPlacement = true) =>
+      updateHover(event, held, NaN, NaN, notifyPlacement, keepHover),
     rememberPosition(x, y) {
       if (!disposed) {
         remember(x, y, undefined, true);
