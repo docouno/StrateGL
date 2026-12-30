@@ -1,3 +1,5 @@
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { expect, it, vi } from 'vitest';
 import { pickScene } from '../src/interaction/pick.js';
 import {
@@ -32,6 +34,7 @@ import { summaryTemplates } from '../src/runtime/summary-blocks.js';
 import * as surface from '../src/runtime/surface-size.js';
 import * as transport from '../src/transport.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
+import { attachViewportNavigation } from '../src/viewport/navigation.js';
 import * as assemblies from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { produceGraph } from './produce-graph.js';
@@ -2434,6 +2437,8 @@ it('invokes PlacementOptions.onInstall unbound with frozen policy and guards set
 });
 
 it('releases detached surface and canvas references after dispose even if engine and editor stay retained', async () => {
+  v8.setFlagsFromString('--expose_gc');
+  const runGc = vm.runInNewContext('gc') as () => void;
   const snap = packScene(
     layoutGraph({
       containers: [{ id: 'root', parentId: null }],
@@ -2449,8 +2454,8 @@ it('releases detached surface and canvas references after dispose even if engine
   let surfaceRef!: WeakRef<object>;
   let canvasRef!: WeakRef<object>;
   let removed = 0;
-  let retainedEngine: ReturnType<typeof mount>;
-  {
+  let retainedEngine!: ReturnType<typeof mount>;
+  (() => {
     const host = container();
     const doc = host.ownerDocument as unknown as {
       createElement: (tag: string) => { remove: () => void };
@@ -2481,20 +2486,158 @@ it('releases detached surface and canvas references after dispose even if engine
         },
       },
     });
-    expect(surfaceRef.deref()).toBeDefined();
-    expect(canvasRef.deref()).toBeDefined();
     retainedEngine.dispose();
     expect(removed).toBeGreaterThanOrEqual(1);
-  }
+  })();
   expect(retainedEditor).toBeDefined();
-  const runGc = (globalThis as { gc?: () => void }).gc;
-  if (typeof runGc === 'function') {
-    for (let i = 0; i < 6 && (surfaceRef.deref() || canvasRef.deref()); i++) {
-      runGc();
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(surfaceRef.deref()).toBeUndefined();
-    expect(canvasRef.deref()).toBeUndefined();
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    runGc();
   }
+  expect(surfaceRef.deref()).toBeUndefined();
+  expect(canvasRef.deref()).toBeUndefined();
+  expect(retainedEditor).toBeDefined();
   expect(retainedEngine.getStats().state).toBe('disposed');
+});
+
+it('releases detached closed shadow root and surface after standalone navigation dispose', async () => {
+  v8.setFlagsFromString('--expose_gc');
+  const runGc = vm.runInNewContext('gc') as () => void;
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 0,
+    centerV: 0,
+    widthCss: 200,
+    heightCss: 200,
+    zoom: 16,
+  });
+  let shadowRef!: WeakRef<object>;
+  let surfaceRef!: WeakRef<object>;
+  let retainedHandle!: ReturnType<typeof attachViewportNavigation>;
+  (() => {
+    class MockShadowRoot extends EventTarget {
+      readonly mode = 'closed';
+      activeElement: object | null = null;
+      host: MockEl;
+      constructor(host: MockEl) {
+        super();
+        this.host = host;
+      }
+    }
+    class MockEl extends EventTarget {
+      readonly style = {};
+      offsetWidth = 200;
+      offsetHeight = 200;
+      parentNode: MockEl | MockShadowRoot | MockDoc | null = null;
+      assignedSlot = null;
+      isConnected = true;
+      ownerDocument: MockDoc;
+      root: MockShadowRoot | MockDoc;
+      constructor(doc: MockDoc, root: MockShadowRoot | MockDoc) {
+        super();
+        this.ownerDocument = doc;
+        this.root = root;
+      }
+      getRootNode() {
+        return this.root;
+      }
+      getBoundingClientRect() {
+        return { left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 } as DOMRect;
+      }
+      hasPointerCapture() {
+        return false;
+      }
+      matches() {
+        return false;
+      }
+      setPointerCapture() {}
+      releasePointerCapture() {}
+      focus() {}
+    }
+    class MockDoc extends EventTarget {
+      activeElement: object | null = null;
+      defaultView!: {
+        HTMLElement: typeof MockEl;
+        Element: typeof MockEl;
+        ShadowRoot: typeof MockShadowRoot;
+        Document: typeof MockDoc;
+        AbortController: typeof AbortController;
+        AbortSignal: typeof AbortSignal;
+        ResizeObserver: new (cb: () => void) => {
+          observe(): void;
+          unobserve(): void;
+          disconnect(): void;
+        };
+        MutationObserver: new (cb: () => void) => { observe(): void; disconnect(): void };
+        setTimeout: typeof setTimeout;
+        clearTimeout: typeof clearTimeout;
+        matchMedia: () => EventTarget & { matches: boolean };
+        getComputedStyle: () => {
+          direction: string;
+          writingMode: string;
+          display: string;
+          transform: string;
+          scale: string;
+          width: string;
+          height: string;
+        };
+        addEventListener: EventTarget['addEventListener'];
+        removeEventListener: EventTarget['removeEventListener'];
+      };
+    }
+    const winTarget = new EventTarget();
+    const doc = new MockDoc();
+    doc.defaultView = {
+      HTMLElement: MockEl,
+      Element: MockEl,
+      ShadowRoot: MockShadowRoot,
+      Document: MockDoc,
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '200px',
+        height: '200px',
+      }),
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+    };
+    const hostEl = new MockEl(doc, doc);
+    const shadow = new MockShadowRoot(hostEl);
+    const surf = new MockEl(doc, shadow);
+    surf.parentNode = shadow;
+    shadowRef = new WeakRef(shadow);
+    surfaceRef = new WeakRef(surf);
+    retainedHandle = attachViewportNavigation(surf as unknown as HTMLElement, camera);
+    // Reparent surface to document and refresh before disposing.
+    surf.root = doc;
+    surf.parentNode = doc;
+    retainedHandle.refreshSize();
+    retainedHandle.dispose();
+  })();
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    runGc();
+  }
+  expect(shadowRef.deref()).toBeUndefined();
+  expect(surfaceRef.deref()).toBeUndefined();
+  // Retained disposed handle remains safe to call.
+  expect(() => retainedHandle.refreshSize()).not.toThrow();
+  expect(() => retainedHandle.dispose()).not.toThrow();
 });

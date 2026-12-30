@@ -361,11 +361,24 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         { readonly token: number; readonly step: number; readonly initial: Destination }
       >
     | undefined;
+  const sceneIds = new WeakMap<ExplicitSceneBinding, number>();
+  let nextSceneId = 0;
+  function sceneIdOf(scene: ExplicitSceneBinding | undefined): number {
+    if (!scene) {
+      return 0;
+    }
+    let id = sceneIds.get(scene);
+    if (id === undefined) {
+      id = ++nextSceneId;
+      sceneIds.set(scene, id);
+    }
+    return id;
+  }
   let capturedSources:
     | WeakMap<
         object,
         {
-          readonly scene: ExplicitSceneBinding;
+          readonly sceneId: number;
           readonly hitKind: PickResult['kind'] | null;
           readonly hitId: string | null;
           readonly sourceId: string | null;
@@ -1523,7 +1536,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         capturedSources!.delete(event);
         if (
           hit.kind !== 'node' ||
-          expected.scene !== host.scene() ||
+          expected.sceneId !== sceneIdOf(host.scene()) ||
           expected.sourceId !== hit.id
         ) {
           return;
@@ -1934,8 +1947,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!scene?.placement) {
         return;
       }
+      const sceneId = sceneIdOf(scene);
       const sources = (capturedSources ??= new WeakMap());
-      sources.set(event, { scene, hitKind: null, hitId: null, sourceId: null });
+      sources.set(event, { sceneId, hitKind: null, hitId: null, sourceId: null });
       if (!sameFrame(before, scene)) {
         return;
       }
@@ -1978,7 +1992,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
       }
       if (!gesture && scene === host.scene() && scene.placement && sameFrame(before, scene)) {
-        sources.set(event, { scene, hitKind, hitId, sourceId });
+        sources.set(event, { sceneId, hitKind, hitId, sourceId });
       }
     },
     matchesCapturedHit(event, hit) {
@@ -1987,7 +2001,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return true;
       }
       const ok =
-        expected.scene === host.scene() &&
+        expected.sceneId === sceneIdOf(host.scene()) &&
         expected.hitKind === hit.kind &&
         expected.hitId === (hit.kind !== 'background' ? hit.id : null);
       if (!ok) {
