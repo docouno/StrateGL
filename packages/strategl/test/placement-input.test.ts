@@ -13096,12 +13096,26 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
   ) {
     const target = extra.target ?? surface;
     const { event, wasStopped } = makePtrEvent(type, x, y, id, target, extra);
-    if (!extra.root) {
-      win.dispatch(event, true);
-      if (!wasStopped()) {
-        doc.dispatch(event, true);
+    const composed = type !== 'pointerleave';
+    if (!extra.root || composed) {
+      if (extra.root) {
+        // Composed events from a closed ShadowRoot retarget composedPath to [host] at window/document.
+        const origPath = event.composedPath.bind(event);
+        const host = extra.root.host;
+        event.composedPath = () => [host as unknown as EventTarget];
+        win.dispatch(event, true);
+        if (!wasStopped()) {
+          doc.dispatch(event, true);
+        }
+        event.composedPath = origPath;
+      } else {
+        win.dispatch(event, true);
+        if (!wasStopped()) {
+          doc.dispatch(event, true);
+        }
       }
-    } else {
+    }
+    if (extra.root && !wasStopped()) {
       extra.root.dispatch(event, true);
     }
     if (!wasStopped()) {
@@ -13110,7 +13124,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     return event;
   }
 
-  // (1) Stopped + prevented pinch move must neither distort the next pinch step nor jump on 2->1 lift.
+  // (1) Stopped pinch moves (with and without preventDefault) must preserve the fixed point, scale, and 2->1 lift.
   {
     const { win, doc, surface } = makeEnv();
     const cam = createViewportCamera({
@@ -13123,10 +13137,12 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     });
     const nav = attachViewportNavigation(surface as unknown as HTMLElement, cam);
     try {
-      let blockNext = false;
+      let blockMode: 'none' | 'stopOnly' | 'stopAndPrevent' = 'none';
       const blocker = (e: Event) => {
-        if (blockNext) {
+        if (blockMode === 'stopAndPrevent') {
           e.preventDefault();
+          e.stopPropagation();
+        } else if (blockMode === 'stopOnly') {
           e.stopPropagation();
         }
       };
@@ -13135,20 +13151,32 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       sendFull(win, doc, surface, 'pointerdown', 100, 200, 2, { pointerType: 'touch' });
       sendFull(win, doc, surface, 'pointermove', 120, 200, 2, { pointerType: 'touch' });
       expect(cam.zoom).toBeCloseTo(32 * (80 / 60), 4);
-      blockNext = true;
+      const anchorWorld = cam.unproject(40, 200, 0, { u: 0, v: 0, z: 0 });
+      // (a) Stopped WITHOUT preventDefault: next allowed move must preserve stationary finger fixed point at x=40.
+      blockMode = 'stopOnly';
       sendFull(win, doc, surface, 'pointermove', 140, 200, 2, { pointerType: 'touch' });
-      blockNext = false;
-      expect(cam.zoom).toBeCloseTo(32 * (80 / 60), 4);
+      blockMode = 'none';
       sendFull(win, doc, surface, 'pointermove', 141, 200, 2, { pointerType: 'touch' });
-      expect(cam.zoom).toBeCloseTo((32 * (80 / 60) * 101) / 100, 4);
+      expect(cam.zoom).toBeCloseTo(32 * (101 / 60), 4);
+      expect(cam.project(anchorWorld.u, anchorWorld.v, 0, { x: 0, y: 0 }).x).toBeCloseTo(40, 4);
 
-      // Now verify 2->1 transition after a stopped+prevented move on the remaining contact.
-      blockNext = true;
+      // (b) Stopped WITH preventDefault: next allowed move must exclude canceled delta and keep fixed point at x=40.
+      const zoomBeforeCancel = cam.zoom;
+      blockMode = 'stopAndPrevent';
       sendFull(win, doc, surface, 'pointermove', 161, 200, 2, { pointerType: 'touch' });
-      blockNext = false;
+      blockMode = 'none';
+      expect(cam.zoom).toBeCloseTo(zoomBeforeCancel, 4);
+      sendFull(win, doc, surface, 'pointermove', 162, 200, 2, { pointerType: 'touch' });
+      expect(cam.zoom).toBeCloseTo(zoomBeforeCancel * (122 / 121), 4);
+      expect(cam.project(anchorWorld.u, anchorWorld.v, 0, { x: 0, y: 0 }).x).toBeCloseTo(40, 4);
+
+      // (c) Verify 2->1 transition after a stopped+prevented move on the remaining contact.
+      blockMode = 'stopAndPrevent';
+      sendFull(win, doc, surface, 'pointermove', 182, 200, 2, { pointerType: 'touch' });
+      blockMode = 'none';
       const centerBeforeLift = cam.centerU;
       sendFull(win, doc, surface, 'pointerup', 40, 200, 1, { pointerType: 'touch', buttons: 0 });
-      sendFull(win, doc, surface, 'pointerup', 161, 200, 2, { pointerType: 'touch', buttons: 0 });
+      sendFull(win, doc, surface, 'pointerup', 182, 200, 2, { pointerType: 'touch', buttons: 0 });
       expect(cam.centerU).toBeCloseTo(centerBeforeLift, 6);
       win.removeEventListener('pointermove', blocker, { capture: true });
     } finally {
@@ -13331,11 +13359,11 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         sendFull(win, doc, surface, 'pointermove', p0.x + 10, p0.y, 1);
       }
       stopMove = false;
-      // Next allowed move stays within 4 px of start, then moves onto n1 — drag must already be active.
+      // Next allowed move stays within 4 px of start — drag must already be active (cost 10 overlay, not undefined).
       sendFull(win, doc, surface, 'pointermove', p0.x + 2, p0.y, 1);
       const midOverlay = adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
       adapter.placement.commit();
-      expect(midOverlay, `stopped-drag-active-${coalesced}`).not.toBeNull();
+      expect(midOverlay?.cost, `stopped-drag-active-${coalesced}`).toBe(10);
       sendFull(win, doc, surface, 'pointermove', p1.x, p1.y, 1);
       const swapOverlay = adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
       adapter.placement.commit();
@@ -13349,145 +13377,198 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     }
   }
 
-  // (4) Stopped pointerleave on surface (light DOM and closed ShadowRoot) must clear hover and revoke shown swap.
+  // (4) Stopped pointerleave on surface (light DOM and closed ShadowRoot) must clear hover and revoke shown swap,
+  //     while an identical sequence without surface leave commits the swap (positive control).
   for (const closedShadow of [false, true]) {
-    const env = makeEnv();
-    const { win, doc, surface, canvas } = env;
-    let shadow: MockShadowRoot | undefined;
-    if (closedShadow) {
-      const hostEl = new MockEl();
-      hostEl.ownerDocument = doc;
-      shadow = new MockShadowRoot(hostEl);
-      shadow.hitTarget = canvas;
-      surface.rootOverride = shadow;
-      canvas.rootOverride = shadow;
-    }
-    const graph = layoutGraph(
-      {
-        containers: [{ id: 'root', parentId: null }],
-        nodes: ['n0', 'n1'].map((id) => ({ id, containerId: 'root' })),
-        landmarks: [],
-        edges: [],
-      },
-      { minFreeSlots: 1 },
-    );
-    const scene = prepareScene(packScene(graph), world, 'leave-stop', {
-      placement: { baseKey: 'leave-stop', canMove: () => true, canSwap: () => true },
-    });
-    const cam = createViewportCamera({
-      mode: 'plan',
-      centerU: 3,
-      centerV: 3,
-      widthCss: 600,
-      heightCss: 600,
-      zoom: 60,
-    });
-    const { ctrl, runtime, adapter, slotCenter } = makeHarness(env, () => scene, cam);
-    try {
-      const p1 = slotCenter('n1');
-      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
-      sendFull(win, doc, surface, 'pointermove', p1.x, p1.y, 1, { buttons: 0, root: shadow });
-      const shown = adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
-      adapter.placement.commit();
-      adapter.placement.flush();
-      expect(shown?.cost).toBe(16);
-      const stopLeave = (e: Event) => e.stopPropagation();
-      (shadow ?? win).addEventListener('pointerleave', stopLeave, { capture: true });
-      // Child pointerleave must be ignored.
-      sendFull(win, doc, surface, 'pointerleave', p1.x, p1.y, 1, {
-        buttons: 0,
-        target: canvas,
-        root: shadow,
+    for (const emitSurfaceLeave of [false, true]) {
+      const env = makeEnv();
+      const { win, doc, surface, canvas } = env;
+      let shadow: MockShadowRoot | undefined;
+      if (closedShadow) {
+        const hostEl = new MockEl();
+        hostEl.ownerDocument = doc;
+        shadow = new MockShadowRoot(hostEl);
+        shadow.hitTarget = canvas;
+        surface.rootOverride = shadow;
+        canvas.rootOverride = shadow;
+      }
+      const graph = layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0', 'n1'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 1 },
+      );
+      const scene = prepareScene(packScene(graph), world, 'leave-stop', {
+        placement: { baseKey: 'leave-stop', canMove: () => true, canSwap: () => true },
       });
-      expect(ctrl.hoveredId, `child-leave-ignored-${closedShadow}`).toBe('n1');
-      // Stopped surface pointerleave must clear hover and revoke shown swap.
-      sendFull(win, doc, surface, 'pointerleave', p1.x, p1.y, 1, {
-        buttons: 0,
-        target: surface,
-        root: shadow,
+      const cam = createViewportCamera({
+        mode: 'plan',
+        centerU: 3,
+        centerV: 3,
+        widthCss: 600,
+        heightCss: 600,
+        zoom: 60,
       });
-      expect(ctrl.hoveredId, `stopped-leave-clears-hover-${closedShadow}`).toBeNull();
-      sendFull(win, doc, surface, 'pointerdown', p1.x, p1.y, 1, { root: shadow });
-      sendFull(win, doc, surface, 'pointerup', p1.x, p1.y, 1, { buttons: 0, root: shadow });
-      expect(runtime.editor!.revision, `stopped-leave-revokes-swap-${closedShadow}`).toBe(0);
-      (shadow ?? win).removeEventListener('pointerleave', stopLeave, { capture: true });
-    } finally {
-      adapter.dispose();
+      const { ctrl, runtime, adapter, slotCenter } = makeHarness(env, () => scene, cam);
+      try {
+        const p1 = slotCenter('n1');
+        expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+        sendFull(win, doc, surface, 'pointermove', p1.x, p1.y, 1, { buttons: 0, root: shadow });
+        const shown = adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
+        adapter.placement.commit();
+        adapter.placement.flush();
+        expect(shown?.cost).toBe(16);
+        const stopLeave = (e: Event) => e.stopPropagation();
+        (shadow ?? win).addEventListener('pointerleave', stopLeave, { capture: true });
+        // Child pointerleave must be ignored.
+        sendFull(win, doc, surface, 'pointerleave', p1.x, p1.y, 1, {
+          buttons: 0,
+          target: canvas,
+          root: shadow,
+        });
+        expect(ctrl.hoveredId, `child-leave-ignored-${closedShadow}-${emitSurfaceLeave}`).toBe(
+          'n1',
+        );
+        if (emitSurfaceLeave) {
+          // Stopped surface pointerleave must clear hover and revoke shown swap.
+          sendFull(win, doc, surface, 'pointerleave', p1.x, p1.y, 1, {
+            buttons: 0,
+            target: surface,
+            root: shadow,
+          });
+          expect(ctrl.hoveredId, `stopped-leave-clears-hover-${closedShadow}`).toBeNull();
+        }
+        sendFull(win, doc, surface, 'pointerdown', p1.x, p1.y, 1, { root: shadow });
+        sendFull(win, doc, surface, 'pointerup', p1.x, p1.y, 1, { buttons: 0, root: shadow });
+        expect(
+          runtime.editor!.revision,
+          `stopped-leave-result-${closedShadow}-${emitSurfaceLeave}`,
+        ).toBe(emitSurfaceLeave ? 0 : 1);
+        (shadow ?? win).removeEventListener('pointerleave', stopLeave, { capture: true });
+      } finally {
+        adapter.dispose();
+      }
     }
   }
 
-  // (5) Throwing onPreview(null) in release() or releasePointerCapture() in end() on changed target must settle hover to new node.
-  for (const throwMode of ['onPreview', 'releaseCapture'] as const) {
-    const env = makeEnv();
-    const { win, doc, surface } = env;
-    const graph = layoutGraph(
-      {
-        containers: [{ id: 'root', parentId: null }],
-        nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
-        landmarks: [],
-        edges: [],
-      },
-      { minFreeSlots: 1 },
-    );
-    let throwPreviewNull = false;
-    const scene = prepareScene(packScene(graph), world, `throw-hover-${throwMode}`, {
-      placement: {
-        baseKey: `throw-hover-${throwMode}`,
-        canMove: () => true,
-        canSwap: () => true,
-        onPreview(p) {
-          if (p === null && throwPreviewNull) {
-            throwPreviewNull = false;
-            throw new Error('preview-null-boom');
-          }
+  // (5) Throwing onPreview(null) or releasePointerCapture() on changed target must settle hover to new node
+  //     for both drag (release/end) and choice (checkRelease), and programmatic setHover in onPreview(null)
+  //     must still record the release pointer position for subsequent camera motion.
+  for (const gestureKind of ['drag', 'choice'] as const) {
+    for (const throwMode of ['onPreview', 'releaseCapture', 'programmaticHover'] as const) {
+      if (gestureKind === 'choice' && throwMode === 'programmaticHover') {
+        continue;
+      }
+      const env = makeEnv();
+      const { win, doc, surface } = env;
+      const graph = layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
         },
-      },
-    });
-    const cam = createViewportCamera({
-      mode: 'plan',
-      centerU: 3,
-      centerV: 3,
-      widthCss: 600,
-      heightCss: 600,
-      zoom: 60,
-    });
-    const { ctrl, adapter, slotCenter } = makeHarness(env, () => scene, cam);
-    try {
-      const p0 = slotCenter('n0');
-      const p1 = slotCenter('n1');
-      const p2 = slotCenter('n2');
-      sendFull(win, doc, surface, 'pointerdown', p0.x, p0.y, 1);
-      sendFull(win, doc, surface, 'pointermove', p1.x, p1.y, 1);
-      const preHover = adapter.prepareHover(cam, 'full', true);
-      if (preHover) {
-        ctrl.applyHoverHit(preHover);
-      }
-      adapter.commitHover();
-      const shown = adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
-      adapter.placement.commit();
-      adapter.placement.flush();
-      expect(shown?.cost).toBe(16);
-      expect(ctrl.hoveredId).toBe('n1');
-      if (throwMode === 'onPreview') {
-        throwPreviewNull = true;
-      } else {
-        surface.onReleaseCapture = () => {
-          surface.onReleaseCapture = undefined;
-          throw new Error('release-capture-boom');
-        };
-      }
-      expect(() => sendFull(win, doc, surface, 'pointerup', p2.x, p2.y, 1, { buttons: 0 })).toThrow(
-        throwMode === 'onPreview' ? 'preview-null-boom' : 'release-capture-boom',
+        { minFreeSlots: 1 },
       );
-      // Next hover frame must settle hover to n2 rather than staying stuck on n1.
-      const hoverHit = adapter.prepareHover(cam, 'full', true);
-      expect(hoverHit).not.toBeNull();
-      expect(hoverHit).toBeDefined();
-      ctrl.applyHoverHit(hoverHit!);
-      adapter.commitHover();
-      expect(ctrl.hoveredId, `throw-hover-settled-${throwMode}`).toBe('n2');
-    } finally {
-      adapter.dispose();
+      let previewNullAction: 'none' | 'throw' | 'setHover' = 'none';
+      const ctrlBox: { current?: ReturnType<typeof makeHarness>['ctrl'] } = {};
+      const scene = prepareScene(
+        packScene(graph),
+        world,
+        `throw-hover-${gestureKind}-${throwMode}`,
+        {
+          placement: {
+            baseKey: `throw-hover-${gestureKind}-${throwMode}`,
+            canMove: () => true,
+            canSwap: () => true,
+            onPreview(p) {
+              if (p === null && previewNullAction !== 'none') {
+                const mode = previewNullAction;
+                previewNullAction = 'none';
+                if (mode === 'throw') {
+                  throw new Error('preview-null-boom');
+                }
+                ctrlBox.current?.setHover('n0', 'programmatic');
+              }
+            },
+          },
+        },
+      );
+      const cam = createViewportCamera({
+        mode: 'plan',
+        centerU: 3,
+        centerV: 3,
+        widthCss: 600,
+        heightCss: 600,
+        zoom: 60,
+      });
+      const { ctrl, runtime, adapter, slotCenter } = makeHarness(env, () => scene, cam);
+      ctrlBox.current = ctrl;
+      try {
+        const p0 = slotCenter('n0');
+        const p1 = slotCenter('n1');
+        const p2 = slotCenter('n2');
+        const p2Mid = { x: p2.x + 10, y: p2.y + 10 };
+        if (gestureKind === 'drag') {
+          sendFull(win, doc, surface, 'pointerdown', p0.x, p0.y, 1);
+          sendFull(win, doc, surface, 'pointermove', p1.x, p1.y, 1);
+        } else {
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+          sendFull(win, doc, surface, 'pointermove', p1.x, p1.y, 1, { buttons: 0 });
+        }
+        const preHover = adapter.prepareHover(cam, 'full', true);
+        if (preHover) {
+          ctrl.applyHoverHit(preHover);
+        }
+        adapter.commitHover();
+        const shown = adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
+        adapter.placement.commit();
+        adapter.placement.flush();
+        expect(shown?.cost).toBe(16);
+        expect(ctrl.hoveredId).toBe('n1');
+        if (gestureKind === 'choice') {
+          sendFull(win, doc, surface, 'pointerdown', p1.x, p1.y, 1);
+        }
+        if (throwMode === 'onPreview') {
+          previewNullAction = 'throw';
+        } else if (throwMode === 'programmaticHover') {
+          previewNullAction = 'setHover';
+        } else {
+          surface.onReleaseCapture = () => {
+            surface.onReleaseCapture = undefined;
+            throw new Error('release-capture-boom');
+          };
+        }
+        if (throwMode === 'programmaticHover') {
+          sendFull(win, doc, surface, 'pointerup', p2Mid.x, p2Mid.y, 1, { buttons: 0 });
+          expect(ctrl.hoveredId, 'programmatic-hover-preserved-initially').toBe('n0');
+          // A 1 px camera shift without new pointer movement must repick at the release coordinates (n2), not stale n1.
+          cam.panBy(1, 0);
+          const shiftedHit = adapter.prepareHover(cam, 'full', false);
+          expect(shiftedHit, 'programmatic-hover-shifted-hit').toBeDefined();
+          if (shiftedHit) {
+            ctrl.applyHoverHit(shiftedHit);
+          }
+          adapter.commitHover();
+          expect(ctrl.hoveredId, 'programmatic-hover-settled-n2').toBe('n2');
+        } else {
+          expect(() =>
+            sendFull(win, doc, surface, 'pointerup', p2Mid.x, p2Mid.y, 1, { buttons: 0 }),
+          ).toThrow(throwMode === 'onPreview' ? 'preview-null-boom' : 'release-capture-boom');
+          // Next hover frame must settle hover to n2 rather than staying stuck on n1.
+          const hoverHit = adapter.prepareHover(cam, 'full', true);
+          expect(hoverHit).not.toBeNull();
+          expect(hoverHit).toBeDefined();
+          ctrl.applyHoverHit(hoverHit!);
+          adapter.commitHover();
+          expect(ctrl.hoveredId, `throw-hover-settled-${gestureKind}-${throwMode}`).toBe('n2');
+        }
+      } finally {
+        adapter.dispose();
+      }
     }
   }
 
@@ -13560,7 +13641,8 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     }
   }
 
-  // (7) Host-retained prevented pointerdown events must not retain replaced scenes through capturedSources.
+  // (7) Host-retained prevented/stopped pointer events (pointerdown, pointermove, pointerup, pointercancel)
+  //     must not retain replaced scenes or removed activeElement controls.
   {
     const env = makeEnv();
     const { win, doc, surface } = env;
@@ -13587,23 +13669,54 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         ),
         world,
         key,
-        { placement: { baseKey: key, canMove: () => true } },
+        { placement: { baseKey: key, canMove: () => true, canSwap: () => true } },
       );
     let currentScene = makeScene('gc-scene-init');
     const { adapter, slotCenter } = makeHarness(env, () => currentScene, cam);
     const retainedEvents: PointerEvent[] = [];
     const oldSceneRefs: WeakRef<object>[] = [];
-    const preventAndLog = (e: Event) => {
-      e.preventDefault();
-      retainedEvents.push(e as PointerEvent);
+    const oldControlRefs: WeakRef<object>[] = [];
+    let stopType: string | null = null;
+    const stopAndLog = (e: Event) => {
+      if (e.type === stopType) {
+        if (stopType === 'pointerdown') {
+          e.preventDefault();
+        }
+        e.stopPropagation();
+        retainedEvents.push(e as PointerEvent);
+      }
     };
-    win.addEventListener('pointerdown', preventAndLog, { capture: true });
+    for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const) {
+      win.addEventListener(t, stopAndLog, { capture: true });
+    }
     try {
-      for (let i = 0; i < 3; i++) {
-        currentScene = makeScene(`gc-scene-${i}`);
+      const types = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const;
+      for (const [idx, kind] of types.entries()) {
+        currentScene = makeScene(`gc-scene-${kind}`);
         adapter.reset();
         const p0 = slotCenter('n0');
-        sendFull(win, doc, surface, 'pointerdown', p0.x, p0.y, 10 + i);
+        const p1 = slotCenter('n1');
+        const pid = 10 + idx;
+        if (kind === 'pointerdown') {
+          (() => {
+            const external = new MockEl();
+            external.ownerDocument = doc;
+            doc.activeElement = external;
+            oldControlRefs.push(new WeakRef(external));
+            stopType = 'pointerdown';
+            sendFull(win, doc, surface, 'pointerdown', p0.x, p0.y, pid);
+            stopType = null;
+            doc.activeElement = null;
+          })();
+        } else {
+          sendFull(win, doc, surface, 'pointerdown', p0.x, p0.y, pid);
+          stopType = kind;
+          sendFull(win, doc, surface, kind, p1.x, p1.y, pid, {
+            buttons: kind === 'pointermove' ? 1 : 0,
+          });
+          stopType = null;
+          sendFull(win, doc, surface, 'pointercancel', p1.x, p1.y, pid, { buttons: 0 });
+        }
         oldSceneRefs.push(new WeakRef(currentScene));
       }
       currentScene = makeScene('gc-scene-final');
@@ -13612,12 +13725,17 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         await new Promise((resolve) => setTimeout(resolve, 0));
         runGc();
       }
-      expect(retainedEvents).toHaveLength(3);
+      expect(retainedEvents).toHaveLength(4);
       for (const [idx, ref] of oldSceneRefs.entries()) {
         expect(ref.deref(), `replaced-scene-gc-${idx}`).toBeUndefined();
       }
+      for (const [idx, ref] of oldControlRefs.entries()) {
+        expect(ref.deref(), `removed-active-element-gc-${idx}`).toBeUndefined();
+      }
     } finally {
-      win.removeEventListener('pointerdown', preventAndLog, { capture: true });
+      for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const) {
+        win.removeEventListener(t, stopAndLog, { capture: true });
+      }
       adapter.dispose();
     }
   }

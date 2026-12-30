@@ -13,7 +13,7 @@ interface Contact {
   x: number;
   y: number;
   valid: boolean;
-  readonly action: PointerAction | undefined;
+  action: PointerAction | undefined;
   pendingCapture: AbortController | undefined;
   pendingMoveSeq: number;
   lastMoveSeq: number;
@@ -241,7 +241,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     readonly token: number;
     readonly hoverRevision: number;
     readonly hoverSample: number;
-    readonly activeElement: Element | null;
+    readonly activeElement: WeakRef<Element> | null;
     readonly focusLoss: number;
     readonly multiContact: boolean;
     valid: boolean;
@@ -406,7 +406,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     return false;
   }
 
-  function settlePendingMove(contact: Contact, deliveredSeq?: number): void {
+  function activeElementRef(element: Element | null): WeakRef<Element> | null {
+    return element ? new WeakRef(element) : null;
+  }
+
+  function settlePendingMove(contact: Contact, deliveredSeq?: number, transition = false): void {
     const seq = contact.pendingPanSeq;
     const pendingEvent = contact.pendingPanEvent;
     if (!seq || !pendingEvent) {
@@ -430,10 +434,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       contact.x = toX;
       contact.y = toY;
-    } else {
-      if (pendingEvent.defaultPrevented) {
-        pinch = null;
-      }
+    } else if (pendingEvent.defaultPrevented) {
+      pinch = null;
+      contact.x = toX;
+      contact.y = toY;
+    } else if (transition) {
       contact.x = toX;
       contact.y = toY;
     }
@@ -873,13 +878,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     const { clientX: x, clientY: y, pointerType, isPrimary, shiftKey, isTrusted } = event;
     const currentActive = capturedDown !== undefined ? focusScope().activeElement : null;
+    const capturedActive =
+      capturedDown !== undefined ? (capturedDown.activeElement?.deref() ?? null) : null;
     const downInvalid =
       capturedDown !== undefined &&
       (!capturedDown.valid ||
         (Boolean(expectedToken) &&
           (currentActive !== surface || focusLossSeq !== capturedDown.focusLoss)) ||
-        (capturedDown.activeElement === surface && focusLossSeq !== capturedDown.focusLoss) ||
-        (currentActive !== capturedDown.activeElement && currentActive !== surface));
+        (capturedActive === surface && focusLossSeq !== capturedDown.focusLoss) ||
+        (currentActive !== capturedActive && currentActive !== surface));
     if (
       secondaryDown?.has(event) ||
       downInvalid ||
@@ -1585,10 +1592,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   function end(index: number): void {
     for (let i = 0; i < contacts.length && i < 2; i++) {
       if (i !== index) {
-        settlePendingMove(contacts[i]!);
+        settlePendingMove(contacts[i]!, undefined, true);
       }
     }
     const contact = contacts[index]!;
+    contact.action = undefined;
     contact.exceededMoveSeq = 0;
     contact.pendingPanSeq = 0;
     contact.pendingPanEvent = undefined;
@@ -1748,10 +1756,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       if (contact.cancelling) {
         const owner = pointer?.gestureToken;
+        const cancellingAction = contact.action;
         runBoth(
           () => end(index),
           () => {
-            if (!disposed && contact.action && owner === pointer?.gestureToken) {
+            if (!disposed && cancellingAction && owner === pointer?.gestureToken) {
               pointer!.interrupt();
             }
             settleReleaseHover(event, intent, sample, true, preMotion, preGen);
@@ -1845,7 +1854,32 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       contacts.includes(contact) &&
       (contact.action.blocksTap || captured?.admission?.shown || startedDrag || crossed)
     ) {
-      contact.action.checkRelease(x, y, rect);
+      const checkOwner = pointer?.gestureToken;
+      try {
+        contact.action.checkRelease(x, y, rect);
+      } catch (error) {
+        const remaining = contacts.indexOf(contact);
+        if (remaining >= 0) {
+          try {
+            end(remaining);
+          } catch {
+            // Preserve the original failure from checkRelease.
+          }
+        }
+        if (!disposed && checkOwner === pointer?.gestureToken && pointer?.active) {
+          try {
+            pointer.interrupt();
+          } catch {
+            // Preserve the original failure from checkRelease.
+          }
+        }
+        try {
+          settleReleaseHover(event, intent, sample, blocked, preMotion, preGen);
+        } catch {
+          // Preserve the original failure from checkRelease.
+        }
+        throw error;
+      }
     }
     unclassified ||= contact.pendingMoveSeq !== 0;
     const live = contacts.indexOf(contact);
@@ -1857,13 +1891,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     // The old release must not select, publish or cancel on its behalf.
     settlePendingMove(contact);
     const owner = pointer?.gestureToken;
+    const action = contact.action;
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
     const travel = startedDrag || crossed;
     try {
       end(live);
     } catch (error) {
-      if (!disposed && contact.action && owner === pointer?.gestureToken) {
+      if (!disposed && action && owner === pointer?.gestureToken) {
         try {
           pointer!.interrupt();
         } catch {
@@ -1882,7 +1917,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     if (contact.cancelling) {
-      if (contact.action && owner === pointer?.gestureToken) {
+      if (action && owner === pointer?.gestureToken) {
         pointer!.interrupt();
       }
       settleReleaseHover(event, intent, sample, true, preMotion, preGen);
@@ -1893,7 +1928,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     if (live !== index) {
-      if (contact.action) {
+      if (action) {
         pointer!.interrupt();
       }
       return;
@@ -1916,14 +1951,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         validTap = null;
       }
     }
-    if (contact.action) {
+    if (action) {
       const rejectHover = blocked || event.defaultPrevented;
       const cancelAction =
         !accepted ||
         rejectHover ||
         lostFocus ||
         (!travel && postTravel) ||
-        ((postTravel || contact.action.blocksTap) && event.shiftKey);
+        ((postTravel || action.blocksTap) && event.shiftKey);
       if (cancelAction) {
         if (rejectHover && contacts[0] === undefined && currentHover(intent, sample)) {
           const hoverToken = pointer!.hoverToken;
@@ -1967,7 +2002,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               (preGen === undefined || pointer.hoverRevision - pointer.hoverToken === preGen)
             ? 'position'
             : 'skip';
-        const choiceRadius: ChoiceRadius | undefined = contact.action.blocksTap
+        const choiceRadius: ChoiceRadius | undefined = action.blocksTap
           ? {
               dx: x - startX,
               dy: y - startY,
@@ -1979,7 +2014,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           : undefined;
         let releasedSample: number | undefined;
         try {
-          releasedSample = contact.action.release(
+          releasedSample = action.release(
             x,
             y,
             postTravel,
@@ -2007,7 +2042,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     if (validTap !== null && !lostFocus && !unclassified && !event.defaultPrevented) {
       if (
-        !contact.action &&
+        !action &&
         event.pointerType !== 'touch' &&
         pointer &&
         pointer.hoverSample === sample &&
@@ -2023,7 +2058,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (currentHover(intent, sample) && (!pointer?.active || owner === pointer.gestureToken)) {
       reportHover(event, false, false, intent, sample);
     } else if (
-      !contact.action &&
       !disposed &&
       pointer &&
       !pointer.active &&
@@ -2178,6 +2212,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (contacts.length) {
       const previous = contacts.splice(0);
       for (const contact of previous) {
+        contact.action = undefined;
         contact.exceededMoveSeq = 0;
         contact.pendingPanSeq = 0;
         contact.pendingPanEvent = undefined;
@@ -3064,7 +3099,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 token,
                 hoverRevision,
                 hoverSample,
-                activeElement,
+                activeElement: activeElementRef(activeElement),
                 focusLoss: startFocusLoss,
                 multiContact: false,
                 valid: true,
@@ -3088,7 +3123,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 token: 0,
                 hoverRevision: pointer.hoverRevision,
                 hoverSample: pointer.hoverSample,
-                activeElement: focusScope().activeElement,
+                activeElement: activeElementRef(focusScope().activeElement),
                 focusLoss: focusLossSeq,
                 multiContact: true,
                 valid: true,
@@ -3136,7 +3171,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                   token: 0,
                   hoverRevision,
                   hoverSample,
-                  activeElement,
+                  activeElement: activeElementRef(activeElement),
                   focusLoss: startFocusLoss,
                   multiContact: false,
                   valid: true,
@@ -3162,7 +3197,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 token: 0,
                 hoverRevision: pointer.hoverRevision,
                 hoverSample: pointer.hoverSample,
-                activeElement: focusScope().activeElement,
+                activeElement: activeElementRef(focusScope().activeElement),
                 focusLoss: focusLossSeq,
                 multiContact: true,
                 valid: true,
@@ -3205,7 +3240,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                     token: 0,
                     hoverRevision,
                     hoverSample,
-                    activeElement,
+                    activeElement: activeElementRef(activeElement),
                     focusLoss: startFocusLoss,
                     multiContact: false,
                     valid: true,
