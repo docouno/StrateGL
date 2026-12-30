@@ -21,6 +21,7 @@ interface Contact {
   exceededMoveSeq?: number;
   focusLoss?: number;
   releasing?: boolean;
+  released?: boolean;
   cancelling?: boolean;
 }
 
@@ -153,6 +154,8 @@ interface PointerNavigation<Press> {
   ownsTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
   hover(event: PointerEvent, held?: boolean, keepHover?: boolean, notifyPlacement?: boolean): void;
+  watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T;
+  watchEventSample(sample: number): void;
   rememberPosition(x: number, y: number): void;
   rejectMotion(x?: number, y?: number): number;
   clearPointer(): void;
@@ -302,6 +305,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let pendingPanFromY = 0;
   let pendingPanToX = 0;
   let pendingPanToY = 0;
+  let pendingPanDrag = false;
+  let pendingPanRev: number | undefined;
+  let pendingPanSample: number | undefined;
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
 
@@ -322,6 +328,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     pendingPanContact = undefined;
     pendingPanSeq = 0;
     pendingPanEvent = undefined;
+    pendingPanDrag = false;
+    pendingPanRev = undefined;
+    pendingPanSample = undefined;
   }
 
   function resetBaselines(): void {
@@ -453,23 +462,38 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (after > 0 && pinch.distance > 0) {
       const active = pinch;
       const factor = (pinch.zoom / camera.zoom) * (after / pinch.distance);
-      if (pointer) {
-        pointer.zoomAt(midX * sx, midY * sy, factor);
-      } else {
-        camera.zoomAt(midX * sx, midY * sy, factor);
-      }
-      if (pinch !== active) {
-        return;
-      }
-      pinch.appliedZoom = camera.zoom;
+      runBoth(
+        () => {
+          if (pointer) {
+            pointer.zoomAt(midX * sx, midY * sy, factor);
+          } else {
+            camera.zoomAt(midX * sx, midY * sy, factor);
+          }
+        },
+        () => {
+          if (disposed || pinch !== active) {
+            return;
+          }
+          pinch.appliedZoom = camera.zoom;
+          if (stepDx || stepDy) {
+            camera.panBy(stepDx / 2, stepDy / 2);
+          }
+        },
+      );
+      return;
     }
-    camera.panBy(stepDx / 2, stepDy / 2);
+    if (stepDx || stepDy) {
+      camera.panBy(stepDx / 2, stepDy / 2);
+    }
   }
 
   function settlePendingMove(deliveredSeq?: number, moveRect?: DOMRectReadOnly): void {
     const contact = pendingPanContact;
     const seq = pendingPanSeq;
     const pendingEvent = pendingPanEvent;
+    const pendingDrag = pendingPanDrag;
+    const pendingIntent = pendingPanRev;
+    const pendingSample = pendingPanSample;
     if (!contact || !seq) {
       return;
     }
@@ -493,9 +517,54 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (prevented) {
         panX += toX - fromX;
         panY += toY - fromY;
+        contact.x = toX;
+        contact.y = toY;
+        return;
       }
       contact.x = toX;
       contact.y = toY;
+      if (!pendingDrag || contact.action) {
+        return;
+      }
+      press = null;
+      dragging = true;
+      if (toX === panX && toY === panY) {
+        return;
+      }
+      const rect = moveRect ?? surface.getBoundingClientRect();
+      if (
+        !disposed &&
+        usable(rect) &&
+        contacts.length === 1 &&
+        contacts[0] === contact &&
+        contact.valid
+      ) {
+        updateScale(rect);
+        if (
+          !disposed &&
+          contacts.length === 1 &&
+          contacts[0] === contact &&
+          contact.valid &&
+          (toX !== panX || toY !== panY)
+        ) {
+          const dx = (toX - panX) * scaleX;
+          const dy = (toY - panY) * scaleY;
+          panX = toX;
+          panY = toY;
+          runBoth(
+            () => {
+              if (dx || dy) {
+                camera.panBy(dx, dy);
+              }
+            },
+            () => {
+              if (currentHover(pendingIntent, pendingSample)) {
+                pointer?.clearHover();
+              }
+            },
+          );
+        }
+      }
       return;
     }
     if (prevented) {
@@ -508,9 +577,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (other?.valid && (toX !== contact.x || toY !== contact.y)) {
       const rect = moveRect ?? surface.getBoundingClientRect();
       if (!disposed && usable(rect) && contacts[idx] === contact && contacts[1 - idx] === other) {
-        if (!moveRect) {
-          updateScale(rect);
-        }
+        updateScale(rect);
         if (!disposed && contacts[idx] === contact && contacts[1 - idx] === other) {
           const oldX = contact.x;
           const oldY = contact.y;
@@ -539,7 +606,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function recordPendingMove(contact: Contact, seq: number, event: PointerEvent): void {
+  function recordPendingMove(
+    contact: Contact,
+    seq: number,
+    event: PointerEvent,
+    measuredRect?: DOMRectReadOnly,
+    hoverRev?: number,
+    hoverSample?: number,
+  ): void {
     if (disposed || contact.action || !contact.valid) {
       return;
     }
@@ -547,21 +621,45 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (idx < 0 || idx > 1) {
       return;
     }
-    settlePendingMove();
-    if (disposed || contact.action || !contact.valid) {
-      return;
+    const hadPending = pendingPanContact !== undefined;
+    try {
+      settlePendingMove();
+    } finally {
+      if (
+        !disposed &&
+        !contact.action &&
+        contact.valid &&
+        contact.lastMoveSeq === seq &&
+        !pendingPanContact
+      ) {
+        const liveIdx = contacts.indexOf(contact);
+        if (liveIdx >= 0 && liveIdx <= 1) {
+          const validGeometry =
+            (pointer !== undefined &&
+              camera.widthCss > 0 &&
+              camera.heightCss > 0 &&
+              pointer.canNavigate() &&
+              updateScale()) ||
+            (() => {
+              const box =
+                (!hadPending ? measuredRect : undefined) ?? surface.getBoundingClientRect();
+              return usable(box) && updateScale(box);
+            })();
+          if (validGeometry && !disposed && !contact.action && contact.valid) {
+            pendingPanContact = contact;
+            pendingPanSeq = seq;
+            pendingPanEvent = event;
+            pendingPanFromX = contact.x;
+            pendingPanFromY = contact.y;
+            pendingPanToX = event.clientX;
+            pendingPanToY = event.clientY;
+            pendingPanDrag = dragging || Boolean(contact.exceededRadius);
+            pendingPanRev = hoverRev;
+            pendingPanSample = hoverSample;
+          }
+        }
+      }
     }
-    const liveIdx = contacts.indexOf(contact);
-    if (liveIdx < 0 || liveIdx > 1) {
-      return;
-    }
-    pendingPanContact = contact;
-    pendingPanSeq = seq;
-    pendingPanEvent = event;
-    pendingPanFromX = contact.x;
-    pendingPanFromY = contact.y;
-    pendingPanToX = event.clientX;
-    pendingPanToY = event.clientY;
   }
 
   let checkedTapRect: DOMRect | undefined;
@@ -575,7 +673,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         updateScale() ||
         (() => {
           tapRect = surface.getBoundingClientRect();
-          return updateScale(tapRect);
+          return usable(tapRect) && updateScale(tapRect);
         })();
       if (hasScale && contacts.includes(contact)) {
         if (exceedsRadius(event.clientX, event.clientY)) {
@@ -1150,7 +1248,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     try {
-      settlePendingMove();
+      settlePendingMove(undefined, downRect);
     } catch (error) {
       try {
         interruptStart(id);
@@ -1440,7 +1538,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           flushArmedMove();
         } else if (
           index < 0 &&
-          armedLastSeq === armedPrior.seq &&
+          (armedLastSeq === armedPrior.seq || armedLastSeq === 0) &&
           pointer &&
           contacts.length === 0 &&
           event.pointerType !== 'touch' &&
@@ -1448,21 +1546,35 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           pointer.hoverSample === armedPrior.hoverSample &&
           pointer.motionSeq === armedPrior.motionSeq
         ) {
-          if (event.defaultPrevented) {
-            if (
-              pointer.hoverRevision === armedPrior.hoverRevision ||
-              pointer.hoverToken === armedPrior.hoverRevision - armedPrior.generation
-            ) {
+          const sameToken = pointer.hoverToken === armedPrior.hoverRevision - armedPrior.generation;
+          const sameIntent = pointer.hoverRevision === armedPrior.hoverRevision || sameToken;
+          if (event.defaultPrevented || !acceptsSurfacePointer(event, view)) {
+            if (sameIntent) {
               pointer.clearHover(undefined, undefined, !pointer.active);
             } else {
               pointer.rejectMotion();
             }
-          } else if (!pointer.active) {
+          } else if (pointer.active) {
+            if (sameIntent) {
+              pointer.hover(event, false, false, false);
+            } else {
+              pointer.rememberPosition(event.clientX, event.clientY);
+            }
+          } else if (sameIntent) {
             reportHover(
               event,
               false,
-              pointer.hoverRevision !== armedPrior.hoverRevision,
-              armedPrior.hoverRevision,
+              false,
+              pointer.hoverRevision,
+              armedPrior.hoverSample,
+              armedPrior.motionSeq,
+            );
+          } else {
+            reportHover(
+              event,
+              false,
+              true,
+              undefined,
               armedPrior.hoverSample,
               armedPrior.motionSeq,
             );
@@ -1609,7 +1721,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       c.exceededRadius = true;
       c.exceededMoveSeq = 0;
     }
-    settlePendingMove(prior?.moveSeq);
+    settlePendingMove(prior?.moveSeq, rect);
     if (disposed) {
       return;
     }
@@ -1703,8 +1815,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           interruptAndExit(rejectedToken, pointer!.hoverSample);
         } else {
           const moveOwner = pointer?.gestureToken;
+          const activeAction = c.action;
           try {
-            c.action.move(c.x, c.y, dragging, samples, () => !event.defaultPrevented);
+            pointer!.watchEvent(event, sample ?? pointer!.hoverSample, () =>
+              activeAction.move(c.x, c.y, dragging, samples, () => !event.defaultPrevented),
+            );
           } catch (error) {
             if (
               !disposed &&
@@ -1751,12 +1866,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         panX += c.x - oldX;
         panY += c.y - oldY;
       } else if (dragging && (c.x !== panX || c.y !== panY)) {
-        camera.panBy((c.x - panX) * sx, (c.y - panY) * sy);
+        const dx = (c.x - panX) * sx;
+        const dy = (c.y - panY) * sy;
         panX = c.x;
         panY = c.y;
-        if (currentHover(intent, sample)) {
-          pointer?.clearHover();
-        }
+        runBoth(
+          () => camera.panBy(dx, dy),
+          () => {
+            if (currentHover(intent, sample)) {
+              pointer?.clearHover();
+            }
+          },
+        );
       }
       if (!dragging && event.pointerType !== 'touch' && pointer && pointer.hoverSample === sample) {
         if (event.defaultPrevented && pointer.hoverRevision !== intent) {
@@ -1793,7 +1914,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const contact = contacts[index]!;
     runBoth(
       () => {
-        if (pendingPanContact && pendingPanContact !== contact) {
+        if (pendingPanContact && (pendingPanContact !== contact || contact.released)) {
           settlePendingMove();
         }
       },
@@ -2190,7 +2311,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const owner = pointer?.gestureToken;
     const action = contact.action;
     try {
-      settlePendingMove();
+      settlePendingMove(undefined, rect);
     } catch (error) {
       const remaining = contacts.indexOf(contact);
       if (remaining >= 0) {
@@ -2389,21 +2510,24 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           : undefined;
         let releasedSample: number | undefined;
         try {
-          releasedSample = action.release(
-            x,
-            y,
-            postTravel,
-            captured?.admission,
-            hoverMode,
-            unclassified,
-            () => !event.defaultPrevented,
-            choiceRadius,
-            (remembered) => {
-              if (remembered !== undefined) {
-                sample = remembered;
-              }
-              preMotion = pointer!.motionSeq;
-            },
+          releasedSample = pointer!.watchEvent(event, sample ?? pointer!.hoverSample, () =>
+            action.release(
+              x,
+              y,
+              postTravel,
+              captured?.admission,
+              hoverMode,
+              unclassified,
+              () => !event.defaultPrevented,
+              choiceRadius,
+              (remembered) => {
+                if (remembered !== undefined) {
+                  sample = remembered;
+                  pointer!.watchEventSample(remembered);
+                }
+                preMotion = pointer!.motionSeq;
+              },
+            ),
           );
         } catch (error) {
           try {
@@ -2428,7 +2552,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
     }
     if (pan && (panDx || panDy) && !event.defaultPrevented) {
-      camera.panBy(panDx, panDy);
+      try {
+        camera.panBy(panDx, panDy);
+      } catch (error) {
+        try {
+          settleReleaseHover(
+            event,
+            intent,
+            sample,
+            blocked,
+            preMotion,
+            preGen,
+            rememberedRelease,
+            true,
+          );
+        } catch {
+          // Preserve the original failure from camera invalidation.
+        }
+        throw error;
+      }
     }
     if (validTap !== null && !lostFocus && !unclassified && !event.defaultPrevented) {
       if (
@@ -3069,24 +3211,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           } else {
             contact.lastMoveSeq = mseq;
             const generation = hoverRevision - pointer.hoverToken;
-            if (contact !== ending) {
-              recordPendingMove(contact, mseq, event);
-              if (disposed) {
-                return;
+            try {
+              if (contact !== ending) {
+                recordPendingMove(contact, mseq, event, tapRect, hoverRevision, hoverSample);
+              }
+            } finally {
+              if (!disposed) {
+                (cancelHover ??= new WeakMap()).set(event, {
+                  contact,
+                  id,
+                  moveSeq: mseq,
+                  pendingSeq,
+                  exceededRadius: moveExceeded,
+                  hoverRevision,
+                  hoverSample,
+                  motionSeq,
+                  generation,
+                  hadContact: true,
+                });
               }
             }
-            (cancelHover ??= new WeakMap()).set(event, {
-              contact,
-              id,
-              moveSeq: mseq,
-              pendingSeq,
-              exceededRadius: moveExceeded,
-              hoverRevision,
-              hoverSample,
-              motionSeq,
-              generation,
-              hadContact: true,
-            });
           }
         } else if (
           !initialContact &&
@@ -3307,6 +3451,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             throw error;
           }
         } else {
+          contact.released = true;
           captureReleaseTap(event, contact, record);
         }
       },
@@ -3716,9 +3861,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const id = event.pointerId;
         const contact = contacts[contactIndex(id)];
         if (contact) {
+          let tapRect: DOMRect | undefined;
           let moveExceeded = false;
           if (contacts.length === 1 && contact === contacts[0] && !dragging) {
             moveExceeded = checkSingleMoveRadius(contact, event);
+            tapRect = checkedTapRect;
             checkedTapRect = undefined;
             if (!contacts.includes(contact)) {
               return;
@@ -3726,20 +3873,22 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
           const mseq = ++nextMoveSeq;
           contact.lastMoveSeq = mseq;
-          recordPendingMove(contact, mseq, event);
-          if (disposed) {
-            return;
+          try {
+            recordPendingMove(contact, mseq, event, tapRect);
+          } finally {
+            if (!disposed) {
+              (cancelHover ??= new WeakMap()).set(event, {
+                contact,
+                id,
+                moveSeq: mseq,
+                exceededRadius: moveExceeded,
+                hoverRevision: 0,
+                hoverSample: 0,
+                motionSeq: 0,
+                hadContact: true,
+              });
+            }
           }
-          (cancelHover ??= new WeakMap()).set(event, {
-            contact,
-            id,
-            moveSeq: mseq,
-            exceededRadius: moveExceeded,
-            hoverRevision: 0,
-            hoverSample: 0,
-            motionSeq: 0,
-            hadContact: true,
-          });
         }
       },
       { ...options, capture: true, passive: true },
@@ -3766,6 +3915,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         };
         (releases ??= new WeakMap()).set(event, record);
         if (contact) {
+          contact.released = true;
           captureReleaseTap(event, contact, record);
         }
       },

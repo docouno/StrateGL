@@ -133,6 +133,27 @@ export function attachRuntimeInput(
   let proposalTarget: string | null | undefined;
   let proposalPreserved = false;
   let previewSample = -1;
+  let activeEvent: PointerEvent | undefined;
+  let activeEventSample = -1;
+
+  function watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T {
+    const prevEvent = activeEvent;
+    const prevSample = activeEventSample;
+    activeEvent = event;
+    activeEventSample = sample;
+    try {
+      return run();
+    } finally {
+      activeEvent = prevEvent;
+      activeEventSample = prevSample;
+    }
+  }
+
+  function syncActiveEvent(): void {
+    if (activeEvent && activeEventSample === hoverSample && activeEvent.defaultPrevented) {
+      pointerKnown = false;
+    }
+  }
 
   function resolve(
     source: HitSource,
@@ -307,6 +328,7 @@ export function attachRuntimeInput(
   }
 
   function refreshHover(): void {
+    syncActiveEvent();
     const intent = hover.revision;
     const owner = generation;
     const sample = hoverSample;
@@ -852,15 +874,14 @@ export function attachRuntimeInput(
     const afterView = hover.revision;
     let sampled: PickResult | undefined;
     try {
-      sampled = active
-        ? placement.hover(
-            x,
-            y,
-            true,
-            samples,
-            watchPrevent ? () => !event.defaultPrevented : undefined,
-          )
-        : undefined;
+      if (active) {
+        sampled =
+          watchPrevent && event
+            ? watchEvent(event, sample, () =>
+                placement.hover(x, y, true, samples, () => !event.defaultPrevented),
+              )
+            : placement.hover(x, y, true, samples);
+      }
     } catch (error) {
       if (watchPrevent && event.defaultPrevented) {
         if (sample === hoverSample && afterMotion === motionSeq) {
@@ -869,8 +890,7 @@ export function attachRuntimeInput(
         if (
           !disposed &&
           !keepHover &&
-          generation === beforeGeneration &&
-          afterView === hover.revision &&
+          options.view() !== null &&
           isCurrentHoverIntent(hoverToken, sample)
         ) {
           try {
@@ -887,12 +907,7 @@ export function attachRuntimeInput(
         pointerKnown = false;
       }
       const stillActive = active && gesture === placement.token;
-      if (
-        keepHover ||
-        generation !== beforeGeneration ||
-        afterView !== hover.revision ||
-        !isCurrentHoverIntent(hoverToken, sample)
-      ) {
+      if (keepHover || !options.view() || !isCurrentHoverIntent(hoverToken, sample)) {
         if (stillActive) {
           placement.hover(x, y, false);
         }
@@ -1028,6 +1043,12 @@ export function attachRuntimeInput(
     },
     hover: (event, held = false, keepHover = false, notifyPlacement = true) =>
       updateHover(event, held, NaN, NaN, notifyPlacement, keepHover),
+    watchEvent,
+    watchEventSample(sample: number) {
+      if (activeEvent) {
+        activeEventSample = sample;
+      }
+    },
     rememberPosition(x, y) {
       if (!disposed) {
         remember(x, y, undefined, true);
@@ -1104,6 +1125,7 @@ export function attachRuntimeInput(
       hover.pending = settledHoverSample !== hoverSample;
     },
     prepareHover(candidate, detail, visibilityChanged) {
+      syncActiveEvent();
       preparedHoverRevision = hover.revision;
       preparedHoverSample = hoverSample;
       if (!pointerKnown) {
