@@ -419,6 +419,9 @@ export function attachRuntimeInput(
       motionSeq === motion
     ) {
       pointerKnown = false;
+      if (sampleEventRef?.deref() === event) {
+        clearTrackedEvent();
+      }
     }
     return accepted;
   }
@@ -429,6 +432,7 @@ export function attachRuntimeInput(
     event?: PointerEvent,
     silent = false,
     onSample?: (sample: number) => void,
+    trackedEvent?: PointerEvent,
   ): number {
     // The pending-capture check and the surface can see the same move.
     // A host hover set between them already owns this sample.
@@ -459,6 +463,10 @@ export function attachRuntimeInput(
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
+      const currentEvent = trackedEvent ?? activeEvent;
+      if (sampleEventRef && (!currentEvent || sampleEventRef.deref() !== currentEvent)) {
+        clearTrackedEvent();
+      }
       return hoverSample;
     }
     hoverSample++;
@@ -872,7 +880,7 @@ export function attachRuntimeInput(
     if (!event) {
       clearPointerLocation();
     } else if (!captured) {
-      remember(x, y, undefined, keepHover);
+      remember(x, y, undefined, keepHover, undefined, event);
     }
     const sample = hoverSample;
     const afterMotion = motionSeq;
@@ -1089,9 +1097,9 @@ export function attachRuntimeInput(
         activeEventSample = sample;
       }
     },
-    rememberPosition(x, y) {
+    rememberPosition(x, y, event) {
       if (!disposed) {
-        remember(x, y, undefined, true);
+        remember(x, y, undefined, true, undefined, event);
       }
     },
     clearHover(x?: number, y?: number, notifyPlacement = true) {

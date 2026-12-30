@@ -84,6 +84,7 @@ interface SurfaceInput {
     event?: PointerEvent,
     silent?: boolean,
     onSample?: (sample: number) => void,
+    trackedEvent?: PointerEvent,
   ): number;
   preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
@@ -1844,7 +1845,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           const x = event.clientX;
           const y = event.clientY;
           if (mode === 'position') {
-            input.remember(x, y, undefined, true);
+            input.remember(x, y, undefined, true, undefined, event);
           } else {
             input.remember(x, y, event, false, onRemember);
           }
