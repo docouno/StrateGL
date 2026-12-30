@@ -13753,6 +13753,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     sceneRef: () => ReturnType<typeof prepareScene>,
     cam: ReturnType<typeof createViewportCamera>,
     interaction?: Parameters<typeof createInteractionControllerWithLifetime>[0]['interaction'],
+    canPick: () => boolean = () => true,
   ) {
     const initial = sceneRef();
     const { controller: ctrl, presentation } = createInteractionControllerWithLifetime(
@@ -13807,7 +13808,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         frameId: () => 1,
         shapeRevision: () => 1,
         canResolve: () => true,
-        canPick: () => true,
+        canPick,
         previews: {
           contains: () => false,
           exposedPixel: (x, y, _c, out) => {
@@ -20202,12 +20203,19 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       heightCss: 600,
       zoom: 60,
     });
+    let pickReady = true;
     const hoverLog: Array<string | null> = [];
-    const harness = makeHarness(env, () => scene, cam, {
-      onHoverChange(e) {
-        hoverLog.push(e.next?.id ?? null);
+    const harness = makeHarness(
+      env,
+      () => scene,
+      cam,
+      {
+        onHoverChange(e) {
+          hoverLog.push(e.next?.id ?? null);
+        },
       },
-    });
+      () => pickReady,
+    );
     const step = () => {
       const hit = harness.adapter.prepareHover(cam, 'full', false);
       if (hit !== undefined) {
@@ -20233,6 +20241,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         step();
       } else if (docAction === 'early-release' && ptr.pointerId === 5) {
         ptr.preventDefault();
+        ptr.stopPropagation();
       }
     };
     doc.addEventListener('pointerup', onDocUp, { capture: true });
@@ -20298,14 +20307,20 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       closedRoot.dispatch(upSib3, true);
       expect(harness.ctrl.hoveredId, 'untrack-preserves-programmatic-n2').toBe('n2');
 
-      // (c) prepareHover() on tentativeBlocked with hover.pending must not emit spurious null.
+      // (c) prepareHover() on tentativeBlocked with real pending hoverSample must not emit spurious null.
       sendFull(winWithNode, doc, surface, 'pointermove', p0Mid.x, p0Mid.y, 1, {
         buttons: 0,
         root: closedRoot,
       });
       expect(harness.ctrl.hoveredId).toBe('n0');
       hoverLog.length = 0;
-      harness.adapter.recordHover(undefined);
+      pickReady = false;
+      sendFull(winWithNode, doc, surface, 'pointermove', p0Mid.x + 1, p0Mid.y, 1, {
+        buttons: 0,
+        root: closedRoot,
+      });
+      pickReady = true;
+      expect(harness.adapter.hoverPending, 'real-pending-sample-armed').toBe(true);
       docAction = 'spurious-null';
       const { event: upSib4 } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 4, compHost, {
         pointerType: 'pen',
@@ -20318,7 +20333,8 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       closedRoot.dispatch(upSib4, true);
       expect(hoverLog, 'tentative-blocked-no-spurious-null').not.toContain(null);
 
-      // (d) shadowHost releases capture before window capture, isolated via bubble gotpointercapture & bubble up.
+      // (d) shadowHost acquires and releases capture before window capture, staying isolated even if stopped before bubble.
+      shadowHost.setPointerCapture(5);
       const { event: gotHost } = makePtrEvent(
         'gotpointercapture',
         p0Mid.x,
@@ -20331,15 +20347,29 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       );
       Object.defineProperty(gotHost, 'target', { value: shadowHost, configurable: true });
       winWithNode.dispatch(gotHost, false);
+      shadowHost.releasePointerCapture(5);
+      expect(shadowHost.hasPointerCapture(5)).toBe(false);
       docAction = 'early-release';
-      const { event: upHost5 } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 5, shadowHost, {
-        pointerType: 'pen',
-        buttons: 0,
-      });
+      const { event: upHost5, wasStopped: upHost5Stopped } = makePtrEvent(
+        'pointerup',
+        p0Mid.x,
+        p0Mid.y,
+        5,
+        shadowHost,
+        {
+          pointerType: 'pen',
+          buttons: 0,
+        },
+      );
       Object.defineProperty(upHost5, 'target', { value: shadowHost, configurable: true });
       winWithNode.dispatch(upHost5, true);
-      doc.dispatch(upHost5, true);
-      winWithNode.dispatch(upHost5, false);
+      if (!upHost5Stopped()) {
+        doc.dispatch(upHost5, true);
+      }
+      // Verify isolation before any window bubble runs.
+      expect(harness.runtime.editor!.swap('n0', 'n1', 2)).toMatchObject({ ok: true });
+      step();
+      expect(harness.ctrl.hoveredId, 'shadowhost-early-release-isolated').toBe('n1');
       const { event: lostHost } = makePtrEvent(
         'lostpointercapture',
         p0Mid.x,
@@ -20352,11 +20382,9 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       );
       Object.defineProperty(lostHost, 'target', { value: shadowHost, configurable: true });
       winWithNode.dispatch(lostHost, false);
-      expect(harness.runtime.editor!.swap('n0', 'n1', 2)).toMatchObject({ ok: true });
-      step();
-      expect(harness.ctrl.hoveredId, 'shadowhost-early-release-isolated').toBe('n1');
 
       // Also verify shadowHost without prior gotpointercapture is cleaned up on window bubble.
+      docAction = 'none';
       const { event: upHost6 } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 6, shadowHost, {
         pointerType: 'pen',
         buttons: 0,
@@ -20369,7 +20397,8 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       step();
       expect(harness.ctrl.hoveredId, 'shadowhost-bubble-untracks-tentative').toBe('n0');
 
-      // (e) Reparenting surface to a new closed ShadowRoot prunes stale foreignShadowCaptures from old root.
+      // (e) Reparenting surface to a new closed ShadowRoot prunes stale foreignShadowCaptures from old root
+      //     (exercised with realistic retargeted target=shadowHost2 at window/doc and non-zero eventPhase at surface).
       const { event: gotStale } = makePtrEvent('gotpointercapture', p0Mid.x, p0Mid.y, 1, compHost, {
         pointerType: 'mouse',
       });
@@ -20385,10 +20414,23 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       surface.dispatch(new Event('blur'));
       const p1 = harness.slotCenter('n1');
       const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
-      sendFull(winWithNode, doc, surface, 'pointermove', p1Mid.x, p1Mid.y, 1, {
+      const { event: reparentMove } = makePtrEvent('pointermove', p1Mid.x, p1Mid.y, 1, canvas, {
         buttons: 0,
-        root: closedRoot2,
       });
+      Object.defineProperty(reparentMove, 'target', { value: shadowHost2, configurable: true });
+      reparentMove.composedPath = () => [shadowHost2, doc, winWithNode] as unknown as EventTarget[];
+      winWithNode.dispatch(reparentMove, true);
+      doc.dispatch(reparentMove, true);
+      Object.defineProperty(reparentMove, 'target', { value: canvas, configurable: true });
+      reparentMove.composedPath = () =>
+        [canvas, surface, closedRoot2, shadowHost2, doc, winWithNode] as unknown as EventTarget[];
+      closedRoot2.dispatch(reparentMove, true);
+      Object.defineProperty(reparentMove, 'eventPhase', { value: 3, configurable: true });
+      try {
+        surface.dispatch(reparentMove);
+      } finally {
+        Object.defineProperty(reparentMove, 'eventPhase', { value: 0, configurable: true });
+      }
       expect(harness.ctrl.hoveredId, 'reparent-prunes-stale-foreign-capture').toBe('n1');
     } finally {
       doc.removeEventListener('pointerup', onDocUp, { capture: true });
@@ -20720,6 +20762,905 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       cam.panBy(150, 0);
       step();
       expect(ctrl.hoveredId, `late-veto-setScene-after-pan-${explicitOverride}`).toBe(
+        explicitOverride ? 'n2' : null,
+      );
+    } finally {
+      doc.removeEventListener('pointermove', onDocMove, { capture: true });
+      adapter.dispose();
+    }
+  }
+
+  // (51) Transient 0x0 surface collapse during a single touch contact's pointermove or pointerup
+  //      must not wipe independent mouse hover coordinates.
+  for (const collapseEvent of ['pointermove', 'pointerup'] as const) {
+    for (const preventTouch of [false, true] as const) {
+      const env = makeEnv();
+      const { win, doc, surface } = env;
+      const origRect = surface.rect;
+      const zeroRect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 } as DOMRect;
+      const graph = layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 1 },
+      );
+      const scene = prepareScene(
+        packScene(graph),
+        world,
+        `touch-zero-collapse-${collapseEvent}-${preventTouch}`,
+        {
+          placement: {
+            baseKey: `touch-zero-collapse-${collapseEvent}-${preventTouch}`,
+            canMove: () => true,
+            canSwap: () => true,
+          },
+        },
+      );
+      const cam = createViewportCamera({
+        mode: 'plan',
+        centerU: 3,
+        centerV: 3,
+        widthCss: 600,
+        heightCss: 600,
+        zoom: 60,
+      });
+      const harness = makeHarness(env, () => scene, cam);
+      const step = () => {
+        const hit = harness.adapter.prepareHover(cam, 'full', false);
+        if (hit !== undefined) {
+          harness.presentation.prepare(undefined, hit);
+          harness.presentation.commit();
+        }
+        harness.adapter.commitHover();
+      };
+      let armCollapse = false;
+      const onDocTouch = (e: Event) => {
+        const ptr = e as PointerEvent;
+        if (armCollapse && ptr.pointerType === 'touch') {
+          armCollapse = false;
+          if (preventTouch) {
+            ptr.preventDefault();
+          }
+          surface.rect = zeroRect;
+        }
+      };
+      doc.addEventListener(collapseEvent, onDocTouch, { capture: true });
+      try {
+        const p0 = harness.slotCenter('n0');
+        const p1 = harness.slotCenter('n1');
+        const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+        const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+        sendFull(win, doc, surface, 'pointermove', p1Mid.x, p1Mid.y, 1, { buttons: 0 });
+        expect(harness.ctrl.hoveredId).toBe('n1');
+        sendFull(win, doc, surface, 'pointerdown', p0Mid.x, p0Mid.y, 2, {
+          pointerType: 'touch',
+          buttons: 1,
+        });
+        armCollapse = true;
+        if (collapseEvent === 'pointermove') {
+          sendFull(win, doc, surface, 'pointermove', p0Mid.x + 1, p0Mid.y, 2, {
+            pointerType: 'touch',
+            buttons: 1,
+          });
+          surface.rect = origRect;
+          sendFull(win, doc, surface, 'pointercancel', p0Mid.x + 1, p0Mid.y, 2, {
+            pointerType: 'touch',
+            buttons: 0,
+          });
+        } else {
+          sendFull(win, doc, surface, 'pointerup', p0Mid.x, p0Mid.y, 2, {
+            pointerType: 'touch',
+            buttons: 0,
+          });
+          surface.rect = origRect;
+        }
+        expect(harness.runtime.editor!.swap('n1', 'n3', 0)).toMatchObject({ ok: true });
+        step();
+        expect(
+          harness.ctrl.hoveredId,
+          `touch-zero-preserves-mouse-${collapseEvent}-${preventTouch}`,
+        ).toBe('n3');
+      } finally {
+        surface.rect = origRect;
+        doc.removeEventListener(collapseEvent, onDocTouch, { capture: true });
+        harness.adapter.dispose();
+      }
+    }
+  }
+
+  // (52) Deferred closed-ShadowRoot events (slotted light-DOM button & transient overlay removed in doc capture)
+  //      must honor document-capture preventDefault() during a nested frame and preserve explicit setHover('n2').
+  for (const viewMode of ['plan', 'isometric'] as const) {
+    for (const kind of ['slotted-button', 'transient-overlay'] as const) {
+      const env = makeEnv();
+      const { win, doc, surface, canvas } = env;
+      class ShadowNode extends MockEl {
+        tagName = 'DIV';
+        matches(selector?: string) {
+          return this.tagName === 'BUTTON' && Boolean(selector?.includes('button'));
+        }
+        contains(other: unknown) {
+          let cur = other as MockEl | null;
+          while (cur) {
+            if (cur === this) {
+              return true;
+            }
+            cur = cur.parentNode;
+          }
+          return false;
+        }
+      }
+      const winWithNode = Object.assign(win, { Node: MockEl });
+      const shadowHost = new ShadowNode();
+      shadowHost.ownerDocument = doc;
+      const closedRoot = new MockShadowRoot(shadowHost, 'closed');
+      const slotEl = new ShadowNode();
+      slotEl.ownerDocument = doc;
+      slotEl.parentNode = surface;
+      slotEl.rootOverride = closedRoot;
+      const button = new ShadowNode();
+      button.tagName = 'BUTTON';
+      button.ownerDocument = doc;
+      button.parentNode = shadowHost;
+      button.assignedSlot = null;
+      const overlayEl = new ShadowNode();
+      overlayEl.ownerDocument = doc;
+      overlayEl.rootOverride = closedRoot;
+      Object.setPrototypeOf(surface, ShadowNode.prototype);
+      Object.setPrototypeOf(canvas, ShadowNode.prototype);
+      surface.rootOverride = closedRoot;
+      canvas.rootOverride = closedRoot;
+      let overlayActive = kind === 'transient-overlay';
+      closedRoot.elementFromPoint = () => (overlayActive ? overlayEl : canvas);
+      closedRoot.hitTarget = canvas;
+
+      const graph = layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 1 },
+      );
+      const scene = prepareScene(packScene(graph), world, `defer-doc-veto-${viewMode}-${kind}`, {
+        placement: {
+          baseKey: `defer-doc-veto-${viewMode}-${kind}`,
+          canMove: () => true,
+          canSwap: () => true,
+        },
+      });
+      const cam = createViewportCamera({
+        mode: viewMode,
+        centerU: 3,
+        centerV: 3,
+        widthCss: 600,
+        heightCss: 600,
+        zoom: 60,
+      });
+      const harness = makeHarness(env, () => scene, cam);
+      const step = () => {
+        const hit = harness.adapter.prepareHover(cam, 'full', false);
+        if (hit !== undefined) {
+          harness.presentation.prepare(undefined, hit);
+          harness.presentation.commit();
+        }
+        harness.adapter.commitHover();
+      };
+      let armDoc = false;
+      const onDocMove = (e: Event) => {
+        if (!armDoc) {
+          return;
+        }
+        armDoc = false;
+        overlayActive = false;
+        e.preventDefault();
+        harness.ctrl.setHover('n2');
+        cam.panBy(1, 0);
+        step();
+      };
+      doc.addEventListener('pointermove', onDocMove, { capture: true });
+      try {
+        const p0 = harness.slotCenter('n0');
+        const p1 = harness.slotCenter('n1');
+        const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+        const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+        overlayActive = false;
+        sendFull(winWithNode, doc, surface, 'pointermove', p0Mid.x, p0Mid.y, 1, {
+          buttons: 0,
+          root: closedRoot,
+        });
+        expect(harness.ctrl.hoveredId).toBe('n0');
+
+        overlayActive = kind === 'transient-overlay';
+        armDoc = true;
+        const innerTarget = kind === 'slotted-button' ? button : canvas;
+        const outerTarget = kind === 'slotted-button' ? button : shadowHost;
+        const { event: ev } = makePtrEvent('pointermove', p1Mid.x, p1Mid.y, 1, innerTarget, {
+          buttons: 0,
+        });
+        Object.defineProperty(ev, 'target', { value: outerTarget, configurable: true });
+        ev.composedPath = () =>
+          (kind === 'slotted-button'
+            ? [button, shadowHost, doc, winWithNode]
+            : [shadowHost, doc, winWithNode]) as unknown as EventTarget[];
+        winWithNode.dispatch(ev, true);
+        doc.dispatch(ev, true);
+        expect(harness.ctrl.hoveredId, `defer-doc-nested-${viewMode}-${kind}`).toBe('n2');
+        Object.defineProperty(ev, 'target', { value: innerTarget, configurable: true });
+        ev.composedPath = () =>
+          (kind === 'slotted-button'
+            ? [button, slotEl, surface, closedRoot, shadowHost, doc, winWithNode]
+            : [
+                canvas,
+                surface,
+                closedRoot,
+                shadowHost,
+                doc,
+                winWithNode,
+              ]) as unknown as EventTarget[];
+        closedRoot.dispatch(ev, true);
+        Object.defineProperty(ev, 'eventPhase', { value: 3, configurable: true });
+        try {
+          surface.dispatch(ev);
+        } finally {
+          Object.defineProperty(ev, 'eventPhase', { value: 0, configurable: true });
+        }
+        expect(harness.ctrl.hoveredId, `defer-after-delivery-${viewMode}-${kind}`).toBe('n2');
+        cam.panBy(1, 0);
+        step();
+        expect(harness.ctrl.hoveredId, `defer-after-pan-${viewMode}-${kind}`).toBe('n2');
+      } finally {
+        doc.removeEventListener('pointermove', onDocMove, { capture: true });
+        harness.adapter.dispose();
+      }
+    }
+  }
+
+  // (53) Nested closed -> closed Shadow DOM: slotted light-DOM button child of innerHost clears hover,
+  //      while sibling button slotted outside surface and outer sibling remain isolated.
+  {
+    const env = makeEnv();
+    const { win, doc, surface, canvas } = env;
+    class ShadowNode extends MockEl {
+      tagName = 'DIV';
+      matches(selector?: string) {
+        return this.tagName === 'BUTTON' && Boolean(selector?.includes('button'));
+      }
+      contains(other: unknown) {
+        let cur = other as MockEl | null;
+        while (cur) {
+          if (cur === this) {
+            return true;
+          }
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    }
+    const winWithNode = Object.assign(win, { Node: MockEl });
+    const outerHost = new ShadowNode();
+    outerHost.ownerDocument = doc;
+    const outerClosed = new MockShadowRoot(outerHost, 'closed');
+    const innerHost = new ShadowNode();
+    innerHost.ownerDocument = doc;
+    innerHost.rootOverride = outerClosed;
+    const innerClosed = new MockShadowRoot(innerHost, 'closed');
+    const slotInSurface = new ShadowNode();
+    slotInSurface.ownerDocument = doc;
+    slotInSurface.parentNode = surface;
+    slotInSurface.rootOverride = innerClosed;
+    const headerDiv = new ShadowNode();
+    headerDiv.ownerDocument = doc;
+    headerDiv.rootOverride = innerClosed;
+    const slotInHeader = new ShadowNode();
+    slotInHeader.ownerDocument = doc;
+    slotInHeader.parentNode = headerDiv;
+    slotInHeader.rootOverride = innerClosed;
+    const slottedBtn = new ShadowNode();
+    slottedBtn.tagName = 'BUTTON';
+    slottedBtn.ownerDocument = doc;
+    slottedBtn.parentNode = innerHost;
+    slottedBtn.rootOverride = outerClosed;
+    slottedBtn.assignedSlot = null;
+    const headerBtn = new ShadowNode();
+    headerBtn.tagName = 'BUTTON';
+    headerBtn.ownerDocument = doc;
+    headerBtn.parentNode = innerHost;
+    headerBtn.rootOverride = outerClosed;
+    headerBtn.assignedSlot = null;
+    const outerSibling = new ShadowNode();
+    outerSibling.ownerDocument = doc;
+    outerSibling.rootOverride = outerClosed;
+    Object.setPrototypeOf(surface, ShadowNode.prototype);
+    Object.setPrototypeOf(canvas, ShadowNode.prototype);
+    surface.rootOverride = innerClosed;
+    canvas.rootOverride = innerClosed;
+    innerClosed.elementFromPoint = () => canvas;
+    innerClosed.hitTarget = canvas;
+
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const scene = prepareScene(packScene(graph), world, 'nested-closed-slot', {
+      placement: { baseKey: 'nested-closed-slot', canMove: () => true, canSwap: () => true },
+    });
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const harness = makeHarness(env, () => scene, cam);
+    const step = () => {
+      const hit = harness.adapter.prepareHover(cam, 'full', false);
+      if (hit !== undefined) {
+        harness.presentation.prepare(undefined, hit);
+        harness.presentation.commit();
+      }
+      harness.adapter.commitHover();
+    };
+    try {
+      const p0 = harness.slotCenter('n0');
+      const p1 = harness.slotCenter('n1');
+      const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+      const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+      const dispatchOnCanvas = (x: number, y: number) => {
+        const { event: ev } = makePtrEvent('pointermove', x, y, 1, canvas, { buttons: 0 });
+        Object.defineProperty(ev, 'target', { value: outerHost, configurable: true });
+        ev.composedPath = () => [outerHost, doc, winWithNode] as unknown as EventTarget[];
+        winWithNode.dispatch(ev, true);
+        doc.dispatch(ev, true);
+        Object.defineProperty(ev, 'target', { value: innerHost, configurable: true });
+        ev.composedPath = () =>
+          [innerHost, outerClosed, outerHost, doc, winWithNode] as unknown as EventTarget[];
+        outerClosed.dispatch(ev, true);
+        Object.defineProperty(ev, 'target', { value: canvas, configurable: true });
+        ev.composedPath = () =>
+          [
+            canvas,
+            surface,
+            innerClosed,
+            innerHost,
+            outerClosed,
+            outerHost,
+            doc,
+            winWithNode,
+          ] as unknown as EventTarget[];
+        innerClosed.dispatch(ev, true);
+        Object.defineProperty(ev, 'eventPhase', { value: 3, configurable: true });
+        try {
+          surface.dispatch(ev);
+        } finally {
+          Object.defineProperty(ev, 'eventPhase', { value: 0, configurable: true });
+        }
+      };
+
+      dispatchOnCanvas(p0Mid.x, p0Mid.y);
+      expect(harness.ctrl.hoveredId).toBe('n0');
+
+      // Slotted light-DOM button child of innerHost inside surface clears hover and keeps it cleared across swap.
+      const { event: btnEv } = makePtrEvent('pointermove', p1Mid.x, p1Mid.y, 1, slottedBtn, {
+        buttons: 0,
+      });
+      Object.defineProperty(btnEv, 'target', { value: outerHost, configurable: true });
+      btnEv.composedPath = () => [outerHost, doc, winWithNode] as unknown as EventTarget[];
+      winWithNode.dispatch(btnEv, true);
+      doc.dispatch(btnEv, true);
+      Object.defineProperty(btnEv, 'target', { value: slottedBtn, configurable: true });
+      btnEv.composedPath = () =>
+        [
+          slottedBtn,
+          innerHost,
+          outerClosed,
+          outerHost,
+          doc,
+          winWithNode,
+        ] as unknown as EventTarget[];
+      outerClosed.dispatch(btnEv, true);
+      btnEv.composedPath = () =>
+        [
+          slottedBtn,
+          slotInSurface,
+          surface,
+          innerClosed,
+          innerHost,
+          outerClosed,
+          outerHost,
+          doc,
+          winWithNode,
+        ] as unknown as EventTarget[];
+      innerClosed.dispatch(btnEv, true);
+      Object.defineProperty(btnEv, 'eventPhase', { value: 3, configurable: true });
+      try {
+        surface.dispatch(btnEv);
+      } finally {
+        Object.defineProperty(btnEv, 'eventPhase', { value: 0, configurable: true });
+      }
+      expect(harness.ctrl.hoveredId, 'nested-closed-slotted-clears').toBeNull();
+      expect(harness.runtime.editor!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      step();
+      expect(harness.ctrl.hoveredId, 'nested-closed-slotted-stays-null').toBeNull();
+
+      // Re-establish hover on n1 (now at p0Mid), then dispatch prevented foreign headerBtn & outerSibling events.
+      dispatchOnCanvas(p0Mid.x, p0Mid.y);
+      expect(harness.ctrl.hoveredId).toBe('n1');
+
+      const { event: hdrEv } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 2, headerBtn, {
+        pointerType: 'pen',
+        buttons: 0,
+      });
+      Object.defineProperty(hdrEv, 'target', { value: outerHost, configurable: true });
+      hdrEv.composedPath = () => [outerHost, doc, winWithNode] as unknown as EventTarget[];
+      winWithNode.dispatch(hdrEv, true);
+      hdrEv.preventDefault();
+      Object.defineProperty(hdrEv, 'target', { value: headerBtn, configurable: true });
+      hdrEv.composedPath = () =>
+        [
+          headerBtn,
+          innerHost,
+          outerClosed,
+          outerHost,
+          doc,
+          winWithNode,
+        ] as unknown as EventTarget[];
+      outerClosed.dispatch(hdrEv, true);
+      hdrEv.composedPath = () =>
+        [
+          headerBtn,
+          slotInHeader,
+          headerDiv,
+          innerClosed,
+          innerHost,
+          outerClosed,
+          outerHost,
+          doc,
+          winWithNode,
+        ] as unknown as EventTarget[];
+      innerClosed.dispatch(hdrEv, true);
+      expect(harness.runtime.editor!.swap('n0', 'n1', 1)).toMatchObject({ ok: true });
+      step();
+      expect(harness.ctrl.hoveredId, 'nested-closed-header-btn-foreign').toBe('n0');
+
+      const { event: outEv } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 3, outerSibling, {
+        pointerType: 'pen',
+        buttons: 0,
+      });
+      Object.defineProperty(outEv, 'target', { value: outerHost, configurable: true });
+      outEv.composedPath = () => [outerHost, doc, winWithNode] as unknown as EventTarget[];
+      winWithNode.dispatch(outEv, true);
+      outEv.preventDefault();
+      Object.defineProperty(outEv, 'target', { value: outerSibling, configurable: true });
+      outEv.composedPath = () =>
+        [outerSibling, outerClosed, outerHost, doc, winWithNode] as unknown as EventTarget[];
+      outerClosed.dispatch(outEv, true);
+      expect(harness.runtime.editor!.swap('n0', 'n1', 2)).toMatchObject({ ok: true });
+      step();
+      expect(harness.ctrl.hoveredId, 'nested-closed-outer-sibling-foreign').toBe('n1');
+    } finally {
+      harness.adapter.dispose();
+    }
+  }
+
+  // (54) Foreign shadow capture clears when (a) a removed inner capturer fires lostpointercapture on document,
+  //      and (b) surfaceA reparents from inner closed S up to outer closed R while B stays captured in S.
+  {
+    const env = makeEnv();
+    const { win, doc, surface, canvas } = env;
+    class ShadowNode extends MockEl {
+      contains(other: unknown) {
+        let cur = other as MockEl | null;
+        while (cur) {
+          if (cur === this) {
+            return true;
+          }
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    }
+    const winWithNode = Object.assign(win, { Node: MockEl });
+    const outerHost = new ShadowNode();
+    outerHost.ownerDocument = doc;
+    const outerR = new MockShadowRoot(outerHost, 'closed');
+    const innerHost = new ShadowNode();
+    innerHost.ownerDocument = doc;
+    innerHost.rootOverride = outerR;
+    const innerS = new MockShadowRoot(innerHost, 'closed');
+    const compHost = new ShadowNode();
+    compHost.ownerDocument = doc;
+    compHost.rootOverride = innerS;
+    Object.setPrototypeOf(surface, ShadowNode.prototype);
+    Object.setPrototypeOf(canvas, ShadowNode.prototype);
+    surface.rootOverride = innerS;
+    canvas.rootOverride = innerS;
+    innerS.elementFromPoint = () => canvas;
+    innerS.hitTarget = canvas;
+    outerR.elementFromPoint = () => canvas;
+    outerR.hitTarget = canvas;
+
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const scene = prepareScene(packScene(graph), world, 'foreign-capture-doc-and-reparent', {
+      placement: {
+        baseKey: 'foreign-capture-doc-and-reparent',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const harness = makeHarness(env, () => scene, cam);
+    try {
+      const p0 = harness.slotCenter('n0');
+      const p1 = harness.slotCenter('n1');
+      const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+      const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+
+      // (a) Capturer inside compHost is removed; browser fires lostpointercapture on ownerDocument.
+      const { event: got1 } = makePtrEvent('gotpointercapture', p0Mid.x, p0Mid.y, 1, compHost, {
+        pointerType: 'mouse',
+      });
+      Object.defineProperty(got1, 'target', { value: compHost, configurable: true });
+      innerS.dispatch(got1, true);
+      const { event: lostDoc } = makePtrEvent('lostpointercapture', p0Mid.x, p0Mid.y, 1, compHost, {
+        pointerType: 'mouse',
+      });
+      Object.defineProperty(lostDoc, 'target', { value: doc, configurable: true });
+      winWithNode.dispatch(lostDoc, true);
+      winWithNode.dispatch(lostDoc, false);
+
+      const { event: move0 } = makePtrEvent('pointermove', p0Mid.x, p0Mid.y, 1, canvas, {
+        buttons: 0,
+      });
+      Object.defineProperty(move0, 'target', { value: outerHost, configurable: true });
+      move0.composedPath = () => [outerHost, doc, winWithNode] as unknown as EventTarget[];
+      winWithNode.dispatch(move0, true);
+      doc.dispatch(move0, true);
+      Object.defineProperty(move0, 'target', { value: innerHost, configurable: true });
+      outerR.dispatch(move0, true);
+      Object.defineProperty(move0, 'target', { value: canvas, configurable: true });
+      move0.composedPath = () =>
+        [
+          canvas,
+          surface,
+          innerS,
+          innerHost,
+          outerR,
+          outerHost,
+          doc,
+          winWithNode,
+        ] as unknown as EventTarget[];
+      innerS.dispatch(move0, true);
+      Object.defineProperty(move0, 'eventPhase', { value: 3, configurable: true });
+      try {
+        surface.dispatch(move0);
+      } finally {
+        Object.defineProperty(move0, 'eventPhase', { value: 0, configurable: true });
+      }
+      expect(harness.ctrl.hoveredId, 'doc-lostpointercapture-restores-hover').toBe('n0');
+
+      // (b) compHost captures pointerId=1 in innerS; surface reparents up to outerR (without blur/resize).
+      const { event: got2 } = makePtrEvent('gotpointercapture', p1Mid.x, p1Mid.y, 1, compHost, {
+        pointerType: 'mouse',
+      });
+      Object.defineProperty(got2, 'target', { value: compHost, configurable: true });
+      innerS.dispatch(got2, true);
+      surface.rootOverride = outerR;
+      canvas.rootOverride = outerR;
+      const { event: move1 } = makePtrEvent('pointermove', p1Mid.x, p1Mid.y, 1, canvas, {
+        buttons: 0,
+      });
+      Object.defineProperty(move1, 'target', { value: outerHost, configurable: true });
+      move1.composedPath = () => [outerHost, doc, winWithNode] as unknown as EventTarget[];
+      winWithNode.dispatch(move1, true);
+      doc.dispatch(move1, true);
+      Object.defineProperty(move1, 'target', { value: canvas, configurable: true });
+      move1.composedPath = () =>
+        [canvas, surface, outerR, outerHost, doc, winWithNode] as unknown as EventTarget[];
+      outerR.dispatch(move1, true);
+      Object.defineProperty(move1, 'eventPhase', { value: 3, configurable: true });
+      try {
+        surface.dispatch(move1);
+      } finally {
+        Object.defineProperty(move1, 'eventPhase', { value: 0, configurable: true });
+      }
+      expect(harness.ctrl.hoveredId, 'reparent-inner-to-outer-prunes-capture').toBe('n1');
+    } finally {
+      harness.adapter.dispose();
+    }
+  }
+
+  // (55) Explicit setHover(id, 'pointer') called after preventDefault() in document capture on a
+  //      foreign tentative closed-ShadowRoot event must not be overwritten by untrackEvent().
+  for (const targetHover of ['n2', null] as const) {
+    const env = makeEnv();
+    const { win, doc, surface, canvas } = env;
+    class ShadowNode extends MockEl {
+      contains(other: unknown) {
+        let cur = other as MockEl | null;
+        while (cur) {
+          if (cur === this) {
+            return true;
+          }
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    }
+    const winWithNode = Object.assign(win, { Node: MockEl });
+    const shadowHost = new ShadowNode();
+    shadowHost.ownerDocument = doc;
+    const closedRoot = new MockShadowRoot(shadowHost, 'closed');
+    const sibling = new ShadowNode();
+    sibling.ownerDocument = doc;
+    sibling.rootOverride = closedRoot;
+    Object.setPrototypeOf(surface, ShadowNode.prototype);
+    Object.setPrototypeOf(canvas, ShadowNode.prototype);
+    surface.rootOverride = closedRoot;
+    canvas.rootOverride = closedRoot;
+    closedRoot.elementFromPoint = () => canvas;
+    closedRoot.hitTarget = canvas;
+
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const scene = prepareScene(packScene(graph), world, `untrack-pointer-source-${targetHover}`, {
+      placement: {
+        baseKey: `untrack-pointer-source-${targetHover}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const hoverLog: Array<string | null> = [];
+    const harness = makeHarness(env, () => scene, cam, {
+      onHoverChange(e) {
+        hoverLog.push(e.next?.id ?? null);
+      },
+    });
+    const onDocUp = (e: Event) => {
+      const ptr = e as PointerEvent;
+      if (ptr.pointerId === 2) {
+        ptr.preventDefault();
+        harness.ctrl.setHover(targetHover, 'pointer');
+      }
+    };
+    doc.addEventListener('pointerup', onDocUp, { capture: true });
+    try {
+      const p0 = harness.slotCenter('n0');
+      const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+      sendFull(winWithNode, doc, surface, 'pointermove', p0Mid.x, p0Mid.y, 1, {
+        buttons: 0,
+        root: closedRoot,
+      });
+      expect(harness.ctrl.hoveredId).toBe('n0');
+      hoverLog.length = 0;
+
+      const { event: sibUp } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 2, sibling, {
+        pointerType: 'pen',
+        buttons: 0,
+      });
+      Object.defineProperty(sibUp, 'target', { value: shadowHost, configurable: true });
+      winWithNode.dispatch(sibUp, true);
+      doc.dispatch(sibUp, true);
+      Object.defineProperty(sibUp, 'target', { value: sibling, configurable: true });
+      closedRoot.dispatch(sibUp, true);
+      expect(harness.ctrl.hoveredId, `untrack-keeps-explicit-${targetHover}`).toBe(targetHover);
+      expect(hoverLog, `untrack-log-no-bounce-${targetHover}`).toEqual([targetHover]);
+    } finally {
+      doc.removeEventListener('pointerup', onDocUp, { capture: true });
+      harness.adapter.dispose();
+    }
+  }
+
+  // (56) Throwing from onPreview after a nested step(), preventDefault(), and synchronous setScene()
+  //      must still clear rejected hover on frame 1 of the new scene while preserving explicit setHover('n2').
+  for (const explicitOverride of [false, true]) {
+    const env = makeEnv();
+    const { win, doc, surface } = env;
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    let presented = true;
+    let currentMove: PointerEvent | undefined;
+    let triggered = false;
+    const onDocMove = (e: Event) => {
+      currentMove = e as PointerEvent;
+    };
+    doc.addEventListener('pointermove', onDocMove, { capture: true });
+    const adapterHolder: { current?: ReturnType<typeof attachRuntimeInput> } = {};
+    const stepHolder: { current?: () => void } = {};
+    const nextScene = prepareScene(
+      packScene(graph),
+      world,
+      `onpreview-throw-scene-2-${explicitOverride}`,
+      {
+        placement: {
+          baseKey: `onpreview-throw-scene-2-${explicitOverride}`,
+          canMove: () => true,
+          canSwap: () => true,
+        },
+      },
+    );
+    let activeScene = prepareScene(
+      packScene(graph),
+      world,
+      `onpreview-throw-scene-1-${explicitOverride}`,
+      {
+        placement: {
+          baseKey: `onpreview-throw-scene-1-${explicitOverride}`,
+          canMove: () => true,
+          canSwap: () => true,
+          onPreview(p) {
+            if (p?.swap && p.reason === null && currentMove && !triggered) {
+              triggered = true;
+              stepHolder.current?.();
+              currentMove.preventDefault();
+              activeScene = nextScene;
+              presented = false;
+              adapterHolder.current?.reset(false);
+              if (explicitOverride) {
+                ctrl.setHover('n2');
+              }
+              throw new Error('preview-boom');
+            }
+          },
+        },
+      },
+    );
+    const { controller: ctrl, presentation } = createInteractionControllerWithLifetime(
+      {
+        interaction: undefined,
+        snapshot: activeScene.snapshot,
+        validatedTargets: activeScene.targets,
+        invalidate() {},
+      },
+      () => true,
+      () => true,
+      (id, settle, hidden) => adapterHolder.current?.recordHover(id, settle, hidden),
+    );
+    const runtime = createPlacementRuntime({
+      scene: () => activeScene,
+      ready: () => true,
+      active: () => adapterHolder.current?.placement.active ?? false,
+      begin: (id) => adapterHolder.current!.placement.begin(id),
+      cancel: () => adapterHolder.current!.placement.cancel(),
+      publish(_b, draft, accepted) {
+        const preparedMove = activeScene.prepareMove(draft);
+        draft.commit();
+        preparedMove.commit({ installSceneChunk() {}, setChunk() {} });
+        adapterHolder.current!.commitMove(accepted);
+      },
+    });
+    const adapter = attachRuntimeInput(
+      surface as unknown as HTMLElement,
+      cam,
+      {
+        canvas: env.canvas as unknown as HTMLCanvasElement,
+        controller: ctrl,
+        placement: {
+          scene: () => activeScene,
+          regions: () => undefined,
+          directDetail: () => 'full',
+          previewsReady: () => true,
+          checkMove: runtime.checkMove,
+          preview: { revision: 0 },
+          checkSwap: runtime.checkSwap,
+          swap: runtime.swap,
+          move: runtime.move,
+          invalidate() {},
+        },
+        size: () => ({ width: surface.rect.width, height: surface.rect.height }),
+        scale: () => ({ x: 1, y: 1 }),
+        zoomAt(x, y, factor) {
+          cam.zoomAt(x, y, factor);
+        },
+        view: () => (presented ? cam : null),
+        presentedView: () => (presented ? cam : null),
+        frameId: () => 1,
+        shapeRevision: () => 1,
+        canResolve: () => presented,
+        canPick: () => presented,
+        previews: {
+          contains: () => false,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_s, x, y, needsHit) {
+          return pickScene(activeScene, cam, x, y, 'full', needsHit);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    adapterHolder.current = adapter;
+    runtime.install();
+    const step = () => {
+      presented = true;
+      adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
+      adapter.placement.commit();
+      adapter.placement.flush();
+      const hit = adapter.prepareHover(cam, 'full', false);
+      if (hit !== undefined) {
+        presentation.prepare(undefined, hit);
+        presentation.commit();
+      }
+      adapter.commitHover();
+    };
+    stepHolder.current = step;
+    try {
+      const s = activeScene.placement!;
+      const w1 = s.world(s.slotFor('n1')!);
+      const p1 = cam.project(w1.u, w1.v, 0, { x: 0, y: 0 });
+      const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+      expect(runtime.editor!.begin('n0')).toMatchObject({ ok: true });
+      step();
+      expect(() =>
+        sendFull(win, doc, surface, 'pointermove', p1Mid.x, p1Mid.y, 1, { buttons: 0 }),
+      ).toThrow('preview-boom');
+      step();
+      expect(ctrl.hoveredId, `onpreview-throw-setScene-frame1-${explicitOverride}`).toBe(
+        explicitOverride ? 'n2' : null,
+      );
+      cam.panBy(150, 0);
+      step();
+      expect(ctrl.hoveredId, `onpreview-throw-setScene-after-pan-${explicitOverride}`).toBe(
         explicitOverride ? 'n2' : null,
       );
     } finally {
