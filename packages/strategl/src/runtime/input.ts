@@ -1290,8 +1290,8 @@ export function attachRuntimeInput(
       publishingSample = -1;
       clearProposal();
       previewSample = -1;
-      clearTrackedEvent();
       if (clearPointer) {
+        clearTrackedEvent();
         hoverSample++;
         motionSeq++;
         pointerKnown = false;

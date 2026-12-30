@@ -40,7 +40,13 @@ type PinchCameraOp = (
   beforeInvalidate?: (zoom: number) => void,
 ) => void;
 
-const pinchOps = new WeakMap<object, PinchCameraOp>();
+interface PinchCameraEntry {
+  readonly op: PinchCameraOp;
+  readonly zoomAt: unknown;
+  readonly panBy: unknown;
+}
+
+const PINCH_OP = Symbol('pinch');
 
 /** Atomically zoom around a point and pan with one camera invalidation. */
 export function pinchCamera(
@@ -52,11 +58,15 @@ export function pinchCamera(
   dyCss: number,
   beforeInvalidate?: (zoom: number) => void,
 ): boolean {
-  const op = pinchOps.get(camera);
-  if (!op) {
+  const entry = (camera as { readonly [PINCH_OP]?: PinchCameraEntry })[PINCH_OP];
+  if (
+    !entry ||
+    Reflect.get(camera, 'zoomAt') !== entry.zoomAt ||
+    Reflect.get(camera, 'panBy') !== entry.panBy
+  ) {
     return false;
   }
-  op(xCss, yCss, factor, dxCss, dyCss, beforeInvalidate);
+  entry.op(xCss, yCss, factor, dxCss, dyCss, beforeInvalidate);
   return true;
 }
 
@@ -375,6 +385,22 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     invalidate();
   }
 
+  function panBy(dx: number, dy: number): void {
+    moveFocus(
+      -finite(dx, 'dxCss') / pose.planZoom,
+      -finite(dy, 'dyCss') / pose.planZoom,
+      pose.planZoom,
+    );
+  }
+
+  function zoomAt(x: number, y: number, factor: number): void {
+    finite(x, 'xCss');
+    finite(y, 'yCss');
+    const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
+    const delta = 1 / pose.planZoom - 1 / next;
+    moveFocus((x - width / 2) * delta, (y - height / 2) * delta, next);
+  }
+
   const camera: ViewportCamera = {
     get mode() {
       return mode;
@@ -437,20 +463,8 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       height = h;
       invalidate();
     },
-    panBy(dx, dy) {
-      moveFocus(
-        -finite(dx, 'dxCss') / pose.planZoom,
-        -finite(dy, 'dyCss') / pose.planZoom,
-        pose.planZoom,
-      );
-    },
-    zoomAt(x, y, factor) {
-      finite(x, 'xCss');
-      finite(y, 'yCss');
-      const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
-      const delta = 1 / pose.planZoom - 1 / next;
-      moveFocus((x - width / 2) * delta, (y - height / 2) * delta, next);
-    },
+    panBy,
+    zoomAt,
     flyTo(target, durationMs = 240) {
       transitionTo(target.centerU, target.centerV, toPlan(target.zoom, mode), durationMs);
     },
@@ -474,19 +488,32 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     },
     advance,
   };
-  pinchOps.set(camera, (x, y, factor, dxCss, dyCss, beforeInvalidate) => {
-    finite(x, 'xCss');
-    finite(y, 'yCss');
-    finite(dxCss, 'dxCss');
-    finite(dyCss, 'dyCss');
-    const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
-    const delta = 1 / pose.planZoom - 1 / next;
-    moveFocus(
-      (x - width / 2) * delta - dxCss / next,
-      (y - height / 2) * delta - dyCss / next,
-      next,
-      beforeInvalidate,
-    );
+  Object.defineProperty(camera, PINCH_OP, {
+    value: {
+      zoomAt,
+      panBy,
+      op(
+        x: number,
+        y: number,
+        factor: number,
+        dxCss: number,
+        dyCss: number,
+        beforeInvalidate?: (zoom: number) => void,
+      ): void {
+        finite(x, 'xCss');
+        finite(y, 'yCss');
+        finite(dxCss, 'dxCss');
+        finite(dyCss, 'dyCss');
+        const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
+        const delta = 1 / pose.planZoom - 1 / next;
+        moveFocus(
+          (x - width / 2) * delta - dxCss / next,
+          (y - height / 2) * delta - dyCss / next,
+          next,
+          beforeInvalidate,
+        );
+      },
+    } satisfies PinchCameraEntry,
   });
   return camera;
 }
