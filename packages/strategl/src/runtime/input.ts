@@ -159,6 +159,12 @@ export function attachRuntimeInput(
     sampleEventId = -1;
   }
 
+  function untrackEvent(event: PointerEvent): void {
+    if (sampleEventRef?.deref() === event) {
+      clearTrackedEvent();
+    }
+  }
+
   function watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T {
     const prevEvent = activeEvent;
     const prevSample = activeEventSample;
@@ -1091,6 +1097,7 @@ export function attachRuntimeInput(
     hover: (event, held = false, keepHover = false, notifyPlacement = true) =>
       updateHover(event, held, NaN, NaN, notifyPlacement, keepHover),
     trackEvent,
+    untrackEvent,
     watchEvent,
     watchEventSample(sample: number) {
       if (activeEvent) {

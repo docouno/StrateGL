@@ -14744,7 +14744,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
           }
           return total;
         };
-        expect(countListeners(shadow)).toBe(4);
+        expect(countListeners(shadow)).toBe(6);
         surface.rootOverride = null;
         surface.parentNode = null;
         currentScene = makeShadowScene('shadow-reparent-live-2');
@@ -18274,6 +18274,827 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       surfaceB.removeEventListener(evType, preventB, { capture: true });
       harnessA.adapter.dispose();
       harnessB.adapter.dispose();
+    }
+  }
+
+  // Captured pointerup on sibling surface B (or non-StrateGL sibling element) physically over A in a closed ShadowRoot.
+  for (const siblingKind of ['surface', 'element'] as const) {
+    const envA = makeEnv();
+    const { win, doc, surface: surfaceA, canvas: canvasA } = envA;
+    class ShadowNode extends MockEl {
+      contains(other: unknown) {
+        let cur = other as MockEl | null;
+        while (cur) {
+          if (cur === this) {
+            return true;
+          }
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    }
+    const winWithNode = Object.assign(win, { Node: MockEl });
+    const shadowHost = new ShadowNode();
+    shadowHost.ownerDocument = doc;
+    const closedRoot = new MockShadowRoot(shadowHost);
+    const surfaceB = new ShadowNode();
+    surfaceB.ownerDocument = doc;
+    surfaceB.rect = {
+      left: 600,
+      top: 0,
+      right: 1200,
+      bottom: 600,
+      width: 600,
+      height: 600,
+    } as DOMRect;
+    const canvasB = new ShadowNode();
+    canvasB.ownerDocument = doc;
+    canvasB.parentNode = surfaceB;
+    Object.setPrototypeOf(surfaceA, ShadowNode.prototype);
+    Object.setPrototypeOf(canvasA, ShadowNode.prototype);
+    surfaceA.rootOverride = closedRoot;
+    canvasA.rootOverride = closedRoot;
+    surfaceB.rootOverride = closedRoot;
+    canvasB.rootOverride = closedRoot;
+    closedRoot.elementFromPoint = ((x: number) =>
+      x < 600 ? canvasA : canvasB) as unknown as () => MockEl | null;
+    closedRoot.hitTarget = canvasA;
+
+    const graphA = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const sceneA = prepareScene(packScene(graphA), world, `closed-captured-a-${siblingKind}`, {
+      placement: {
+        baseKey: `closed-captured-a-${siblingKind}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    const camA = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const harnessA = makeHarness(envA, () => sceneA, camA);
+    const camB = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const sceneB = prepareScene(packScene(graphA), world, `closed-captured-b-${siblingKind}`, {
+      placement: { baseKey: `closed-captured-b-${siblingKind}`, canMove: () => false },
+    });
+    const harnessB =
+      siblingKind === 'surface'
+        ? makeHarness(
+            { win: winWithNode, doc, surface: surfaceB, canvas: canvasB },
+            () => sceneB,
+            camB,
+          )
+        : undefined;
+    const stepFrameA = () => {
+      const hit = harnessA.adapter.prepareHover(camA, 'full', false);
+      if (hit !== undefined) {
+        harnessA.presentation.prepare(undefined, hit);
+        harnessA.presentation.commit();
+      }
+      harnessA.adapter.commitHover();
+    };
+    const preventB = (e: Event) => {
+      e.preventDefault();
+    };
+    surfaceB.addEventListener('pointerup', preventB, { capture: true });
+    try {
+      const p0 = harnessA.slotCenter('n0');
+      const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+      if (siblingKind === 'surface') {
+        const { event: downB } = makePtrEvent('pointerdown', 750, 200, 2, surfaceB, {
+          pointerType: 'pen',
+        });
+        Object.defineProperty(downB, 'target', { value: shadowHost, configurable: true });
+        winWithNode.dispatch(downB, true);
+        doc.dispatch(downB, true);
+        Object.defineProperty(downB, 'target', { value: surfaceB, configurable: true });
+        surfaceB.dispatch(downB, true);
+        surfaceB.dispatch(downB, false);
+        expect(surfaceB.hasPointerCapture(2)).toBe(true);
+      } else {
+        surfaceB.setPointerCapture(2);
+      }
+      sendFull(winWithNode, doc, surfaceA, 'pointermove', p0Mid.x, p0Mid.y, 1, {
+        buttons: 0,
+        root: closedRoot,
+      });
+      expect(harnessA.ctrl.hoveredId, `closed-captured-init-${siblingKind}`).toBe('n0');
+      // Captured pen lifts physically over A (x=330), still targeted to B.
+      const { event: upB } = makePtrEvent('pointerup', 330, 200, 2, surfaceB, {
+        pointerType: 'pen',
+        buttons: 0,
+      });
+      Object.defineProperty(upB, 'target', { value: shadowHost, configurable: true });
+      winWithNode.dispatch(upB, true);
+      doc.dispatch(upB, true);
+      Object.defineProperty(upB, 'target', { value: surfaceB, configurable: true });
+      if (siblingKind === 'element') {
+        closedRoot.dispatch(upB, true);
+      }
+      surfaceB.dispatch(upB, true);
+      surfaceB.dispatch(upB, false);
+      expect(harnessA.runtime.editor!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      stepFrameA();
+      expect(harnessA.ctrl.hoveredId, `closed-captured-after-swap-${siblingKind}`).toBe('n1');
+    } finally {
+      surfaceB.removeEventListener('pointerup', preventB, { capture: true });
+      harnessA.adapter.dispose();
+      harnessB?.adapter.dispose();
+    }
+  }
+
+  // (35) Calling editor.begin() between capture and surface of an allowed idle pointermove keeps the new coordinates.
+  for (const viewMode of ['plan', 'isometric'] as const) {
+    for (const withHostHover of [false, true]) {
+      const env = makeEnv();
+      const { win, doc, surface } = env;
+      const graph = layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 1 },
+      );
+      const scene = prepareScene(
+        packScene(graph),
+        world,
+        `idle-move-begin-${viewMode}-${withHostHover}`,
+        {
+          placement: {
+            baseKey: `idle-move-begin-${viewMode}-${withHostHover}`,
+            canMove: () => true,
+            canSwap: () => true,
+          },
+        },
+      );
+      const cam = createViewportCamera({
+        mode: viewMode,
+        centerU: 3,
+        centerV: 3,
+        widthCss: 600,
+        heightCss: 600,
+        zoom: 60,
+      });
+      const { ctrl, presentation, runtime, adapter, slotCenter } = makeHarness(
+        env,
+        () => scene,
+        cam,
+      );
+      const stepFrame = () => {
+        const hit = adapter.prepareHover(cam, 'full', false);
+        if (hit !== undefined) {
+          presentation.prepare(undefined, hit);
+          presentation.commit();
+        }
+        adapter.commitHover();
+      };
+      let triggerBegin = false;
+      const docMove = () => {
+        if (triggerBegin) {
+          triggerBegin = false;
+          if (withHostHover) {
+            ctrl.setHover('n3', 'programmatic');
+          }
+          expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+        }
+      };
+      doc.addEventListener('pointermove', docMove, { capture: true });
+      try {
+        const p0 = slotCenter('n0');
+        const p1 = slotCenter('n1');
+        const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+        const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+        sendFull(win, doc, surface, 'pointermove', p0Mid.x, p0Mid.y, 1, { buttons: 0 });
+        expect(ctrl.hoveredId, `idle-begin-init-${viewMode}-${withHostHover}`).toBe('n0');
+        triggerBegin = true;
+        const { event: ev } = makePtrEvent('pointermove', p1Mid.x, p1Mid.y, 1, surface, {
+          buttons: 0,
+        });
+        Object.defineProperty(ev, 'eventPhase', { value: 1, configurable: true });
+        win.dispatch(ev, true);
+        doc.dispatch(ev, true);
+        Object.defineProperty(ev, 'eventPhase', { value: 2, configurable: true });
+        surface.dispatch(ev, false);
+        if (withHostHover) {
+          expect(ctrl.hoveredId, `idle-begin-kept-host-${viewMode}`).toBe('n3');
+        }
+        runtime.editor!.cancel();
+        expect(runtime.editor!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+        stepFrame();
+        expect(ctrl.hoveredId, `idle-begin-after-swap-${viewMode}-${withHostHover}`).toBe('n0');
+        cam.panBy(1, 0);
+        stepFrame();
+        expect(ctrl.hoveredId, `idle-begin-after-pan-${viewMode}-${withHostHover}`).toBe('n0');
+      } finally {
+        doc.removeEventListener('pointermove', docMove, { capture: true });
+        adapter.dispose();
+      }
+    }
+  }
+
+  // (36) A prevented mouse pointermove on a sibling engine in the same window must not revoke hover on an armed engine.
+  {
+    const envA = makeEnv();
+    const { win, doc, surface: surfaceA, canvas: canvasA } = envA;
+    class DomNode extends MockEl {
+      contains(other: unknown) {
+        let cur = other as MockEl | null;
+        while (cur) {
+          if (cur === this) {
+            return true;
+          }
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    }
+    const winWithNode = Object.assign(win, { Node: MockEl });
+    const surfaceB = new DomNode();
+    surfaceB.ownerDocument = doc;
+    const canvasB = new DomNode();
+    canvasB.ownerDocument = doc;
+    canvasB.parentNode = surfaceB;
+    Object.setPrototypeOf(surfaceA, DomNode.prototype);
+    Object.setPrototypeOf(canvasA, DomNode.prototype);
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const sceneA = prepareScene(packScene(graph), world, 'armed-sibling-a', {
+      placement: { baseKey: 'armed-sibling-a', canMove: () => true, canSwap: () => true },
+    });
+    const sceneB = prepareScene(packScene(graph), world, 'armed-sibling-b', {
+      placement: { baseKey: 'armed-sibling-b', canMove: () => false },
+    });
+    const camA = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const camB = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const harnessA = makeHarness(envA, () => sceneA, camA);
+    const harnessB = makeHarness(
+      { win: winWithNode, doc, surface: surfaceB, canvas: canvasB },
+      () => sceneB,
+      camB,
+    );
+    const stepFrameA = () => {
+      const hit = harnessA.adapter.prepareHover(camA, 'full', false);
+      if (hit !== undefined) {
+        harnessA.presentation.prepare(undefined, hit);
+        harnessA.presentation.commit();
+      }
+      harnessA.adapter.commitHover();
+    };
+    const preventB = (e: Event) => {
+      e.preventDefault();
+    };
+    surfaceB.addEventListener('pointermove', preventB, { capture: true });
+    try {
+      const p0 = harnessA.slotCenter('n0');
+      const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+      expect(harnessA.runtime.editor!.begin('n2')).toEqual({ ok: true });
+      sendFull(winWithNode, doc, surfaceA, 'pointermove', p0Mid.x, p0Mid.y, 2, {
+        pointerType: 'pen',
+        buttons: 0,
+      });
+      expect(harnessA.ctrl.hoveredId, 'armed-sibling-init').toBe('n0');
+      const { event: moveB } = makePtrEvent('pointermove', 120, 120, 1, surfaceB, {
+        pointerType: 'mouse',
+        buttons: 0,
+      });
+      winWithNode.dispatch(moveB, true);
+      doc.dispatch(moveB, true);
+      surfaceB.dispatch(moveB, true);
+      surfaceB.dispatch(moveB, false);
+      harnessA.runtime.editor!.cancel();
+      expect(harnessA.runtime.editor!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      stepFrameA();
+      expect(harnessA.ctrl.hoveredId, 'armed-sibling-after-swap').toBe('n1');
+    } finally {
+      surfaceB.removeEventListener('pointermove', preventB, { capture: true });
+      harnessA.adapter.dispose();
+      harnessB.adapter.dispose();
+    }
+  }
+
+  // (37) Revoked pending capture on finger 2 plus a prevented stopped move of finger 1 must still rebase at 0x0 on cancel.
+  for (const viewMode of ['plan', 'isometric'] as const) {
+    const subCam = createViewportCamera({
+      mode: viewMode,
+      centerU: 0,
+      centerV: 0,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const subEnv = makeEnv();
+    const subNav = attachViewportNavigation(subEnv.surface as unknown as HTMLElement, subCam);
+    const savedRect = subEnv.surface.rect;
+    let intercept = false;
+    const docMove = (e: Event) => {
+      if (intercept) {
+        intercept = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    subEnv.doc.addEventListener('pointermove', docMove, { capture: true });
+    try {
+      sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerdown', 40, 200, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerdown', 100, 200, 2, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      subEnv.surface.releasePointerCapture(2);
+      const anchor1 = subCam.unproject(40, 200, 0, { u: 0, v: 0, z: 0 });
+      intercept = true;
+      sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 50, 200, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      subEnv.surface.rect = {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+      } as DOMRect;
+      sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointercancel', 100, 200, 2, {
+        pointerType: 'touch',
+        isTrusted: true,
+        buttons: 0,
+      });
+      subEnv.surface.rect = savedRect;
+      sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 80, 200, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      expect(
+        subCam.project(anchor1.u, anchor1.v, 0, { x: 0, y: 0 }).x,
+        `revoked-prevented-zero-rebase-${viewMode}`,
+      ).toBeCloseTo(40, 4);
+      sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 90, 200, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      expect(
+        subCam.project(anchor1.u, anchor1.v, 0, { x: 0, y: 0 }).x,
+        `revoked-prevented-zero-pan-${viewMode}`,
+      ).toBeCloseTo(50, 4);
+    } finally {
+      subEnv.doc.removeEventListener('pointermove', docMove, { capture: true });
+      subNav.dispose();
+    }
+  }
+
+  // (38) Stopped pointerup when contacts[0] loses pending capture in doc-capture must still prune, pan, restore hover, and allow begin().
+  {
+    for (const mode of ['standalone', 'runtime'] as const) {
+      const subCam = createViewportCamera({
+        mode: 'plan',
+        centerU: 0,
+        centerV: 0,
+        widthCss: 600,
+        heightCss: 600,
+        zoom: 60,
+      });
+      const subEnv = makeEnv();
+      const graph = layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 1 },
+      );
+      const scene = prepareScene(packScene(graph), world, `stopped-up-prune-first-${mode}`, {
+        placement: { baseKey: `stopped-up-prune-first-${mode}`, canMove: () => false },
+      });
+      const subHandle =
+        mode === 'standalone'
+          ? attachViewportNavigation(subEnv.surface as unknown as HTMLElement, subCam)
+          : makeHarness(subEnv, () => scene, subCam).adapter;
+      let stopMove = false;
+      let stopUp = false;
+      const docMove = (e: Event) => {
+        if (stopMove) {
+          e.stopPropagation();
+        }
+      };
+      const docUp = (e: Event) => {
+        if (stopUp) {
+          stopUp = false;
+          subEnv.surface.releasePointerCapture(1);
+          e.stopPropagation();
+        }
+      };
+      subEnv.doc.addEventListener('pointermove', docMove, { capture: true });
+      subEnv.doc.addEventListener('pointerup', docUp, { capture: true });
+      try {
+        sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerdown', 40, 200, 1, {
+          pointerType: 'touch',
+          isTrusted: true,
+        });
+        sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointerdown', 100, 200, 2, {
+          pointerType: 'touch',
+          isTrusted: true,
+        });
+        const anchor2 = subCam.unproject(100, 200, 0, { u: 0, v: 0, z: 0 });
+        stopMove = true;
+        sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'pointermove', 120, 200, 2, {
+          pointerType: 'touch',
+          isTrusted: true,
+        });
+        stopMove = false;
+        stopUp = true;
+        const { event: upEv } = makePtrEvent('pointerup', 140, 200, 2, subEnv.surface, {
+          pointerType: 'touch',
+          isTrusted: true,
+          buttons: 0,
+        });
+        subEnv.win.dispatch(upEv, true);
+        subEnv.doc.dispatch(upEv, true);
+        sendFull(subEnv.win, subEnv.doc, subEnv.surface, 'lostpointercapture', 140, 200, 2, {
+          pointerType: 'touch',
+          isTrusted: true,
+          buttons: 0,
+        });
+        expect(
+          subCam.project(anchor2.u, anchor2.v, 0, { x: 0, y: 0 }).x,
+          `stopped-up-prune-first-pan-${mode}`,
+        ).toBeCloseTo(140, 4);
+      } finally {
+        subEnv.doc.removeEventListener('pointermove', docMove, { capture: true });
+        subEnv.doc.removeEventListener('pointerup', docUp, { capture: true });
+        subHandle.dispose();
+      }
+    }
+
+    const env = makeEnv();
+    const { win, doc, surface } = env;
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const scene = prepareScene(packScene(graph), world, 'stopped-up-prune-mouse-begin', {
+      placement: {
+        baseKey: 'stopped-up-prune-mouse-begin',
+        canMove: (id) => id === 'n2',
+        canSwap: () => true,
+      },
+    });
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const { ctrl, runtime, adapter, slotCenter } = makeHarness(env, () => scene, cam);
+    const docUp = (e: Event) => {
+      surface.releasePointerCapture(1);
+      e.stopPropagation();
+    };
+    doc.addEventListener('pointerup', docUp, { capture: true });
+    try {
+      const p0 = slotCenter('n0');
+      const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+      sendFull(win, doc, surface, 'pointerdown', 40, 200, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      sendFull(win, doc, surface, 'pointerdown', p0Mid.x, p0Mid.y, 2, {
+        pointerType: 'mouse',
+        isTrusted: true,
+      });
+      const { event: upEv } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 2, surface, {
+        pointerType: 'mouse',
+        isTrusted: true,
+        buttons: 0,
+      });
+      win.dispatch(upEv, true);
+      doc.dispatch(upEv, true);
+      sendFull(win, doc, surface, 'lostpointercapture', p0Mid.x, p0Mid.y, 2, {
+        pointerType: 'mouse',
+        isTrusted: true,
+        buttons: 0,
+      });
+      expect(ctrl.hoveredId, 'stopped-up-prune-mouse-hover').toBe('n0');
+      expect(runtime.editor!.begin('n2'), 'stopped-up-prune-begin').toEqual({ ok: true });
+    } finally {
+      doc.removeEventListener('pointerup', docUp, { capture: true });
+      adapter.dispose();
+    }
+  }
+
+  // (39) Prevented pan past threshold and late preventDefault inside tap() must persist after GC.
+  {
+    const env = makeEnv();
+    const { win, doc, surface } = env;
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const scene = prepareScene(packScene(graph), world, 'prevented-pan-gc', {
+      placement: { baseKey: 'prevented-pan-gc', canMove: () => false },
+    });
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const { ctrl, presentation, adapter, slotCenter } = makeHarness(env, () => scene, cam);
+    const stepFrame = () => {
+      const hit = adapter.prepareHover(cam, 'full', false);
+      if (hit !== undefined) {
+        presentation.prepare(undefined, hit);
+        presentation.commit();
+      }
+      adapter.commitHover();
+    };
+    let preventMove = false;
+    const docMove = (e: Event) => {
+      if (preventMove) {
+        preventMove = false;
+        e.preventDefault();
+        ctrl.setHover('n2', 'programmatic');
+      }
+    };
+    doc.addEventListener('pointermove', docMove, { capture: true });
+    try {
+      const p1 = slotCenter('n1');
+      const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+      sendFull(win, doc, surface, 'pointermove', p1Mid.x, p1Mid.y, 1, { buttons: 0 });
+      expect(ctrl.hoveredId, 'prevented-pan-gc-init').toBe('n1');
+      sendFull(win, doc, surface, 'pointerdown', p1Mid.x, p1Mid.y, 1);
+      const dispatchAndRelease = () => {
+        preventMove = true;
+        const { event: ev } = makePtrEvent('pointermove', p1Mid.x + 12, p1Mid.y, 1, surface);
+        const ref = new WeakRef(ev);
+        win.dispatch(ev, true);
+        doc.dispatch(ev, true);
+        surface.dispatch(ev, false);
+        return ref;
+      };
+      const evRef = dispatchAndRelease();
+      for (let i = 0; i < 4 && evRef.deref() !== undefined; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        runGc();
+      }
+      expect(evRef.deref(), 'prevented-pan-gc-collected').toBeUndefined();
+      cam.panBy(1, 0);
+      stepFrame();
+      expect(ctrl.hoveredId, 'prevented-pan-gc-kept').toBe('n2');
+      sendFull(win, doc, surface, 'pointercancel', p1Mid.x + 12, p1Mid.y, 1, { buttons: 0 });
+    } finally {
+      doc.removeEventListener('pointermove', docMove, { capture: true });
+      adapter.dispose();
+    }
+
+    for (const throwInSub of [false, true]) {
+      const env2 = makeEnv();
+      const { win: w2, doc: d2, surface: s2 } = env2;
+      const scene2 = prepareScene(packScene(graph), world, `tap-late-prevent-gc-${throwInSub}`, {
+        placement: { baseKey: `tap-late-prevent-gc-${throwInSub}`, canMove: () => false },
+      });
+      const cam2 = createViewportCamera({
+        mode: 'plan',
+        centerU: 3,
+        centerV: 3,
+        widthCss: 600,
+        heightCss: 600,
+        zoom: 60,
+      });
+      const {
+        ctrl: ctrl2,
+        presentation: pres2,
+        adapter: ad2,
+        slotCenter: sc2,
+      } = makeHarness(env2, () => scene2, cam2);
+      const stepFrame2 = () => {
+        const hit = ad2.prepareHover(cam2, 'full', false);
+        if (hit !== undefined) {
+          pres2.prepare(undefined, hit);
+          pres2.commit();
+        }
+        ad2.commitHover();
+      };
+      let currentUp: Event | undefined;
+      const captureUp = (e: Event) => {
+        currentUp = e;
+      };
+      d2.addEventListener('pointerup', captureUp, { capture: true });
+      const unsub = ctrl2.subscribe(() => {
+        if (currentUp) {
+          const ev = currentUp;
+          currentUp = undefined;
+          ev.preventDefault();
+          ctrl2.setHover('n2', 'programmatic');
+          if (throwInSub) {
+            throw new Error('tap-sub-boom');
+          }
+        }
+      });
+      try {
+        const p0 = sc2('n0');
+        const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+        sendFull(w2, d2, s2, 'pointermove', p0Mid.x, p0Mid.y, 1, { buttons: 0 });
+        sendFull(w2, d2, s2, 'pointerdown', p0Mid.x, p0Mid.y, 1);
+        const dispatchTap = () => {
+          const { event: ev } = makePtrEvent('pointerup', p0Mid.x, p0Mid.y, 1, s2, { buttons: 0 });
+          const ref = new WeakRef(ev);
+          w2.dispatch(ev, true);
+          d2.dispatch(ev, true);
+          if (throwInSub) {
+            expect(() => s2.dispatch(ev, false)).toThrow('tap-sub-boom');
+          } else {
+            s2.dispatch(ev, false);
+          }
+          currentUp = undefined;
+          return ref;
+        };
+        const evRef = dispatchTap();
+        for (let i = 0; i < 4 && evRef.deref() !== undefined; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          runGc();
+        }
+        expect(evRef.deref(), `tap-late-prevent-gc-collected-${throwInSub}`).toBeUndefined();
+        cam2.panBy(1, 0);
+        stepFrame2();
+        expect(ctrl2.hoveredId, `tap-late-prevent-gc-kept-${throwInSub}`).toBe('n2');
+      } finally {
+        unsub();
+        d2.removeEventListener('pointerup', captureUp, { capture: true });
+        ad2.dispose();
+      }
+    }
+  }
+
+  // (40) Revoked pending capture on contact 1 must not block 1->1 click, drag/swap, same-pointerId re-press, or begin().
+  {
+    const env = makeEnv();
+    const { win, doc, surface } = env;
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    const scene = prepareScene(packScene(graph), world, 'revoked-single-down-focus', {
+      placement: {
+        baseKey: 'revoked-single-down-focus',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    const cam = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const { ctrl, runtime, adapter, slotCenter } = makeHarness(env, () => scene, cam);
+    try {
+      const p0 = slotCenter('n0');
+      const p1 = slotCenter('n1');
+      const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
+      const p1Mid = { x: p1.x + 10, y: p1.y + 10 };
+      // 1) Revoked touch 1 must not block editor.begin().
+      sendFull(win, doc, surface, 'pointerdown', 20, 20, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      surface.releasePointerCapture(1);
+      expect(runtime.editor!.begin('n0'), 'revoked-single-allows-begin').toEqual({ ok: true });
+      runtime.editor!.cancel();
+
+      // 2) Revoked touch 1 must not block mouse 2 click selection on n0.
+      sendFull(win, doc, surface, 'pointerdown', 20, 20, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      surface.releasePointerCapture(1);
+      sendFull(win, doc, surface, 'pointerdown', p0Mid.x, p0Mid.y, 2, {
+        pointerType: 'mouse',
+        isTrusted: true,
+      });
+      sendFull(win, doc, surface, 'pointerup', p0Mid.x, p0Mid.y, 2, {
+        pointerType: 'mouse',
+        isTrusted: true,
+        buttons: 0,
+      });
+      expect(ctrl.selection, 'revoked-single-allows-click').toEqual(['n0']);
+
+      // 3) Revoked touch 1 must not block mouse 2 drag/swap n0<->n1.
+      sendFull(win, doc, surface, 'pointerdown', 20, 20, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      surface.releasePointerCapture(1);
+      const beforeDragU = cam.centerU;
+      sendFull(win, doc, surface, 'pointerdown', p0Mid.x, p0Mid.y, 2, {
+        pointerType: 'mouse',
+        isTrusted: true,
+      });
+      sendFull(win, doc, surface, 'pointermove', p1Mid.x, p1Mid.y, 2, {
+        pointerType: 'mouse',
+        isTrusted: true,
+      });
+      adapter.placement.prepare(noopRenderer, cam, undefined, 100, 'full');
+      adapter.placement.commit();
+      adapter.placement.flush();
+      sendFull(win, doc, surface, 'pointerup', p1Mid.x, p1Mid.y, 2, {
+        pointerType: 'mouse',
+        isTrusted: true,
+        buttons: 0,
+      });
+      expect(cam.centerU, 'revoked-single-drag-no-pan').toBeCloseTo(beforeDragU, 4);
+      expect(scene.placement!.revision, 'revoked-single-drag-swapped').toBe(1);
+
+      // 4) Revoked touch 1 must not block re-pressing with the same pointerId 1.
+      sendFull(win, doc, surface, 'pointerdown', 20, 20, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      surface.releasePointerCapture(1);
+      const beforeSameIdU = cam.centerU;
+      sendFull(win, doc, surface, 'pointerdown', 30, 20, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      sendFull(win, doc, surface, 'pointermove', 50, 20, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+      });
+      expect(cam.centerU, 'revoked-single-repress-same-id-pans').not.toBeCloseTo(beforeSameIdU, 4);
+      sendFull(win, doc, surface, 'pointerup', 50, 20, 1, {
+        pointerType: 'touch',
+        isTrusted: true,
+        buttons: 0,
+      });
+    } finally {
+      adapter.dispose();
     }
   }
 });
