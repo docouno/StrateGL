@@ -990,7 +990,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (exceedsRadius(event.clientX, event.clientY)) {
       press = null;
       record.exceededRadius = true;
-      if (contact.action?.blocksTap) {
+      if (!contact.action || contact.action.blocksTap) {
         contact.exceededRadius = true;
       }
       return;
@@ -1306,7 +1306,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         c.x !== ex ||
         c.y !== ey ||
         (prior !== undefined && c.lastMoveSeq !== prior.moveSeq);
-      if (((c.action?.blocksTap && c.exceededRadius) || prior?.exceededRadius) && !dragging) {
+      if ((c.exceededRadius || prior?.exceededRadius) && !dragging) {
         press = null;
         dragging = true;
       }
@@ -1628,7 +1628,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       updateScale(rect);
     }
     const crossed =
-      !dragging && ((usablePoint && exceedsRadius(x, y)) || Boolean(captured?.exceededRadius));
+      !dragging &&
+      ((usablePoint && exceedsRadius(x, y)) ||
+        Boolean(captured?.exceededRadius || contact.exceededRadius));
     // A nested drag during the hit test owns its own camera delta.
     const pan =
       !contact.action &&
@@ -1686,8 +1688,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const owner = pointer?.gestureToken;
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
-    const travel =
-      dragging || crossed || Boolean(contact.action?.blocksTap && contact.exceededRadius);
+    const travel = dragging || crossed || Boolean(contact.exceededRadius);
     try {
       end(live);
     } catch (error) {
@@ -2186,27 +2187,33 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     (event) => {
       const id = event.pointerId;
       const pointerType = event.pointerType;
-      invalidatePendingDown(id);
-      if (disposed) {
-        return;
-      }
-      if (contacts.length === 0 && pointerType !== 'touch') {
-        flushArmedMove();
-      }
+      const clearHover = contacts.length === 0 && pointerType !== 'touch';
+      const leaveToken = pointer?.gestureToken;
       const hoverToken = pointer?.hoverToken;
-      if (contacts.length === 0 && pointerType !== 'touch') {
+      if (clearHover) {
         pointer?.clearPointer();
       }
       const hoverSample = pointer?.hoverSample;
       runBoth(
-        () => interruptStart(id),
         () => {
-          if (contacts.length === 0 && pointerType !== 'touch') {
+          invalidatePendingDown(id);
+          if (!disposed) {
+            if (contacts.length === 0 && pointerType !== 'touch') {
+              flushArmedMove();
+            }
+            if (!disposed) {
+              interruptStart(id);
+            }
+          }
+        },
+        () => {
+          if (!disposed && contacts.length === 0 && pointerType !== 'touch') {
             const mouse = pointerType === 'mouse';
-            if (mouse && pointer?.active) {
+            const sameGesture = !pointer?.active || pointer.gestureToken === leaveToken;
+            if (mouse && pointer?.active && sameGesture) {
               clearIfCurrent(hoverToken, hoverSample, event.clientX, event.clientY, true);
             } else {
-              clearIfCurrent(hoverToken, hoverSample, undefined, undefined, mouse);
+              clearIfCurrent(hoverToken, hoverSample, undefined, undefined, mouse && sameGesture);
             }
           }
         },
@@ -2306,7 +2313,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 if (exceedsRadius(event.clientX, event.clientY)) {
                   press = null;
                   moveExceeded = true;
-                  if (contact.action?.blocksTap) {
+                  if (!contact.action || contact.action.blocksTap) {
                     contact.exceededRadius = true;
                   }
                 } else {
@@ -2319,7 +2326,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                       if (exceedsRadius(clientX, clientY)) {
                         press = null;
                         moveExceeded = true;
-                        if (contact.action?.blocksTap) {
+                        if (!contact.action || contact.action.blocksTap) {
                           contact.exceededRadius = true;
                         }
                         break;
@@ -2979,7 +2986,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             }
           }
         }
-        if (press !== null && pointerType === 'touch' && contacts[0]?.id !== id) {
+        if (
+          press !== null &&
+          contacts[0]?.id !== id &&
+          (pointerType === 'touch' ||
+            (!event.defaultPrevented &&
+              event.button === 0 &&
+              !event.altKey &&
+              !event.ctrlKey &&
+              !event.metaKey &&
+              surfacePathTargets(event)))
+        ) {
           press = null;
         }
       },

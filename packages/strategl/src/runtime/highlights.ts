@@ -281,7 +281,7 @@ export function createHighlights(
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
   const byChunk = direct && editable ? new Map<number, Set<string>>() : undefined;
-  let spareChunkSet: Set<string> | undefined;
+  let spareChunkSet: Set<string> | undefined = byChunk ? new Set<string>() : undefined;
   let pass = 0;
   let debugPass = 0;
   const sheet = stepContours && direct ? direct.fragments[0] : undefined;
@@ -1018,6 +1018,11 @@ export function createHighlights(
           }
         }
       }
+      // Keep one reusable Set in reserve whenever a persistent role occupies a chunk,
+      // so hover transitions and post-pan hover restores allocate zero Sets.
+      if (!spareChunkSet && next && (next.roles.length > 1 || next.roles[0] !== 'hovered')) {
+        spareChunkSet = new Set();
+      }
     }
     if (next) {
       targets.set(id, next);
@@ -1100,14 +1105,27 @@ export function createHighlights(
     revision++;
     const prior = previous;
     previous = undefined;
+    // Drop removed targets first so emptied hover Sets are immediately reusable
+    // by additions in the same batch before a geometry getter can mutate selection.
+    if (!isHighlightMap(changes)) {
+      for (const change of changes) {
+        if (disposed) {
+          return;
+        }
+        if (typeof change === 'string') {
+          drop(change);
+        }
+      }
+    }
     // Register the whole batch before a geometry getter can change the selection.
     for (const change of isHighlightMap(changes) ? changes.values() : changes) {
       if (disposed) {
         return;
       }
       if (typeof change === 'string') {
-        drop(change);
-      } else if (setTarget(change.id, change)) {
+        continue;
+      }
+      if (setTarget(change.id, change)) {
         upsert(change);
       } else if (retained && prior?.entries.size) {
         inherit(change, prior);
