@@ -10,6 +10,7 @@ import { pinchCamera, type ViewportCamera } from './camera.js';
 
 const capturedSurfaces = new WeakMap<object, Map<number, WeakRef<HTMLElement>>>();
 const mountedSurfaces = new WeakMap<HTMLElement, number>();
+const ownedSurfaceEvents = new WeakMap<PointerEvent, WeakRef<HTMLElement>>();
 
 function registerMountedSurface(surface: HTMLElement): void {
   mountedSurfaces.set(surface, (mountedSurfaces.get(surface) ?? 0) + 1);
@@ -230,6 +231,7 @@ interface PointerNavigation<Press> {
   trackEvent(event: PointerEvent, sample: number, tentative?: boolean): void;
   confirmEvent(event: PointerEvent): void;
   untrackEvent(event: PointerEvent): void;
+  untrackTentative(event: PointerEvent): boolean;
   watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T;
   watchEventSample(sample: number): void;
   rememberPosition(x: number, y: number, event?: PointerEvent): void;
@@ -286,6 +288,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   abandon(id: number): void;
   recheck(): void;
   syncRoots(): void;
+  isForeignEvent(event: PointerEvent): boolean;
   dispose(): void;
 } {
   let disposed = false;
@@ -310,6 +313,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let deferGen = 0;
   let deferToken = 0;
   let foreignShadowCaptures: Map<number, WeakRef<Node>> | undefined;
+  let foreignHostCaptures: Map<number, WeakRef<Node>> | undefined;
+  let lastClosedGotCapture: WeakRef<Event> | undefined;
   let focusLossSeq = 0;
   let handledBlur: WeakSet<Event> | undefined;
   let handledVisibility: WeakSet<Event> | undefined;
@@ -426,6 +431,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     contact.releaseUpCrossed = false;
   }
 
+  function rejectPreventedPendingPan(targetContact?: Contact): void {
+    if (
+      !disposed &&
+      pointer &&
+      contacts.length === 1 &&
+      pendingPanContact === (targetContact ?? contacts[0]) &&
+      pendingPanEvent?.defaultPrevented &&
+      pendingPanEvent.pointerType !== 'touch' &&
+      pointer.hoverSample === pendingPanSample
+    ) {
+      pointer.rejectMotion();
+    }
+  }
+
   function resetBaselines(): void {
     pinch = null;
     press = null;
@@ -435,6 +454,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const pendingRev = pendingPanRev;
     const pendingSample = pendingPanSample;
     const singleContact = contacts.length === 1;
+    const releaseEv = singleContact ? contacts[0]!.releaseUpEvent : undefined;
+    const releaseRev = singleContact ? contacts[0]!.releaseUpHoverRev : undefined;
+    const releaseSample = singleContact ? contacts[0]!.releaseUpHoverSample : undefined;
     if (hadPending) {
       pendingPanContact!.x = pendingPanToX;
       pendingPanContact!.y = pendingPanToY;
@@ -448,18 +470,29 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     runBoth(
       () => pointer?.interrupt(),
       () => {
-        if (
-          !disposed &&
-          singleContact &&
-          pendingEv?.defaultPrevented &&
-          pendingEv.pointerType !== 'touch' &&
-          pointer &&
-          pointer.hoverSample === pendingSample
-        ) {
-          if (pointer.hoverRevision !== pendingRev) {
-            pointer.rejectMotion();
+        if (!disposed && singleContact && pointer) {
+          if (
+            pendingEv?.defaultPrevented &&
+            pendingEv.pointerType !== 'touch' &&
+            pointer.hoverSample === pendingSample
+          ) {
+            if (pointer.hoverRevision !== pendingRev) {
+              pointer.rejectMotion();
+            } else {
+              pointer.clearHover();
+            }
+          } else if (
+            releaseEv?.defaultPrevented &&
+            releaseEv.pointerType !== 'touch' &&
+            pointer.hoverSample === releaseSample
+          ) {
+            if (pointer.hoverRevision !== releaseRev) {
+              pointer.rejectMotion();
+            } else {
+              pointer.clearHover();
+            }
           } else {
-            pointer.clearHover();
+            pointer.rejectMotion();
           }
         }
       },
@@ -838,8 +871,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             if (!validGeometry) {
               contact.x = event.clientX;
               contact.y = event.clientY;
+              if (contacts.length === 1 && event.pointerType !== 'touch') {
+                pointer?.rejectMotion();
+              }
             } else if (!contact.valid) {
               rebaseContacts(contact, event.clientX, event.clientY);
+              if (contacts.length === 1 && event.pointerType !== 'touch') {
+                pointer?.rejectMotion();
+              }
             } else {
               pendingPanContact = contact;
               pendingPanSeq = seq;
@@ -1021,7 +1060,37 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     return false;
   }
 
-  type SurfaceHit = 'hit' | 'tentative' | 'defer' | 'miss';
+  function inTrackedShadowRoot(target: Node): boolean {
+    let cur = target.getRootNode();
+    while (cur instanceof view.ShadowRoot) {
+      if (findShadowRoot(cur)?.trackPointer) {
+        return true;
+      }
+      cur = cur.host.getRootNode();
+    }
+    return false;
+  }
+
+  function pruneForeignCaptures(): void {
+    if (foreignShadowCaptures) {
+      for (const [pid, ref] of foreignShadowCaptures) {
+        const holder = ref.deref();
+        if (!holder || !(holder as HTMLElement).isConnected || !inTrackedShadowRoot(holder)) {
+          foreignShadowCaptures.delete(pid);
+        }
+      }
+    }
+    if (foreignHostCaptures) {
+      for (const [pid, ref] of foreignHostCaptures) {
+        const holder = ref.deref();
+        if (!holder || !(holder as HTMLElement).isConnected || !isSurfaceShadowHost(holder)) {
+          foreignHostCaptures.delete(pid);
+        }
+      }
+    }
+  }
+
+  type SurfaceHit = 'hit' | 'tentative' | 'defer-tentative' | 'defer' | 'miss';
 
   function classifySurfaceEvent(event: PointerEvent): SurfaceHit {
     const target = event.target;
@@ -1041,10 +1110,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (node.mode === 'closed') {
         closedHost = node.host;
       }
-      if (target === node.host) {
+      const isHost = target === node.host;
+      const inHost =
+        isHost || (typeof node.host.contains === 'function' && node.host.contains(target));
+      if (inHost) {
         if (!closedHost) {
           const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
-          return path && path.length > 0 ? (path.includes(surface) ? 'hit' : 'miss') : 'hit';
+          return path && path.length > 0
+            ? path.includes(surface)
+              ? 'hit'
+              : 'miss'
+            : isHost
+              ? 'hit'
+              : 'miss';
         }
         if (node.mode !== 'closed') {
           const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
@@ -1052,21 +1130,42 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             return 'miss';
           }
         }
-        if (hasOtherSurfaceCapture(view, event.pointerId, surface)) {
+        if (!isHost) {
           return 'defer';
+        }
+        const pointInsideSurface = (): boolean => {
+          if (
+            surfaceRoot instanceof view.ShadowRoot &&
+            typeof surfaceRoot.elementFromPoint === 'function'
+          ) {
+            const hit = surfaceRoot.elementFromPoint(event.clientX, event.clientY);
+            return (
+              hit !== null &&
+              ((typeof surface.contains === 'function' && surface.contains(hit)) ||
+                nodeInSurface(hit))
+            );
+          }
+          return true;
+        };
+        if (hasOtherSurfaceCapture(view, event.pointerId, surface)) {
+          return pointInsideSurface() ? 'defer-tentative' : 'defer';
         }
         const foreignRef = foreignShadowCaptures?.get(event.pointerId);
         if (foreignRef) {
           const holder = foreignRef.deref();
-          if (!holder || !(holder as HTMLElement).isConnected) {
+          if (!holder || !(holder as HTMLElement).isConnected || !inTrackedShadowRoot(holder)) {
             foreignShadowCaptures!.delete(event.pointerId);
           } else if (mountedSurfaces.has(holder as HTMLElement)) {
-            return 'defer';
-          } else if (typeof (holder as HTMLElement).hasPointerCapture === 'function') {
-            if ((holder as HTMLElement).hasPointerCapture(event.pointerId)) {
-              return 'miss';
-            }
-            foreignShadowCaptures!.delete(event.pointerId);
+            return pointInsideSurface() ? 'defer-tentative' : 'defer';
+          } else {
+            return 'miss';
+          }
+        }
+        const hostCapRef = foreignHostCaptures?.get(event.pointerId);
+        if (hostCapRef) {
+          const holder = hostCapRef.deref();
+          if (!holder || !(holder as HTMLElement).isConnected || !isSurfaceShadowHost(holder)) {
+            foreignHostCaptures!.delete(event.pointerId);
           } else {
             return 'miss';
           }
@@ -1086,18 +1185,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
           ancestor = host.getRootNode();
         }
-        if (
-          surfaceRoot instanceof view.ShadowRoot &&
-          typeof surfaceRoot.elementFromPoint === 'function'
-        ) {
-          const hit = surfaceRoot.elementFromPoint(event.clientX, event.clientY);
-          const inside =
-            hit !== null &&
-            ((typeof surface.contains === 'function' && surface.contains(hit)) ||
-              nodeInSurface(hit));
-          return inside ? 'tentative' : 'miss';
-        }
-        return 'tentative';
+        return pointInsideSurface() ? 'tentative' : 'defer';
       }
       node = node.host.getRootNode();
     }
@@ -1126,7 +1214,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       idleGen = gen;
       idleToken = token;
       pointer!.trackEvent(event, sample, hit === 'tentative');
-    } else if (hit === 'defer') {
+    } else if (hit === 'defer' || hit === 'defer-tentative') {
       deferKind = kind;
       deferEventRef = new WeakRef(event);
       deferRev = rev;
@@ -1134,6 +1222,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       deferMotion = motion;
       deferGen = gen;
       deferToken = token;
+      if (hit === 'defer-tentative') {
+        pointer!.trackEvent(event, sample, true);
+      }
     }
   }
 
@@ -1218,9 +1309,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         if (!target || typeof view.Node !== 'function' || !(target instanceof view.Node)) {
           return;
         }
+        const path = typeof ptr.composedPath === 'function' ? ptr.composedPath() : undefined;
         const inSurface =
           (typeof surface.contains === 'function' && surface.contains(target)) ||
-          nodeInSurface(target);
+          nodeInSurface(target) ||
+          Boolean(path && path.includes(surface));
         if (inSurface) {
           if (deferEventRef?.deref() === ptr) {
             pointer.trackEvent(ptr, deferSample, false);
@@ -1260,16 +1353,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     : undefined;
   const onShadowGotCapture = pointer
     ? (event: Event): void => {
+        lastClosedGotCapture = new WeakRef(event);
         const ptr = event as PointerEvent;
         const target = ptr.target;
         if (!target || typeof view.Node !== 'function' || !(target instanceof view.Node)) {
           return;
         }
+        const path = typeof ptr.composedPath === 'function' ? ptr.composedPath() : undefined;
         const inSurface =
           (typeof surface.contains === 'function' && surface.contains(target)) ||
-          nodeInSurface(target);
+          nodeInSurface(target) ||
+          Boolean(path && path.includes(surface));
         if (inSurface) {
           foreignShadowCaptures?.delete(ptr.pointerId);
+          foreignHostCaptures?.delete(ptr.pointerId);
           return;
         }
         if (isSurfaceShadowHost(target)) {
@@ -1369,6 +1466,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         shadowRoots.length = 0;
         foreignShadowCaptures?.clear();
+        foreignHostCaptures?.clear();
       }
       return;
     }
@@ -1381,18 +1479,22 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       next.push(node);
       node = node.host.getRootNode();
     }
+    let rootsChanged = false;
     for (let i = shadowRoots.length - 1; i >= 0; i--) {
       const entry = shadowRoots[i]!;
       const root = entry.ref.deref();
       if (!root) {
         shadowRoots.splice(i, 1);
+        rootsChanged = true;
       } else if (!next.includes(root)) {
         unbindShadowRoot(root, entry.trackPointer);
         shadowRoots.splice(i, 1);
+        rootsChanged = true;
       }
     }
     if (outermostClosed < 0) {
       foreignShadowCaptures?.clear();
+      foreignHostCaptures?.clear();
     }
     for (let i = 0; i < next.length; i++) {
       const root = next[i]!;
@@ -1404,6 +1506,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             bindShadowPointer(root);
           } else {
             unbindShadowPointer(root);
+            rootsChanged = true;
           }
           existing.trackPointer = wantPointer;
         }
@@ -1421,6 +1524,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         shadowRoots.push({ ref: new WeakRef(root), trackPointer: wantPointer });
       }
+    }
+    if (rootsChanged && outermostClosed >= 0) {
+      pruneForeignCaptures();
     }
   }
 
@@ -1503,9 +1609,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const fallbackSample = pointer?.hoverSample;
     const hasCapture = surface.hasPointerCapture(contact.id);
     if (contacts[contactIndex(contact.id)] !== contact) {
+      if (ownedSurfaceEvents.get(event)?.deref() === surface) {
+        ownedSurfaceEvents.delete(event);
+      }
       return false;
     }
     if (!hasCapture) {
+      if (ownedSurfaceEvents.get(event)?.deref() === surface) {
+        ownedSurfaceEvents.delete(event);
+      }
       clearReleaseUp(contact);
       cancel(event, fallbackIntent, fallbackSample, true);
       return false;
@@ -2650,6 +2762,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       },
       () => {
         if (pendingPanContact === contact) {
+          rejectPreventedPendingPan(contact);
           clearPendingPan();
         }
         contact.action = undefined;
@@ -3576,6 +3689,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     pinch = null;
     press = null;
     dragging = false;
+    rejectPreventedPendingPan();
+    if (!disposed && pointer && contacts.length === 1) {
+      const releaseEv = contacts[0]!.releaseUpEvent;
+      if (
+        releaseEv?.defaultPrevented &&
+        releaseEv.pointerType !== 'touch' &&
+        pointer.hoverSample === contacts[0]!.releaseUpHoverSample
+      ) {
+        pointer.rejectMotion();
+      }
+    }
     clearPendingPan();
     if (contacts.length) {
       const previous = contacts.splice(0);
@@ -3941,6 +4065,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             ? initialContact
             : undefined;
         if (contact) {
+          ownedSurfaceEvents.set(event, new WeakRef(surface));
           let tapRect: DOMRect | undefined;
           let moveExceeded = false;
           let moveScale = false;
@@ -4068,8 +4193,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           };
           (armedMoves ??= new WeakMap()).set(event, record);
           const armedHit = classifySurfaceEvent(event);
-          if (armedHit === 'hit' || armedHit === 'tentative') {
-            pointer.trackEvent(event, hoverSample, armedHit === 'tentative');
+          if (armedHit === 'hit' || armedHit === 'tentative' || armedHit === 'defer-tentative') {
+            pointer.trackEvent(event, hoverSample, armedHit !== 'hit');
           }
           pointer.captureMove(
             event,
@@ -4208,8 +4333,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             });
             if (contacts.length === 0 && event.pointerType !== 'touch' && event.buttons === 0) {
               const hit = classifySurfaceEvent(event);
-              if (hit === 'hit' || hit === 'tentative') {
-                pointer.trackEvent(event, hoverSample, hit === 'tentative');
+              if (hit === 'hit' || hit === 'tentative' || hit === 'defer-tentative') {
+                pointer.trackEvent(event, hoverSample, hit !== 'hit');
               }
             }
           } else if (event.pointerType !== 'touch' && event.buttons === 0) {
@@ -4226,6 +4351,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           return;
         }
         const pre = contact.action && !contact.releasing ? pointer.snapshotRelease() : null;
+        ownedSurfaceEvents.set(event, new WeakRef(surface));
         const record: ReleaseRecord = {
           contact,
           id,
@@ -4710,6 +4836,63 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       },
       { ...options, capture: true, passive: true },
     );
+    const onViewBubblePointer = (event: PointerEvent): void => {
+      if (pointer.untrackTentative(event)) {
+        if (idleEventRef?.deref() === event) {
+          idleKind = 0;
+          idleEventRef = undefined;
+        }
+        if (deferEventRef?.deref() === event) {
+          deferKind = 0;
+          deferEventRef = undefined;
+        }
+      }
+    };
+    view.addEventListener('pointermove', onViewBubblePointer, {
+      ...options,
+      capture: false,
+      passive: true,
+    });
+    view.addEventListener('pointerup', onViewBubblePointer, {
+      ...options,
+      capture: false,
+      passive: true,
+    });
+    view.addEventListener(
+      'gotpointercapture',
+      (event) => {
+        if (lastClosedGotCapture?.deref() === event) {
+          lastClosedGotCapture = undefined;
+          return;
+        }
+        const target = event.target;
+        if (
+          target &&
+          typeof view.Node === 'function' &&
+          target instanceof view.Node &&
+          isSurfaceShadowHost(target) &&
+          !mountedSurfaces.has(target as HTMLElement) &&
+          contactIndex(event.pointerId) < 0
+        ) {
+          (foreignHostCaptures ??= new Map()).set(event.pointerId, new WeakRef(target));
+        }
+      },
+      { ...options, capture: false, passive: true },
+    );
+    view.addEventListener(
+      'lostpointercapture',
+      (event) => {
+        const ref = foreignHostCaptures?.get(event.pointerId);
+        if (!ref) {
+          return;
+        }
+        const holder = ref.deref();
+        if (!holder || holder === event.target) {
+          foreignHostCaptures!.delete(event.pointerId);
+        }
+      },
+      { ...options, capture: false, passive: true },
+    );
   } else {
     view.addEventListener(
       'pointermove',
@@ -4721,6 +4904,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const id = event.pointerId;
         const contact = contacts[contactIndex(id)];
         if (contact) {
+          ownedSurfaceEvents.set(event, new WeakRef(surface));
           let tapRect: DOMRect | undefined;
           let moveExceeded = false;
           let moveScale = false;
@@ -4778,6 +4962,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         };
         (releases ??= new WeakMap()).set(event, record);
         if (contact) {
+          ownedSurfaceEvents.set(event, new WeakRef(surface));
           if (contacts.length > 1) {
             prunePendingSiblings(contact);
           }
@@ -4884,6 +5069,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     syncRoots() {
       syncShadowRoots();
     },
+    isForeignEvent(event: PointerEvent) {
+      const owner = ownedSurfaceEvents.get(event)?.deref();
+      return owner !== undefined && owner !== surface;
+    },
     dispose() {
       if (disposed) {
         return;
@@ -4896,6 +5085,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       deferKind = 0;
       deferEventRef = undefined;
       foreignShadowCaptures?.clear();
+      foreignHostCaptures?.clear();
+      lastClosedGotCapture = undefined;
       abort.abort();
       for (const entry of shadowRoots) {
         const root = entry.ref.deref();
