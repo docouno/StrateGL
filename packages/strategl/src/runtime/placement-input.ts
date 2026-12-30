@@ -14,6 +14,7 @@ import { placementRegion } from '../layout/summary.js';
 import { cellPitch, unprojectView, type CameraView } from '../viewport/camera.js';
 import type { ScreenPoint } from '../viewport/geometry.js';
 import type {
+  ChoiceRadius,
   MousePress,
   PointerAction,
   PointerMotion,
@@ -88,6 +89,7 @@ interface SurfaceInput {
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
   focused(): boolean;
+  withinRadius?(span: ChoiceRadius): boolean;
   abandon(pointer: number): void;
 }
 
@@ -207,6 +209,8 @@ interface Gesture {
   evaluated?: PlacementPreview | undefined;
   revoked?: boolean;
   releaseFailed?: { readonly reason: PlacementReason; readonly target: NodeSlot | null };
+  releaseInitial?: Destination;
+  choiceRadius?: ChoiceRadius;
   revokedX?: number | undefined;
   revokedY?: number | undefined;
 }
@@ -915,6 +919,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return current(s) ? null : 'cancelled';
   }
 
+  function releaseValid(s: Gesture, eventActive?: () => boolean): boolean {
+    return (
+      (!eventActive || eventActive()) &&
+      (!s.choiceRadius || !input.withinRadius || input.withinRadius(s.choiceRadius))
+    );
+  }
+
   function accept(s: Gesture, fresh?: SurfaceSample | null, eventActive?: () => boolean): void {
     const intent = s.intent!;
     const target = intent.target;
@@ -942,7 +953,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       const drop = {
         current(final: boolean) {
-          if (eventActive && !eventActive()) {
+          if (!releaseValid(s, eventActive)) {
             return false;
           }
           if (!final && !intent.swap) {
@@ -964,7 +975,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 host.directDetail(),
                 stillShown,
               ) && targetVisible(s, target, stillShown);
-          return visible && host.previewsReady() && stillShown() && (!eventActive || eventActive());
+          return visible && host.previewsReady() && stillShown() && releaseValid(s, eventActive);
         },
         accepted: () => detach(),
       };
@@ -1050,7 +1061,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     initial?: Destination,
     eventActive?: () => boolean,
   ): void {
-    if (eventActive && !eventActive()) {
+    if (!releaseValid(s, eventActive)) {
       finish(s, 'cancelled');
       return;
     }
@@ -1083,7 +1094,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!sampled || !currentStep(s, sampled.step)) {
       return;
     }
-    if (eventActive && !eventActive()) {
+    if (!releaseValid(s, eventActive)) {
       finish(s, 'cancelled');
       return;
     }
@@ -1622,8 +1633,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
               s.releaseFailed = { reason: 'cancelled', target: null };
             } else if (hit.reason) {
               s.releaseFailed = { reason: hit.reason, target: hit.target };
-            } else if (hit.swap || sourceHidden(s, hit, stillStep, rect)) {
-              s.releaseFailed = { reason: 'unavailable', target: hit.swap ? null : hit.target };
+            } else if (hit.swap) {
+              s.releaseInitial = hit;
+            } else if (sourceHidden(s, hit, stillStep, rect)) {
+              s.releaseFailed = { reason: 'unavailable', target: hit.target };
             }
           }
         } catch (error) {
@@ -1640,6 +1653,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         hoverMode = 'remember',
         unclassified = false,
         eventActive,
+        choiceRadius,
       ) {
         if (gesture !== s || s.phase === 'released') {
           return undefined;
@@ -1648,6 +1662,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (!current(s)) {
           finish(s, 'cancelled');
           return undefined;
+        }
+        if (choiceRadius) {
+          s.choiceRadius = choiceRadius;
         }
         // A pressed choice must stay on the same target throughout the
         // trip, including when its destination is free.
@@ -1678,6 +1695,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (admission && capturedInitial?.admission === admission) {
           initial = capturedInitial.initial;
           capturedInitial = undefined;
+        } else if (s.releaseInitial) {
+          initial = s.releaseInitial;
         }
         if (authorizing === s) {
           if (pendingRelease?.gesture !== s) {
@@ -1693,7 +1712,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 return remembered;
               }
             }
-            if (eventActive && !eventActive()) {
+            if (!releaseValid(s, eventActive)) {
               finish(s, 'cancelled');
               return remembered;
             }

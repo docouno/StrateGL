@@ -16,7 +16,7 @@ import type { PyramidObject } from '../layout/pyramid.js';
 import type { Bounds, PackedFragment } from '../layout/snapshot.js';
 import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
-import { SEGMENT_STRIDE } from '../render/descriptors.js';
+import { SEGMENT_STRIDE, WALL_CONTOUR } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { resolveAssemblyOutline } from '../world/compile.js';
@@ -281,6 +281,7 @@ export function createHighlights(
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
   const byChunk = direct && editable ? new Map<number, Set<string>>() : undefined;
+  let spareChunkSet: Set<string> | undefined;
   let pass = 0;
   let debugPass = 0;
   const sheet = stepContours && direct ? direct.fragments[0] : undefined;
@@ -455,7 +456,7 @@ export function createHighlights(
               {
                 ...stroke(field, page.layer, !!stepContours),
                 segments,
-                ...(page.docked ? { wall: true } : {}),
+                ...(page.docked ? { [WALL_CONTOUR]: true as const } : {}),
               },
             ],
           });
@@ -994,12 +995,19 @@ export function createHighlights(
           ids.delete(id);
           if (!ids.size) {
             byChunk.delete(from);
+            spareChunkSet ??= ids;
           }
         }
         if (to !== undefined) {
           let ids = byChunk.get(to);
           if (!ids) {
-            byChunk.set(to, (ids = new Set()));
+            if (spareChunkSet) {
+              ids = spareChunkSet;
+              spareChunkSet = undefined;
+            } else {
+              ids = new Set();
+            }
+            byChunk.set(to, ids);
           }
           ids.add(id);
           // Admission belongs to the next row visibility check. Another
@@ -1254,7 +1262,7 @@ export function createHighlights(
                 {
                   ...stroke(field, role),
                   segments: perimeter,
-                  ...(docked?.has(target.id) ? { wall: true } : {}),
+                  ...(docked?.has(target.id) ? { [WALL_CONTOUR]: true as const } : {}),
                 },
               ],
             });
@@ -1610,6 +1618,7 @@ export function createHighlights(
       }
       targets?.clear();
       byChunk?.clear();
+      spareChunkSet = undefined;
       wrappers.clear();
       estimates.coarse.clear();
       estimates.full.clear();

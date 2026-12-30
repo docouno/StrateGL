@@ -28,6 +28,8 @@ import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from './limit
 
 export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
+export const WALL_CONTOUR: unique symbol = Symbol('wallContour');
+export type WallPolylineBatch = PolylineBatch & { readonly [WALL_CONTOUR]?: true };
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
 export const ATTRIBUTE_STRIDE = 4;
@@ -275,14 +277,18 @@ function checkGround(batch: GroundBatch): void {
 }
 
 export function readPolylines(batches: readonly PolylineBatch[]): PolylineBatch[] {
-  return batches.map(({ segments, width, widthUnit, color, dash, wall }) => ({
-    segments,
-    width,
-    widthUnit,
-    color: readPaint(color),
-    ...(dash === undefined ? {} : { dash: { onCss: dash.onCss, offCss: dash.offCss } }),
-    ...(wall ? { wall: true } : {}),
-  }));
+  return batches.map((batch) => {
+    const { segments, width, widthUnit, color, dash } = batch;
+    const isWall = (batch as WallPolylineBatch)[WALL_CONTOUR] === true;
+    return {
+      segments,
+      width,
+      widthUnit,
+      color: readPaint(color),
+      ...(dash === undefined ? {} : { dash: { onCss: dash.onCss, offCss: dash.offCss } }),
+      ...(isWall ? { [WALL_CONTOUR]: true as const } : {}),
+    };
+  });
 }
 
 export function checkLines(batches: readonly PolylineBatch[]): void {

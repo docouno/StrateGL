@@ -7,7 +7,13 @@ import {
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
-import { attachNavigation, type MousePress, type PointerAction } from '../viewport/navigation.js';
+import {
+  attachNavigation,
+  TAP_RADIUS_CSS,
+  type ChoiceRadius,
+  type MousePress,
+  type PointerAction,
+} from '../viewport/navigation.js';
 import {
   acceptsSurfacePointer,
   pathHasControl,
@@ -755,6 +761,31 @@ export function attachRuntimeInput(
     needsHover: (hit) => needsHover(targetId(hit)),
     focus: () => navigation.focus(),
     focused: () => navigation.focused(),
+    withinRadius(span: ChoiceRadius) {
+      const liveRect = surface.getBoundingClientRect();
+      const size = options.size();
+      if (
+        liveRect.width <= 0 ||
+        liveRect.height <= 0 ||
+        size.width <= 0 ||
+        size.height <= 0 ||
+        !options.canPick()
+      ) {
+        return false;
+      }
+      const scale = options.scale();
+      let sx = scale ? scale.x : size.width / liveRect.width;
+      let sy = scale ? scale.y : size.height / liveRect.height;
+      if (sx === span.scaleX && liveRect.width !== span.width) {
+        sx = size.width / liveRect.width;
+      }
+      if (sy === span.scaleY && liveRect.height !== span.height) {
+        sy = size.height / liveRect.height;
+      }
+      const dx = span.dx * sx;
+      const dy = span.dy * sy;
+      return !(Math.hypot(dx, dy) - TAP_RADIUS_CSS > TAP_RADIUS_CSS * Number.EPSILON);
+    },
     abandon: (id) => navigation.abandon(id),
   });
 

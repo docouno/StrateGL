@@ -10,8 +10,14 @@ import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '../src/layout.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { placementRegion } from '../src/layout/summary.js';
-import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
-import { INSTANCE_STRIDE, SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import type { PolylineBatch, RenderChunk, RenderOverlay } from '../src/render/backend.js';
+import {
+  INSTANCE_STRIDE,
+  readPolylines,
+  SEGMENT_STRIDE,
+  WALL_CONTOUR,
+  type WallPolylineBatch,
+} from '../src/render/descriptors.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { attachRuntimeInput } from '../src/runtime/input.js';
 import {
@@ -4275,6 +4281,8 @@ it('interrupts active edits when capture release throws and rejects child DOM co
   let directPresentedVisible = true;
   let directEditable = true;
   let directScale = 1;
+  let directViewCalls = 0;
+  let directCanResolveCalls = 0;
   const runtimeInput = attachRuntimeInput(
     surface as unknown as HTMLElement,
     camera,
@@ -4296,11 +4304,17 @@ it('interrupts active edits when capture release throws and rejects child DOM co
       size: () => ({ width: 600, height: 600 }),
       scale: () => ({ x: directScale, y: directScale }),
       zoomAt() {},
-      view: () => camera,
+      view: () => {
+        directViewCalls++;
+        return camera;
+      },
       presentedView: () => (directPresentedVisible ? camera : null),
       frameId: () => directFrameId,
       shapeRevision: () => 1,
-      canResolve: () => true,
+      canResolve: () => {
+        directCanResolveCalls++;
+        return true;
+      },
       canPick: () => allowPick,
       previews: {
         contains: () => false,
@@ -9137,12 +9151,25 @@ it('interrupts active edits when capture release throws and rejects child DOM co
             () => true,
             (hid, settle, hidden) => dInputRef.current?.recordHover(hid, settle, hidden),
           );
+          const capturedDockedLines: PolylineBatch[] = [];
           const dHighlights = createHighlights(
-            { setChunk() {}, setOverlay() {} },
+            {
+              setChunk(_id, chunk) {
+                if (chunk?.polylines) {
+                  capturedDockedLines.push(...chunk.polylines);
+                }
+              },
+              setOverlay(_id, overlay) {
+                if (overlay) {
+                  capturedDockedLines.push(...overlay.polylines);
+                }
+              },
+            },
             dockedScene.snapshot,
             world,
             'docked-pan-test',
             {
+              editable: true,
               docked:
                 dockedScene.docked ??
                 new Map([
@@ -9245,17 +9272,19 @@ it('interrupts active edits when capture release throws and rejects child DOM co
               for (let i = 1; i <= 20; i++) {
                 sendD('pointermove', d0Pt.x + i * 8, d0Pt.y, 1, 1);
               }
+              sendD('pointerup', d0Pt.x + 160, d0Pt.y, 1, 0);
+              // Re-hovering after a completed pan in an editable scene reuses the chunk Set.
+              sendD('pointermove', d0Pt.x, d0Pt.y, 1, 0);
             } finally {
               globalThis.Set = OrigSet;
             }
             expect(dockedCam.centerU, 'docked-pan-moved-camera').not.toBe(startCenterU);
-            expect(dCtrl.hoveredId, 'docked-pan-cleared-hover').toBeNull();
             expect(hlApplyCount, 'docked-pan-applied-highlight-clear').toBeGreaterThan(
               applyBeforePan,
             );
             expect(dockedSetCount, 'docked-pan-zero-set-allocations').toBe(0);
-            sendD('pointerup', d0Pt.x + 160, d0Pt.y, 1, 0);
-            // Idle hover transitions onto a docked container must perform zero WeakSet.add writes.
+            // Idle hover transitions onto a docked container must perform zero WeakSet.add writes
+            // and emit the internal wall contour symbol rather than a public wall property.
             dockedCam.flyTo({ centerU: 2, centerV: 2, zoom: 60 }, 0);
             const c0Bounds = dCtrl.getTarget('c0')!.bounds;
             const c0Pt = dockedCam.project(c0Bounds.maxU - 0.1, c0Bounds.maxV - 0.1, 0, {
@@ -9289,6 +9318,11 @@ it('interrupts active edits when capture release throws and rejects child DOM co
               Object.defineProperty(WeakSet.prototype, 'add', wsDesc);
             }
             expect(dockedWsAdds, 'docked-idle-hover-zero-weakset-adds').toBe(0);
+            const wallBatch = capturedDockedLines.find(
+              (batch) => (batch as WallPolylineBatch)[WALL_CONTOUR] === true,
+            );
+            expect(wallBatch, 'docked-overlay-uses-internal-wall-symbol').toBeDefined();
+            expect('wall' in (wallBatch as object), 'docked-overlay-no-public-wall').toBe(false);
           } finally {
             unsubHl();
             dHighlights.dispose();
@@ -9571,15 +9605,21 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           camera.flyTo({ centerU: beforeU, centerV: camera.centerV, zoom: camera.zoom }, 0);
         }
 
-        // v5. View-only pointerdown records negative hit when frame is unpresented and honors
-        //     focus transfer in capture without stealing focus or selecting.
+        // v5. View-only pointerdown records negative hit when frame is unpresented without calling
+        //     canResolve/view, and honors focus transfer in capture without stealing focus or selecting.
         {
           const id = shiftId++;
           directEditable = false;
           directPresentedVisible = false;
           controller.select('n2', 'replace', 'programmatic');
+          const viewBeforeCap = directViewCalls;
+          const canResolveBeforeCap = directCanResolveCalls;
+          let viewAfterCap = 0;
+          let canResolveAfterCap = 0;
           const revealOnDown = () => {
             win.removeEventListener('pointerdown', revealOnDown);
+            viewAfterCap = directViewCalls;
+            canResolveAfterCap = directCanResolveCalls;
             directPresentedVisible = true;
           };
           win.addEventListener('pointerdown', revealOnDown, { capture: true });
@@ -9588,6 +9628,11 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           dispatch('pointerup', p0.x, p0.y, id, { capture: true });
           directPresentedVisible = true;
           directEditable = true;
+          expect(viewAfterCap - viewBeforeCap, 'view-only-unpresented-zero-view-calls').toBe(0);
+          expect(
+            canResolveAfterCap - canResolveBeforeCap,
+            'view-only-unpresented-zero-canResolve-calls',
+          ).toBe(0);
           expect(controller.selection, 'view-only-unpresented-down-no-select').toEqual(['n2']);
           controller.clearSelection('programmatic');
         }
@@ -9687,6 +9732,15 @@ it('interrupts active edits when capture release throws and rejects child DOM co
             }
             edgeX++;
           }
+          const preDownHit = pickScene(scene, camera, edgeX - 2, p0.y, 'full');
+          const preUpHit = pickScene(scene, camera, edgeX, p0.y, 'full');
+          expect(
+            preDownHit && 'id' in preDownHit ? preDownHit.id : null,
+            `v8-ctrl-down-${mode}`,
+          ).toBe('n0');
+          expect(preUpHit && 'id' in preUpHit ? preUpHit.id : null, `v8-ctrl-up-${mode}`).toBe(
+            'n0',
+          );
           dispatch('pointerdown', edgeX - 2, p0.y, id, { capture: true });
           let threw = false;
           let selThrew = false;
@@ -9707,14 +9761,417 @@ it('interrupts active edits when capture release throws and rejects child DOM co
             directEditable = true;
           }
           expect(threw, `throw-sel-coords-${mode}-threw`).toBe(true);
-          camera.panBy(-2, 0);
+          camera.panBy(-1, 0);
+          const ctrlShiftedDown = pickScene(scene, camera, edgeX - 2, p0.y, 'full');
+          const ctrlShiftedUp = pickScene(scene, camera, edgeX, p0.y, 'full');
+          expect(
+            ctrlShiftedDown && 'id' in ctrlShiftedDown ? ctrlShiftedDown.id : null,
+            `v8-ctrl-shifted-down-${mode}`,
+          ).toBe('n0');
+          expect(
+            ctrlShiftedUp && 'id' in ctrlShiftedUp ? ctrlShiftedUp.id : null,
+            `v8-ctrl-shifted-up-${mode}`,
+          ).toBe('root');
           const nextHit = runtimeInput.prepareHover(camera, 'full', true);
-          camera.panBy(2, 0);
+          camera.panBy(1, 0);
           expect(
             nextHit && 'id' in nextHit ? nextHit.id : null,
             `throw-sel-coords-${mode}-pos`,
           ).toBe('root');
           controller.clearSelection('programmatic');
+        }
+
+        // w1. Deferred free-slot choice (accepted on flush() after frame commit) re-checks the
+        //     4 px choice radius when final canMove shrinks CSS scale via scale() or rect width.
+        for (const shrinkVia of ['scale', 'rect'] as const) {
+          const id = shiftId++;
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+          // Do not call showFrame() before pointerdown/pointerup so accept() defers to flush().
+          dispatch('pointerdown', freePt.x - 3, freePt.y, id, { capture: true });
+          dispatch('pointermove', freePt.x, freePt.y, id, { capture: true });
+          let deferredCanMoveRan = false;
+          onCanMove = () => {
+            deferredCanMoveRan = true;
+            if (shrinkVia === 'scale') {
+              directScale = 2;
+            } else {
+              surface.getBoundingClientRect = () =>
+                ({
+                  left: 0,
+                  top: 0,
+                  right: 300,
+                  bottom: 300,
+                  width: 300,
+                  height: 300,
+                }) as DOMRect;
+            }
+            return true;
+          };
+          dispatch('pointerup', freePt.x, freePt.y, id, { capture: true });
+          expect(deferredCanMoveRan, `deferred-choice-scale-${shrinkVia}-waits`).toBe(false);
+          expect(showFrame(), `deferred-choice-scale-${shrinkVia}-frame`).toBe(8);
+          runtimeInput.placement.flush();
+          onCanMove = undefined;
+          directScale = 1;
+          Reflect.deleteProperty(surface, 'getBoundingClientRect');
+          expect(deferredCanMoveRan, `deferred-choice-scale-${shrinkVia}-ran`).toBe(true);
+          expect(runtime.editor!.revision, `deferred-choice-scale-${shrinkVia}-rejected`).toBe(0);
+          expect(previews.at(-2)?.reason, `deferred-choice-scale-${shrinkVia}-reason`).toBe(
+            'unavailable',
+          );
+        }
+
+        // w2. Second contact pointerdown after a stopped armed pointerdown cancels the armed edit
+        //     without starting a tap/selection or cancelling a reentrant begin(), and dispose()
+        //     inside onPreview(null) during invalidatePendingDown halts capture probes cleanly.
+        for (const pType of ['mouse', 'touch'] as const) {
+          const id1 = shiftId++;
+          const id2 = shiftId++;
+          controller.select('n2', 'replace', 'programmatic');
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+          dispatch('pointermove', insideN1, p1.y, id1, { capture: true, buttons: 0 });
+          expect(showFrame(), `second-contact-stopped-${pType}-frame`).toBe(16);
+          const stopDown = (ev: Event) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+          };
+          win.addEventListener('pointerdown', stopDown, { capture: true });
+          const blockedDown = Object.assign(new Event('pointerdown', { cancelable: true }), {
+            pointerId: id1,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 1,
+            clientX: insideN1,
+            clientY: p1.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [canvas, surface],
+          });
+          win.dispatchEvent(blockedDown, true);
+          win.removeEventListener('pointerdown', stopDown);
+          dispatch('pointerdown', insideN1, p1.y, id2, { capture: true, pointerType: pType });
+          dispatch('pointerup', insideN1, p1.y, id2, { capture: true, pointerType: pType });
+          expect(controller.selection, `second-contact-stopped-${pType}-no-select`).toEqual(['n2']);
+          expect(runtime.editor!.revision, `second-contact-stopped-${pType}-no-swap`).toBe(0);
+          controller.clearSelection('programmatic');
+        }
+        {
+          // Reentrant begin() inside onPreview(null) triggered by second pointerdown survives.
+          const id1 = shiftId++;
+          const id2 = shiftId++;
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+          dispatch('pointermove', insideN1, p1.y, id1, { capture: true, buttons: 0 });
+          expect(showFrame(), 'second-down-reentrant-begin-frame').toBe(16);
+          const stopDown = (ev: Event) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+          };
+          win.addEventListener('pointerdown', stopDown, { capture: true });
+          const blockedDown = Object.assign(new Event('pointerdown', { cancelable: true }), {
+            pointerId: id1,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 1,
+            clientX: insideN1,
+            clientY: p1.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [canvas, surface],
+          });
+          win.dispatchEvent(blockedDown, true);
+          win.removeEventListener('pointerdown', stopDown);
+          let restarted = false;
+          onPreviewHook = (val) => {
+            if (val === null && !restarted) {
+              restarted = true;
+              onPreviewHook = undefined;
+              expect(runtime.editor!.begin('n2')).toEqual({ ok: true });
+            }
+          };
+          dispatch('pointerdown', insideN1, p1.y, id2, { capture: true });
+          onPreviewHook = undefined;
+          expect(restarted, 'second-down-reentrant-begin-ran').toBe(true);
+          expect(runtimeInput.placement.active, 'second-down-reentrant-begin-kept').toBe(true);
+          expect(runtime.editor!.cancel()).toBe(true);
+        }
+        for (const evType of [
+          'pointerdown',
+          'pointermove',
+          'pointerup',
+          'pointercancel',
+          'pointerleave',
+        ] as const) {
+          const dispWin = new MiniWin();
+          const dispDoc = new MiniDoc();
+          dispDoc.defaultView = dispWin;
+          const dispSurface = new MiniElement();
+          const dispCanvas = new MiniElement();
+          dispCanvas.parentNode = dispSurface;
+          dispSurface.ownerDocument = dispCanvas.ownerDocument = dispDoc;
+          dispDoc.activeElement = dispSurface;
+          dispDoc.hitTarget = dispCanvas;
+          const dispInputRef: { current?: ReturnType<typeof attachRuntimeInput> } = {};
+          let armDispose = false;
+          let disposedFlag = false;
+          const dispScene = prepareScene(packScene(layout), world, `disp-inv-${evType}`, {
+            placement: {
+              baseKey: `disp-inv-${evType}`,
+              canMove: () => true,
+              onPreview(val) {
+                if (armDispose && val === null && !disposedFlag) {
+                  disposedFlag = true;
+                  dispInputRef.current?.dispose();
+                }
+              },
+            },
+          });
+          const { controller: dispCtrl } = createInteractionControllerWithLifetime(
+            {
+              interaction: undefined,
+              snapshot: dispScene.snapshot,
+              validatedTargets: dispScene.targets,
+              invalidate() {},
+            },
+            () => true,
+            () => true,
+            (hid, settle, hidden) => dispInputRef.current?.recordHover(hid, settle, hidden),
+          );
+          const dispRt = createPlacementRuntime({
+            scene: () => dispScene,
+            ready: () => true,
+            active: () => dispInputRef.current?.placement.active ?? false,
+            begin: (nid) =>
+              dispInputRef.current ? dispInputRef.current.placement.begin(nid) : 'unavailable',
+            cancel: () => dispInputRef.current?.placement.cancel() ?? false,
+            publish(_binding, _draft, accepted) {
+              accepted();
+            },
+          });
+          dispRt.install();
+          dispInputRef.current = attachRuntimeInput(
+            dispSurface as unknown as HTMLElement,
+            camera,
+            {
+              canvas: dispCanvas as unknown as HTMLCanvasElement,
+              controller: dispCtrl,
+              placement: {
+                scene: () => dispScene,
+                regions: () => undefined,
+                directDetail: () => 'full',
+                previewsReady: () => true,
+                checkMove: dispRt.checkMove,
+                preview: { revision: 0 },
+                checkSwap: dispRt.checkSwap,
+                swap: dispRt.swap,
+                move: dispRt.move,
+                invalidate() {},
+              },
+              size: () => ({ width: 600, height: 600 }),
+              scale: () => ({ x: 1, y: 1 }),
+              zoomAt() {},
+              view: () => camera,
+              presentedView: () => camera,
+              frameId: () => 1,
+              shapeRevision: () => 1,
+              canResolve: () => true,
+              canPick: () => true,
+              previews: {
+                contains: () => false,
+                exposedPixel: (x, y, _c, out) => {
+                  out.x = x;
+                  out.y = y;
+                  out.marginX = 1;
+                  out.marginY = 1;
+                  return out;
+                },
+              },
+              resolve(_source, x, y, needsHit) {
+                return pickScene(dispScene, camera, x, y, 'full', needsHit);
+              },
+            },
+            createSurfaceKeys(() => true),
+          );
+          let postDisposeRectReads = 0;
+          const origRect = dispSurface.getBoundingClientRect.bind(dispSurface);
+          dispSurface.getBoundingClientRect = () => {
+            if (disposedFlag) {
+              postDisposeRectReads++;
+            }
+            return origRect();
+          };
+          expect(dispRt.editor!.begin('n0'), `dispose-in-invalidate-${evType}-begin`).toEqual({
+            ok: true,
+          });
+          const stopDisp = (ev: Event) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+          };
+          dispWin.addEventListener('pointerdown', stopDisp, { capture: true });
+          const firstDown = Object.assign(new Event('pointerdown', { cancelable: true }), {
+            pointerId: 77,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 1,
+            clientX: insideN1,
+            clientY: p1.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [dispCanvas, dispSurface],
+          });
+          dispWin.dispatchEvent(firstDown, true);
+          dispWin.removeEventListener('pointerdown', stopDisp);
+          armDispose = true;
+          const followEv = Object.assign(new Event(evType, { cancelable: true }), {
+            pointerId: 77,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: evType === 'pointerdown' ? 1 : 0,
+            clientX: insideN1,
+            clientY: p1.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [dispCanvas, dispSurface],
+          });
+          if (evType !== 'pointerleave') {
+            dispWin.dispatchEvent(followEv, true);
+          }
+          dispSurface.dispatchEvent(followEv);
+          expect(disposedFlag, `dispose-in-invalidate-${evType}-disposed`).toBe(true);
+          expect(postDisposeRectReads, `dispose-in-invalidate-${evType}-no-rect-reads`).toBe(0);
+        }
+
+        // w3. Post-silhouette-exit coalesced pointermove crossing 4 px before late-capture
+        //     scale(2) still starts pan.
+        {
+          const id = shiftId++;
+          const beforeU = camera.centerU;
+          onCanMove = () => false;
+          let rightEdgeX = Math.floor(p0.x);
+          while (rightEdgeX < p0.x + 80) {
+            const probe = pickScene(scene, camera, rightEdgeX + 1, p0.y, 'full');
+            if (!probe || probe.kind !== 'node' || probe.id !== 'n0') {
+              break;
+            }
+            rightEdgeX++;
+          }
+          dispatch('pointerdown', rightEdgeX, p0.y, id, { capture: true });
+          dispatch('pointermove', rightEdgeX + 2, p0.y, id, { capture: true });
+          expect(runtimeInput.trackingPress, 'post-exit-coalesced-press-cleared').toBe(false);
+          const scaleOnMove = () => {
+            win.removeEventListener('pointermove', scaleOnMove);
+            directScale = 0.5;
+          };
+          win.addEventListener('pointermove', scaleOnMove, { capture: true });
+          dispatch('pointermove', rightEdgeX + 3, p0.y, id, {
+            capture: true,
+            coalesced: [
+              { x: rightEdgeX + 6, y: p0.y },
+              { x: rightEdgeX + 3, y: p0.y },
+            ],
+          });
+          win.removeEventListener('pointermove', scaleOnMove);
+          dispatch('pointerup', rightEdgeX + 3, p0.y, id, { capture: true });
+          directScale = 1;
+          onCanMove = undefined;
+          expect(camera.centerU, 'post-exit-coalesced-panned').not.toBe(beforeU);
+          camera.flyTo({ centerU: beforeU, centerV: camera.centerV, zoom: camera.zoom }, 0);
+        }
+
+        // w4. Releasing a drag over an already-shown denied pair preserves denied(target) without
+        //     emitting unavailable(null), and a direct crossed pressed release onto an unshown
+        //     neighbor emits unavailable(target) -> null when no shift occurs.
+        {
+          const id = shiftId++;
+          allowSwap = false;
+          dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true });
+          expect(showFrame(), 'denied-drag-release-frame').toBe(10);
+          expect(previews.at(-1)?.reason, 'denied-drag-release-shown').toBe('denied');
+          const beforeUp = previews.length;
+          dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+          allowSwap = true;
+          const afterUp = previews.slice(beforeUp);
+          expect(afterUp, 'denied-drag-release-only-null').toEqual([null]);
+          expect(runtime.editor!.revision, 'denied-drag-release-rev').toBe(0);
+        }
+        {
+          const id = shiftId++;
+          dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+          const beforeUp = previews.length;
+          dispatch('pointerup', insideN1, p1.y, id, { capture: true });
+          const afterUp = previews.slice(beforeUp);
+          expect(afterUp.length, 'direct-pressed-swap-count').toBe(2);
+          expect(afterUp[0]?.reason, 'direct-pressed-swap-reason').toBe('unavailable');
+          expect(afterUp[0]?.target, 'direct-pressed-swap-target').toEqual(
+            scene.placement!.get('n1')!.slot,
+          );
+          expect(afterUp[1], 'direct-pressed-swap-cleared').toBeNull();
+          expect(runtime.editor!.revision, 'direct-pressed-swap-rev').toBe(0);
+        }
+
+        // w5. View-only second contact pointerdown while first contact is active records
+        //     multiContact so lifting the first contact before target dispatch cannot trigger tap.
+        {
+          const id1 = shiftId++;
+          const id2 = shiftId++;
+          directEditable = false;
+          controller.select('n2', 'replace', 'programmatic');
+          dispatch('pointerdown', 10, 10, id1, { capture: true });
+          const liftFirst = () => {
+            win.removeEventListener('pointerdown', liftFirst);
+            dispatch('pointercancel', 10, 10, id1, { capture: true });
+          };
+          win.addEventListener('pointerdown', liftFirst, { capture: true });
+          dispatch('pointerdown', p1.x, p1.y, id2, { capture: true });
+          win.removeEventListener('pointerdown', liftFirst);
+          dispatch('pointerup', p1.x, p1.y, id2, { capture: true });
+          directEditable = true;
+          expect(controller.selection, 'view-only-multicontact-no-tap').toEqual(['n2']);
+          controller.clearSelection('programmatic');
+        }
+
+        // w6. readPolylines preserves internal WALL_CONTOUR strictly and ignores public wall keys.
+        {
+          const segs = new Float64Array(SEGMENT_STRIDE);
+          const [plainOut, spoofOut, wallOut] = readPolylines([
+            { segments: segs, width: 1, widthUnit: 'css', color: [1, 1, 1, 1] },
+            {
+              segments: segs,
+              width: 1,
+              widthUnit: 'css',
+              color: [1, 1, 1, 1],
+              wall: 'false',
+            } as unknown as WallPolylineBatch,
+            {
+              segments: segs,
+              width: 1,
+              widthUnit: 'css',
+              color: [1, 1, 1, 1],
+              [WALL_CONTOUR]: true,
+            } as WallPolylineBatch,
+          ]);
+          expect(
+            (plainOut as WallPolylineBatch)[WALL_CONTOUR],
+            'plain-no-wall-sym',
+          ).toBeUndefined();
+          expect(
+            (spoofOut as WallPolylineBatch)[WALL_CONTOUR],
+            'spoof-no-wall-sym',
+          ).toBeUndefined();
+          expect('wall' in (spoofOut as object), 'spoof-stripped-public-wall').toBe(false);
+          expect((wallOut as WallPolylineBatch)[WALL_CONTOUR], 'wall-sym-preserved').toBe(true);
         }
       }
 

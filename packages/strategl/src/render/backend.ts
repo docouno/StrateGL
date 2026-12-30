@@ -86,7 +86,6 @@ export interface PolylineBatch {
   readonly widthUnit: 'css' | 'world';
   readonly color: SrgbColor | RenderPaletteRole;
   readonly dash?: { readonly onCss: number; readonly offCss: number };
-  readonly wall?: boolean;
 }
 
 export interface RenderChunk {
