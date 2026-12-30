@@ -16,7 +16,7 @@ import type { PyramidObject } from '../layout/pyramid.js';
 import type { Bounds, PackedFragment } from '../layout/snapshot.js';
 import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
-import { SEGMENT_STRIDE, wallContours } from '../render/descriptors.js';
+import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { resolveAssemblyOutline } from '../world/compile.js';
@@ -448,13 +448,16 @@ export function createHighlights(
             segments.set(slot.segments, offset);
             offset += slot.segments.length;
           }
-          if (page.docked) {
-            wallContours.add(segments);
-          }
           backend.setOverlay(page.id, {
             revision: page.revision++,
             dynamic: true,
-            polylines: [{ ...stroke(field, page.layer, !!stepContours), segments }],
+            polylines: [
+              {
+                ...stroke(field, page.layer, !!stepContours),
+                segments,
+                ...(page.docked ? { wall: true } : {}),
+              },
+            ],
           });
         } catch (error) {
           if (!failed) {
@@ -1245,12 +1248,15 @@ export function createHighlights(
             return offset;
           }
           try {
-            if (docked?.has(target.id)) {
-              wallContours.add(perimeter);
-            }
             backend.setOverlay(id, {
               revision: 1,
-              polylines: [{ ...stroke(field, role), segments: perimeter }],
+              polylines: [
+                {
+                  ...stroke(field, role),
+                  segments: perimeter,
+                  ...(docked?.has(target.id) ? { wall: true } : {}),
+                },
+              ],
             });
           } catch (error) {
             backend.setChunk(id, null);

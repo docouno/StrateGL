@@ -206,7 +206,7 @@ interface Gesture {
   shown: PlacementPreview | undefined;
   evaluated?: PlacementPreview | undefined;
   revoked?: boolean;
-  releaseFailed?: PlacementReason;
+  releaseFailed?: { readonly reason: PlacementReason; readonly target: NodeSlot | null };
   revokedX?: number | undefined;
   revokedY?: number | undefined;
 }
@@ -1016,6 +1016,30 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     );
   }
 
+  function sourceHidden(
+    s: Gesture,
+    hit: Destination,
+    stillStep: () => boolean,
+    rect?: DOMRectReadOnly,
+  ): boolean {
+    return (
+      !hit.reason &&
+      !hit.swap &&
+      !participantVisible(
+        input,
+        s,
+        s.camera,
+        host.regions(),
+        host.directDetail(),
+        stillStep,
+        false,
+        s.nodeId,
+        s.pressPoint,
+        rect,
+      )
+    );
+  }
+
   function finishRelease(
     s: Gesture,
     x: number,
@@ -1026,6 +1050,29 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     initial?: Destination,
     eventActive?: () => boolean,
   ): void {
+    if (eventActive && !eventActive()) {
+      finish(s, 'cancelled');
+      return;
+    }
+    if (s.releaseFailed) {
+      const failed = s.releaseFailed;
+      if (s.intent && failed.reason !== 'cancelled') {
+        s.intent = Object.freeze({
+          nodeId: s.nodeId,
+          from: s.from,
+          target: failed.target,
+          swap: null,
+          reason: failed.reason,
+        });
+      }
+      finish(
+        s,
+        !s.intent || failed.reason === 'cancelled' || covers(s.intent, available)
+          ? failed.reason
+          : 'unavailable',
+      );
+      return;
+    }
     const before = s.intent;
     let sampled: ReturnType<typeof travel>;
     try {
@@ -1042,10 +1089,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     if (s.intent!.reason) {
       finish(s, covers(s.intent!, available) ? s.intent!.reason : 'unavailable');
-      return;
-    }
-    if (s.releaseFailed) {
-      finish(s, s.releaseFailed);
       return;
     }
     if (
@@ -1523,6 +1566,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           if (initial && stillStep()) {
             capturedInitial = { admission, initial };
+            if (!s.releaseFailed && sourceHidden(s, initial, stillStep, rect)) {
+              s.releaseFailed = { reason: 'unavailable', target: initial.target };
+            }
           }
         }
         return admission;
@@ -1545,39 +1591,39 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
               finish(s, 'cancelled');
             } else if (out === 'revoke' || out === 'revokeMoved') {
               revokeSwap(s, out === 'revokeMoved');
+            } else if (
+              s.choice &&
+              !s.choice.swap &&
+              !s.choice.reason &&
+              !s.releaseFailed &&
+              sourceHidden(s, s.choice, stillStep, rect)
+            ) {
+              s.releaseFailed = { reason: 'unavailable', target: s.choice.target };
             }
             return;
           }
-          if (s.phase === 'drag' || s.phase === 'pressed') {
+          if ((s.phase === 'drag' || s.phase === 'pressed') && !s.releaseFailed) {
             const hit = locate(s, sample(s, x, y, rect), stillStep);
             if (!stillStep()) {
               return;
             }
-            const sourceHidden =
-              !hit.reason &&
-              !hit.swap &&
-              !participantVisible(
-                input,
-                s,
-                s.camera,
-                host.regions(),
-                host.directDetail(),
-                stillStep,
-                false,
-                s.nodeId,
-                s.pressPoint,
-                rect,
-              );
             const stationary = stationaryPair(s, x, y);
-            if (hit.reason) {
-              s.releaseFailed = hit.reason;
-            } else if (hit.swap || sourceHidden) {
-              s.releaseFailed = 'unavailable';
-            } else if (
-              (capturedInitial && !sameDestination(capturedInitial.initial, hit)) ||
-              (stationary && !matches(stationary, hit))
+            if (
+              (stationary &&
+                !matches(stationary, hit) &&
+                !(
+                  !stationary.swap &&
+                  !stationary.reason &&
+                  hit.reason === 'unavailable' &&
+                  (!hit.target || sameSlot(stationary.target!, hit.target))
+                )) ||
+              (capturedInitial && !sameDestination(capturedInitial.initial, hit))
             ) {
-              s.releaseFailed = 'cancelled';
+              s.releaseFailed = { reason: 'cancelled', target: null };
+            } else if (hit.reason) {
+              s.releaseFailed = { reason: hit.reason, target: hit.target };
+            } else if (hit.swap || sourceHidden(s, hit, stillStep, rect)) {
+              s.releaseFailed = { reason: 'unavailable', target: hit.swap ? null : hit.target };
             }
           }
         } catch (error) {

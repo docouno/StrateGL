@@ -22,7 +22,6 @@ import {
   INSTANCE_STRIDE,
   SEGMENT_STRIDE,
   VERTEX_STRIDE,
-  wallContours,
   type AtlasData,
   type ChunkData,
   type InstanceRange,
@@ -794,7 +793,7 @@ export class WebGLRenderer {
     isCurrent?: () => boolean,
   ): LineMesh {
     const rows = source.segments;
-    const opacity = wallContours.has(rows) ? 0.4 : 1;
+    const opacity = source.wall ? 0.4 : 1;
     const length = typedArrayLength(rows);
     let cutOffset = LINE_STRIDE;
     if (!dynamic) {

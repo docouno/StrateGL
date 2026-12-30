@@ -205,6 +205,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let idleToken = 0;
   let focusLossSeq = 0;
   let handledBlur: WeakSet<Event> | undefined;
+  let handledVisibility: WeakSet<Event> | undefined;
   const style = view.getComputedStyle(surface);
   let startX = 0;
   let startY = 0;
@@ -239,6 +240,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     readonly generation: number;
     readonly token: number;
     readonly hadContact: boolean;
+    exceededRadius?: boolean | undefined;
     tapRect?: DOMRectReadOnly | undefined;
   };
   let releases: WeakMap<PointerEvent, ReleaseRecord> | undefined;
@@ -420,7 +422,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     return root;
   }
 
-  let surfaceFocused = Boolean(pointer) && focusScope().activeElement === surface;
+  let surfaceFocused = focusScope().activeElement === surface;
 
   function eventMayHitSurface(event: PointerEvent): boolean {
     const target = event.target;
@@ -490,8 +492,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     surfaceFocused = false;
-    focusLossSeq++;
-    interruptOnFocusChange();
+    if (pointer) {
+      focusLossSeq++;
+      interruptOnFocusChange();
+    }
   }
 
   function handleSurfaceBlur(event: Event): void {
@@ -604,16 +608,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return false;
     }
     if (!hasCapture) {
-      if (
-        contact.action ||
-        event.type === 'pointercancel' ||
-        !surfacePathTargets(event) ||
-        (event.type === 'pointermove' && event.buttons === 0)
-      ) {
-        cancel(event, fallbackIntent, fallbackSample);
-        return false;
-      }
-      return true;
+      cancel(event, fallbackIntent, fallbackSample, true);
+      return false;
     }
     if (event.isTrusted) {
       contact.pendingCapture?.abort();
@@ -888,8 +884,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (disposed || !contacts.includes(contact)) {
       return;
     }
+    surfaceFocused = focusScope().activeElement === surface;
     if (pointer) {
-      surfaceFocused = true;
       contact.focusLoss = focusLossSeq;
     }
     if (!currentHover(intent, sample)) {
@@ -957,14 +953,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     record: ReleaseRecord,
     measured?: DOMRectReadOnly,
   ): void {
+    const checkSingle = contacts.length === 1 && contact === contacts[0] && !dragging;
     const checkChoice =
-      contact === contacts[0] &&
-      !dragging &&
-      Boolean(contact.action?.blocksTap) &&
-      !contact.exceededRadius;
-    const checkPress = press !== null && contact === contacts[0] && !dragging;
+      checkSingle && Boolean(contact.action?.blocksTap) && !contact.exceededRadius;
+    const checkPress = press !== null && checkSingle;
     if (
-      (!checkPress && !checkChoice) ||
+      !checkSingle ||
       event.defaultPrevented ||
       event.button !== 0 ||
       event.altKey ||
@@ -975,16 +969,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     const hasScale =
       updateScale(measured) ||
-      (() => {
-        const rect = surface.getBoundingClientRect();
-        measured = rect;
-        return updateScale(rect);
-      })();
+      ((checkPress || checkChoice) &&
+        (() => {
+          const rect = surface.getBoundingClientRect();
+          measured = rect;
+          return updateScale(rect);
+        })());
     if (!hasScale || !contacts.includes(contact)) {
       return;
     }
     if (exceedsRadius(event.clientX, event.clientY)) {
       press = null;
+      record.exceededRadius = true;
       if (contact.action?.blocksTap) {
         contact.exceededRadius = true;
       }
@@ -1234,8 +1230,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return;
       }
     } else if (
-      pointer &&
-      (dispatchedActiveEvents.has(event) || (event.eventPhase !== 0 && surface.isConnected))
+      dispatchedActiveEvents.has(event) ||
+      (pointer && event.eventPhase !== 0 && surface.isConnected)
     ) {
       return;
     }
@@ -1602,8 +1598,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return;
       }
     } else if (
-      pointer &&
-      (dispatchedActiveEvents.has(event) || (event.eventPhase !== 0 && surface.isConnected))
+      dispatchedActiveEvents.has(event) ||
+      (pointer && event.eventPhase !== 0 && surface.isConnected)
     ) {
       return;
     } else if (contact.releasing || contact.cancelling) {
@@ -1622,7 +1618,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (usablePoint) {
       updateScale(rect);
     }
-    const crossed = usablePoint && !dragging && exceedsRadius(x, y);
+    const crossed =
+      !dragging && ((usablePoint && exceedsRadius(x, y)) || Boolean(captured?.exceededRadius));
     // A nested drag during the hit test owns its own camera delta.
     const pan =
       !contact.action &&
@@ -1739,6 +1736,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         !accepted ||
         rejectHover ||
         lostFocus ||
+        (!travel && postTravel) ||
         ((postTravel || contact.action.blocksTap) && event.shiftKey);
       if (cancelAction) {
         if (rejectHover && contacts[0] === undefined && currentHover(intent, sample)) {
@@ -1774,6 +1772,38 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               (preGen === undefined || pointer.hoverRevision - pointer.hoverToken === preGen)
             ? 'position'
             : 'skip';
+        const choiceStartX = startX;
+        const choiceStartY = startY;
+        const isChoice = contact.action.blocksTap;
+        const releaseScaleX = scaleX;
+        const releaseScaleY = scaleY;
+        const releaseActive = () => {
+          if (event.defaultPrevented) {
+            return false;
+          }
+          if (!isChoice) {
+            return true;
+          }
+          const liveRect = surface.getBoundingClientRect();
+          if (!usable(liveRect)) {
+            return false;
+          }
+          const hasScale = updateScale(liveRect);
+          if (!hasScale) {
+            return false;
+          }
+          let sx = scaleX;
+          let sy = scaleY;
+          if (pointer && sx === releaseScaleX && liveRect.width !== rect.width) {
+            sx = pointer.size().width / liveRect.width;
+          }
+          if (pointer && sy === releaseScaleY && liveRect.height !== rect.height) {
+            sy = pointer.size().height / liveRect.height;
+          }
+          const dx = (x - choiceStartX) * sx * (approximateX ? 1 - CSS_SIZE_ROUNDOFF : 1);
+          const dy = (y - choiceStartY) * sy * (approximateY ? 1 - CSS_SIZE_ROUNDOFF : 1);
+          return !(Math.hypot(dx, dy) - TAP_RADIUS_CSS > TAP_RADIUS_CSS * Number.EPSILON);
+        };
         const releasedSample = contact.action.release(
           x,
           y,
@@ -1781,7 +1811,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           captured?.admission,
           hoverMode,
           unclassified,
-          () => !event.defaultPrevented,
+          releaseActive,
         );
         if (releasedSample !== undefined) {
           sample = releasedSample;
@@ -1792,6 +1822,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       camera.panBy(panDx, panDy);
     }
     if (validTap !== null && !lostFocus && !unclassified && !event.defaultPrevented) {
+      if (
+        !contact.action &&
+        event.pointerType !== 'touch' &&
+        pointer &&
+        pointer.hoverSample === sample &&
+        (preMotion === undefined || pointer.motionSeq === preMotion) &&
+        (preGen === undefined || pointer.hoverRevision - pointer.hoverToken === preGen)
+      ) {
+        pointer.rememberPosition(x, y);
+      }
       pointer!.tap(validTap, x, y, event.shiftKey);
     }
     // A hit getter or selection callback may already have moved the
@@ -1870,10 +1910,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function cancel(event: PointerEvent, fallbackIntent?: number, fallbackSample?: number): void {
+  function cancel(
+    event: PointerEvent,
+    fallbackIntent?: number,
+    fallbackSample?: number,
+    fromPending = false,
+  ): void {
     const releasePrior = releases?.get(event);
     const cancelPrior = releasePrior ? undefined : cancelHover?.get(event);
-    if (cancelPrior && fallbackIntent === undefined) {
+    if (cancelPrior && fallbackIntent === undefined && !fromPending) {
       cancelHover!.delete(event);
     }
     const prior = releasePrior ?? cancelPrior;
@@ -1887,9 +1932,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           return;
         }
       } else if (
-        pointer &&
+        !fromPending &&
         fallbackIntent === undefined &&
-        (dispatchedActiveEvents.has(event) || (event.eventPhase !== 0 && surface.isConnected))
+        (dispatchedActiveEvents.has(event) ||
+          (pointer && event.eventPhase !== 0 && surface.isConnected))
       ) {
         return;
       }
@@ -2182,15 +2228,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   surface.addEventListener('blur', handleSurfaceBlur, options);
   view.addEventListener('blur', handleSurfaceBlur, options);
   view.addEventListener('blur', onCaptureBlur, { ...options, capture: true });
+  view.addEventListener('focusin', onFocusIn, { ...options, capture: true });
   for (const root of focusRoots) {
     root.addEventListener('blur', onCaptureBlur, { ...options, capture: true });
+    root.addEventListener('focusin', onFocusIn, { ...options, capture: true });
   }
   if (pointer) {
-    view.addEventListener('focusin', onFocusIn, { ...options, capture: true });
-    for (const root of focusRoots) {
-      root.addEventListener('focusin', onFocusIn, { ...options, capture: true });
-    }
-    const onVisibilityChange = () => {
+    const onVisibilityChange = (event: Event) => {
+      if (handledVisibility?.has(event)) {
+        return;
+      }
+      (handledVisibility ??= new WeakSet()).add(event);
       if (surface.ownerDocument.hidden && pointer.active) {
         pointer.interrupt();
       }
@@ -2211,6 +2259,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const hoverRevision = pointer.hoverRevision;
         const hoverSample = pointer.hoverSample;
         const motionSeq = pointer.motionSeq;
+        const generation = hoverRevision - pointer.hoverToken;
+        const hadStart = startingId === id;
+        const initialContact = hadStart
+          ? undefined
+          : (contacts[contactIndex(id)] ??
+            (ending?.id === id && pointer.gestureToken === endingToken ? ending : undefined));
         if (
           pointer.active ||
           contacts.length > 0 ||
@@ -2220,7 +2274,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           dispatchedActiveEvents.add(event);
         }
         invalidatePendingDown(id);
-        if (startingId === id) {
+        if (hadStart) {
           (cancelHover ??= new WeakMap()).set(event, {
             contact: undefined,
             id,
@@ -2234,28 +2288,30 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           return;
         }
         const contact =
-          contacts[contactIndex(id)] ??
-          (ending?.id === id && pointer.gestureToken === endingToken ? ending : undefined);
+          initialContact &&
+          (contacts.includes(initialContact) ||
+            (initialContact === ending && pointer.gestureToken === endingToken))
+            ? initialContact
+            : undefined;
         if (contact) {
           let tapRect: DOMRect | undefined;
           let moveExceeded = false;
+          const checkSingleRadius =
+            contact !== ending && contacts.length === 1 && contact === contacts[0] && !dragging;
           const checkChoiceRadius =
-            contact !== ending &&
-            contact === contacts[0] &&
-            !dragging &&
-            Boolean(contact.action?.blocksTap) &&
-            !contact.exceededRadius;
-          const checkTapMove = contact !== ending && press !== null && contact === contacts[0];
-          if (checkTapMove || checkChoiceRadius) {
+            checkSingleRadius && Boolean(contact.action?.blocksTap) && !contact.exceededRadius;
+          const checkTapMove = checkSingleRadius && press !== null;
+          if (checkSingleRadius) {
             const previousChecking = checkingTravel;
             checkingTravel = press;
             try {
               const hasScale =
                 updateScale() ||
-                (() => {
-                  tapRect = surface.getBoundingClientRect();
-                  return updateScale(tapRect);
-                })();
+                ((checkTapMove || checkChoiceRadius) &&
+                  (() => {
+                    tapRect = surface.getBoundingClientRect();
+                    return updateScale(tapRect);
+                  })());
               if (hasScale && contacts.includes(contact)) {
                 if (exceedsRadius(event.clientX, event.clientY)) {
                   press = null;
@@ -2263,7 +2319,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                   if (contact.action?.blocksTap) {
                     contact.exceededRadius = true;
                   }
-                } else {
+                } else if (checkTapMove || checkChoiceRadius) {
                   const samples = event.getCoalescedEvents?.();
                   if (samples && contacts.includes(contact)) {
                     for (const { clientX, clientY } of samples) {
@@ -2364,7 +2420,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               hadContact: true,
             });
           }
-        } else if (contacts.length === 0 && !ending && pointer.active && pointerType === 'mouse') {
+        } else if (
+          !initialContact &&
+          contacts.length === 0 &&
+          !ending &&
+          pointer.active &&
+          pointerType === 'mouse'
+        ) {
           const token = pointer.gestureToken;
           const initialRect = pointer.tracksMove ? surface.getBoundingClientRect() : undefined;
           if (contacts.length > 0 || ending || !pointer.active || pointer.gestureToken !== token) {
@@ -2399,6 +2461,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             initialRect,
           );
         } else if (
+          !initialContact &&
           contacts.length === 0 &&
           !ending &&
           pointerType !== 'touch' &&
@@ -2413,10 +2476,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             idleRev = hoverRevision;
             idleSample = hoverSample;
             idleMotion = motionSeq;
-            idleGen = hoverRevision - pointer.hoverToken;
+            idleGen = generation;
             idleToken = pointer.gestureToken;
           }
-        } else if (pointer.active || contacts.length > 0 || ending !== undefined) {
+        } else if (
+          initialContact !== undefined ||
+          pointer.active ||
+          contacts.length > 0 ||
+          ending !== undefined
+        ) {
           (cancelHover ??= new WeakMap()).set(event, {
             contact: undefined,
             id,
@@ -2424,7 +2492,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             hoverRevision,
             hoverSample,
             motionSeq,
-            hadContact: false,
+            hadContact: initialContact !== undefined,
           });
         }
       },
@@ -2441,6 +2509,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const motionSeq = pointer.motionSeq;
         const generation = hoverRevision - pointer.hoverToken;
         const token = pointer.gestureToken;
+        const hadStart = startingId === id;
+        const initialContact = hadStart ? undefined : contacts[contactIndex(id)];
         if (
           pointer.active ||
           contacts.length > 0 ||
@@ -2450,7 +2520,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           dispatchedActiveEvents.add(event);
         }
         invalidatePendingDown(id);
-        if (startingId === id) {
+        if (hadStart) {
           (releases ??= new WeakMap()).set(event, {
             contact: undefined,
             id,
@@ -2465,9 +2535,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           interruptStart(id);
           return;
         }
-        const contact = contacts[contactIndex(id)];
+        const contact =
+          initialContact && contacts.includes(initialContact) ? initialContact : undefined;
         if (!contact) {
-          if (pointer.active || contacts.length > 0 || ending !== undefined) {
+          if (
+            initialContact !== undefined ||
+            pointer.active ||
+            contacts.length > 0 ||
+            ending !== undefined
+          ) {
             (releases ??= new WeakMap()).set(event, {
               contact: undefined,
               id,
@@ -2477,7 +2553,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               motionSeq,
               generation,
               token,
-              hadContact: false,
+              hadContact: initialContact !== undefined,
             });
           } else if (
             event.pointerType !== 'touch' &&
@@ -2493,7 +2569,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             idleSample = hoverSample;
             idleMotion = motionSeq;
             idleGen = generation;
-            idleToken = token;
+            idleToken = pointer.gestureToken;
           }
           return;
         }
@@ -2541,6 +2617,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const hoverRevision = pointer.hoverRevision;
         const hoverSample = pointer.hoverSample;
         const motionSeq = pointer.motionSeq;
+        const hadStart = startingId === id;
+        const initialLive = hadStart ? undefined : contacts[contactIndex(id)];
+        const initialEnding =
+          !hadStart &&
+          !initialLive &&
+          explicitCancel &&
+          ending?.id === id &&
+          pointer.gestureToken === endingToken
+            ? ending
+            : undefined;
         if (
           pointer.active ||
           contacts.length > 0 ||
@@ -2550,7 +2636,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           dispatchedActiveEvents.add(event);
         }
         invalidatePendingDown(id);
-        if (startingId === id) {
+        if (hadStart) {
           (cancelHover ??= new WeakMap()).set(event, {
             contact: undefined,
             id,
@@ -2563,18 +2649,23 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           interruptStart(id);
           return;
         }
-        const liveIndex = contactIndex(id);
-        const liveContact = liveIndex >= 0 ? contacts[liveIndex] : undefined;
+        const liveContact = initialLive && contacts.includes(initialLive) ? initialLive : undefined;
         const matchedEnding =
           !liveContact &&
-          explicitCancel &&
-          ending?.id === id &&
+          initialEnding &&
+          ending === initialEnding &&
           pointer.gestureToken === endingToken
-            ? ending
+            ? initialEnding
             : undefined;
         const contact = liveContact ?? matchedEnding;
         if (!contact) {
-          if (pointer.active || contacts.length > 0 || ending !== undefined) {
+          if (
+            initialLive !== undefined ||
+            initialEnding !== undefined ||
+            pointer.active ||
+            contacts.length > 0 ||
+            ending !== undefined
+          ) {
             (cancelHover ??= new WeakMap()).set(event, {
               contact: undefined,
               id,
@@ -2582,7 +2673,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               hoverRevision,
               hoverSample,
               motionSeq,
-              hadContact: false,
+              hadContact: initialLive !== undefined || initialEnding !== undefined,
             });
           }
           return;
@@ -2657,7 +2748,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       (event) => {
         dispatchedPointerDowns.add(event);
         (seenDown ??= new WeakSet()).add(event);
-        invalidatePendingDown(undefined, false);
+        invalidatePendingDown();
         const id = event.pointerId;
         const pointerType = event.pointerType;
         const isPrimary = event.isPrimary;
@@ -2828,7 +2919,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             !event.metaKey
           ) {
             const initialRect = surface.getBoundingClientRect();
+            const hoverRevision = pointer.hoverRevision;
+            const hoverSample = pointer.hoverSample;
+            const activeElement = focusScope().activeElement;
+            const startFocusLoss = focusLossSeq;
             startingId = id;
+            let hit = false;
             try {
               watchFocus(() => {
                 if (
@@ -2837,12 +2933,33 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                   !pointer.canEdit &&
                   surfacePathTargets(event)
                 ) {
+                  hit = true;
                   pointer.captureTap(event, initialRect);
                 }
               });
             } finally {
+              const intact =
+                startingId === id &&
+                !pointer.active &&
+                (activeElement !== surface || focusLossSeq === startFocusLoss);
               if (startingId === id) {
                 startingId = undefined;
+              }
+              if (!intact) {
+                (secondaryDown ??= new WeakSet()).add(event);
+              } else if (hit) {
+                const record: DownCaptureRecord = {
+                  id,
+                  token: 0,
+                  hoverRevision,
+                  hoverSample,
+                  activeElement,
+                  focusLoss: startFocusLoss,
+                  multiContact: false,
+                  valid: true,
+                };
+                (downCapture ??= new WeakMap()).set(event, record);
+                pendingDown = record;
               }
             }
           }
@@ -2860,6 +2977,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         if (contacts.length === 0) {
           return;
         }
+        dispatchedActiveEvents.add(event);
         const id = event.pointerId;
         const contact = contacts[contactIndex(id)];
         if (contact) {
@@ -2878,6 +2996,60 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       },
       { ...options, capture: true, passive: true },
     );
+    view.addEventListener(
+      'pointerup',
+      (event) => {
+        if (contacts.length === 0) {
+          return;
+        }
+        dispatchedActiveEvents.add(event);
+        const id = event.pointerId;
+        const contact = contacts[contactIndex(id)];
+        (releases ??= new WeakMap()).set(event, {
+          contact,
+          id,
+          admission: undefined,
+          hoverRevision: 0,
+          hoverSample: 0,
+          motionSeq: 0,
+          generation: 0,
+          token: 0,
+          hadContact: contact !== undefined,
+        });
+      },
+      { ...options, capture: true, passive: true },
+    );
+    const onStandaloneCaptureCancel = (event: PointerEvent): void => {
+      if (contacts.length === 0) {
+        return;
+      }
+      dispatchedActiveEvents.add(event);
+      const id = event.pointerId;
+      const index = contactIndex(id);
+      const contact = index >= 0 ? contacts[index] : undefined;
+      (cancelHover ??= new WeakMap()).set(event, {
+        contact,
+        id,
+        moveSeq: 0,
+        hoverRevision: 0,
+        hoverSample: 0,
+        motionSeq: 0,
+        hadContact: contact !== undefined,
+      });
+      if (contact) {
+        end(index);
+      }
+    };
+    view.addEventListener('pointercancel', onStandaloneCaptureCancel, {
+      ...options,
+      capture: true,
+      passive: true,
+    });
+    view.addEventListener('lostpointercapture', onStandaloneCaptureCancel, {
+      ...options,
+      capture: true,
+      passive: true,
+    });
   }
   return {
     get trackingPress() {

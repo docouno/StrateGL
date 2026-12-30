@@ -133,6 +133,7 @@ test('uses the same current scale for pan with or without a final move event', a
           type: 'mouseMoved',
           x: move,
           y: 80,
+          button: 'left',
           buttons: 1,
         });
       }

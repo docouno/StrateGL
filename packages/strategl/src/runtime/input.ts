@@ -200,6 +200,7 @@ export function attachRuntimeInput(
     y: number,
     rect: DOMRectReadOnly,
     candidate?: CameraView,
+    live = candidate !== undefined,
   ): boolean {
     const displayed = candidate ?? options.view();
     if (
@@ -221,7 +222,7 @@ export function attachRuntimeInput(
       localY < 0 ||
       localX >= widthCss ||
       localY >= heightCss ||
-      options.previews.contains(localX, localY, candidate !== undefined) ||
+      options.previews.contains(localX, localY, live) ||
       !surfaceOwnsPoint(x, y)
     ) {
       return false;
@@ -869,22 +870,22 @@ export function attachRuntimeInput(
     captureSource: placement.captureSource,
     captureTap(event, rect) {
       const owner = generation;
-      if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
-        return;
-      }
-      if (!allowsPoint(event.clientX, event.clientY, rect) || owner !== generation) {
-        (capturedTapHits ??= new WeakMap()).set(event, {
-          generation: owner,
-          kind: null,
-          id: null,
-        });
+      const hits = (capturedTapHits ??= new WeakMap());
+      const displayed = options.presentedView();
+      if (
+        !displayed ||
+        getControllerTargetIndex(controller)?.view?.unsupported ||
+        !allowsPoint(event.clientX, event.clientY, rect, displayed, false) ||
+        owner !== generation
+      ) {
+        hits.set(event, { generation: owner, kind: null, id: null });
         return;
       }
       const hit = resolve('displayed', local.x, local.y);
       if (owner !== generation) {
         return;
       }
-      (capturedTapHits ??= new WeakMap()).set(event, {
+      hits.set(event, {
         generation: owner,
         kind: hit ? hit.kind : null,
         id: targetId(hit),
