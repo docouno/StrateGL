@@ -28,6 +28,8 @@ interface Contact {
   pendingPanFromY?: number;
   pendingPanToX?: number;
   pendingPanToY?: number;
+  deferredPanX?: number | undefined;
+  deferredPanY?: number | undefined;
 }
 
 export interface ReleaseSnapshot {
@@ -75,7 +77,13 @@ export interface ChoiceRadius {
 
 export interface PointerAction {
   readonly blocksTap: boolean;
-  move(x: number, y: number, dragging: boolean, samples?: readonly PointerEvent[]): void;
+  move(
+    x: number,
+    y: number,
+    dragging: boolean,
+    samples?: readonly PointerEvent[],
+    eventActive?: () => boolean,
+  ): void;
   missMove(): boolean;
   captureRelease(
     event: Pick<PointerEvent, 'clientX' | 'clientY'>,
@@ -318,6 +326,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       contact.exceededMoveSeq = 0;
       contact.pendingPanSeq = 0;
       contact.pendingPanEvent = undefined;
+      contact.deferredPanX = contact.deferredPanY = undefined;
     }
     pointer?.interrupt();
   }
@@ -412,27 +421,72 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     return element ? new WeakRef(element) : null;
   }
 
+  function applyPinch(
+    rect: DOMRectReadOnly,
+    sx: number,
+    sy: number,
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+    otherFromX: number,
+    otherFromY: number,
+    otherToX: number,
+    otherToY: number,
+  ): void {
+    const stepDx = (toX - fromX) * sx + (otherToX - otherFromX) * sx;
+    const stepDy = (toY - fromY) * sy + (otherToY - otherFromY) * sy;
+    const after = Math.hypot((toX - otherToX) * sx, (toY - otherToY) * sy);
+    if (!pinch || pinch.sx !== sx || pinch.sy !== sy || pinch.appliedZoom !== camera.zoom) {
+      const before = Math.hypot((fromX - otherFromX) * sx, (fromY - otherFromY) * sy);
+      pinch = { distance: before || after, zoom: camera.zoom, appliedZoom: camera.zoom, sx, sy };
+    }
+    const midX = (fromX - rect.left + (otherFromX - rect.left)) / 2;
+    const midY = (fromY - rect.top + (otherFromY - rect.top)) / 2;
+    // Pointer moves for the two contacts arrive separately. An intermediate
+    // clamp or coincidence must not change the pair's reference scale.
+    if (after > 0 && pinch.distance > 0) {
+      const active = pinch;
+      const factor = (pinch.zoom / camera.zoom) * (after / pinch.distance);
+      if (pointer) {
+        pointer.zoomAt(midX * sx, midY * sy, factor);
+      } else {
+        camera.zoomAt(midX * sx, midY * sy, factor);
+      }
+      if (pinch !== active) {
+        return;
+      }
+      pinch.appliedZoom = camera.zoom;
+    }
+    camera.panBy(stepDx / 2, stepDy / 2);
+  }
+
   function settlePendingMove(contact: Contact, deliveredSeq?: number, transition = false): void {
     const seq = contact.pendingPanSeq;
     const pendingEvent = contact.pendingPanEvent;
     if (!seq) {
+      if (transition && contact.deferredPanX !== undefined) {
+        contact.x = contact.deferredPanX;
+        contact.y = contact.deferredPanY!;
+        contact.deferredPanX = contact.deferredPanY = undefined;
+      }
       return;
     }
     const prevented = Boolean(pendingEvent?.defaultPrevented);
     contact.pendingPanEvent = undefined;
+    contact.pendingPanSeq = 0;
     if (deliveredSeq !== undefined && seq === deliveredSeq) {
-      contact.pendingPanSeq = 0;
       return;
     }
     const idx = contacts.indexOf(contact);
     if (idx < 0 || idx > 1 || !contact.valid) {
-      contact.pendingPanSeq = 0;
+      contact.deferredPanX = contact.deferredPanY = undefined;
       return;
     }
     const toX = contact.pendingPanToX!;
     const toY = contact.pendingPanToY!;
     if (contacts.length === 1) {
-      contact.pendingPanSeq = 0;
+      contact.deferredPanX = contact.deferredPanY = undefined;
       if (prevented) {
         panX += toX - contact.pendingPanFromX!;
         panY += toY - contact.pendingPanFromY!;
@@ -440,14 +494,43 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       contact.x = toX;
       contact.y = toY;
     } else if (prevented) {
-      contact.pendingPanSeq = 0;
+      const defX = contact.deferredPanX;
+      const defY = contact.deferredPanY;
+      contact.deferredPanX = contact.deferredPanY = undefined;
+      if (defX !== undefined && (defX !== contact.x || defY! !== contact.y)) {
+        const other = contacts[1 - idx];
+        if (other?.valid) {
+          const rect = surface.getBoundingClientRect();
+          if (usable(rect) && contacts[idx] === contact && contacts[1 - idx] === other) {
+            updateScale(rect);
+            if (contacts[idx] === contact && contacts[1 - idx] === other) {
+              applyPinch(
+                rect,
+                scaleX,
+                scaleY,
+                contact.x,
+                contact.y,
+                defX,
+                defY!,
+                other.x,
+                other.y,
+                other.x,
+                other.y,
+              );
+            }
+          }
+        }
+      }
       pinch = null;
       contact.x = toX;
       contact.y = toY;
     } else if (transition) {
-      contact.pendingPanSeq = 0;
+      contact.deferredPanX = contact.deferredPanY = undefined;
       contact.x = toX;
       contact.y = toY;
+    } else {
+      contact.deferredPanX = toX;
+      contact.deferredPanY = toY;
     }
   }
 
@@ -1583,7 +1666,31 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         if (rejectedToken !== undefined) {
           interruptAndExit(rejectedToken, pointer!.hoverSample);
         } else {
-          c.action.move(c.x, c.y, dragging, samples);
+          const moveOwner = pointer?.gestureToken;
+          try {
+            c.action.move(c.x, c.y, dragging, samples, () => !event.defaultPrevented);
+          } catch (error) {
+            if (!disposed && event.defaultPrevented && pointer && pointer.hoverSample === sample) {
+              pointer.rejectMotion();
+            }
+            throw error;
+          }
+          if (!disposed && event.defaultPrevented && pointer) {
+            const sameSample = pointer.hoverSample === sample;
+            if (moveOwner !== undefined && moveOwner === pointer.gestureToken) {
+              if (sameSample) {
+                const rejected = pointer.rejectMotion();
+                interruptAndExit(rejected, pointer.hoverSample);
+              } else {
+                pointer.interrupt();
+              }
+            } else if (sameSample) {
+              const rejected = pointer.rejectMotion();
+              if (!pointer.active && contacts[0] === undefined) {
+                clearIfCurrent(rejected, pointer.hoverSample);
+              }
+            }
+          }
         }
         return;
       }
@@ -1615,10 +1722,42 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     const other = contacts[1 - index]!;
     if (event.defaultPrevented) {
-      settlePendingMove(other);
+      const cDefX = c.deferredPanX;
+      const cDefY = c.deferredPanY;
+      c.deferredPanX = c.deferredPanY = undefined;
+      const otherDefX = other.deferredPanX;
+      const otherDefY = other.deferredPanY;
+      const otherWasPrevented = Boolean(other.pendingPanEvent?.defaultPrevented);
+      const oldOtherX = other.x;
+      const oldOtherY = other.y;
+      if (otherWasPrevented) {
+        other.deferredPanX = other.deferredPanY = undefined;
+      }
+      settlePendingMove(other, undefined, true);
+      const otherTargetX = otherWasPrevented ? (otherDefX ?? oldOtherX) : other.x;
+      const otherTargetY = otherWasPrevented ? (otherDefY ?? oldOtherY) : other.y;
+      const hasOtherUnprevented =
+        other.valid && (otherTargetX !== oldOtherX || otherTargetY !== oldOtherY);
+      const hasSelfUnprevented = cDefX !== undefined && (cDefX !== oldX || cDefY! !== oldY);
+      if ((hasSelfUnprevented || hasOtherUnprevented) && other.valid) {
+        applyPinch(
+          rect,
+          sx,
+          sy,
+          oldX,
+          oldY,
+          hasSelfUnprevented ? cDefX : oldX,
+          hasSelfUnprevented ? cDefY! : oldY,
+          oldOtherX,
+          oldOtherY,
+          otherTargetX,
+          otherTargetY,
+        );
+      }
       pinch = null;
       return;
     }
+    c.deferredPanX = c.deferredPanY = undefined;
     const dx = (c.x - oldX) * sx,
       dy = (c.y - oldY) * sy;
     if (dx === 0 && dy === 0) {
@@ -1629,36 +1768,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const oldOtherY = other.y;
     const otherPrevented = Boolean(other.pendingPanEvent?.defaultPrevented);
     settlePendingMove(other, undefined, true);
-    if (!other.valid) {
+    if (!other.valid || contacts[index] !== c || contacts[1 - index] !== other) {
       return;
     }
-    const otherDx = otherPrevented ? 0 : (other.x - oldOtherX) * sx;
-    const otherDy = otherPrevented ? 0 : (other.y - oldOtherY) * sy;
     const baseOtherX = otherPrevented ? other.x : oldOtherX;
     const baseOtherY = otherPrevented ? other.y : oldOtherY;
-    const after = Math.hypot((c.x - other.x) * sx, (c.y - other.y) * sy);
-    if (!pinch || pinch.sx !== sx || pinch.sy !== sy || pinch.appliedZoom !== camera.zoom) {
-      const before = Math.hypot((oldX - baseOtherX) * sx, (oldY - baseOtherY) * sy);
-      pinch = { distance: before || after, zoom: camera.zoom, appliedZoom: camera.zoom, sx, sy };
-    }
-    const midX = (oldX - rect.left + (baseOtherX - rect.left)) / 2;
-    const midY = (oldY - rect.top + (baseOtherY - rect.top)) / 2;
-    // Pointer moves for the two contacts arrive separately. An intermediate
-    // clamp or coincidence must not change the pair's reference scale.
-    if (after > 0 && pinch.distance > 0) {
-      const active = pinch;
-      const factor = (pinch.zoom / camera.zoom) * (after / pinch.distance);
-      if (pointer) {
-        pointer.zoomAt(midX * sx, midY * sy, factor);
-      } else {
-        camera.zoomAt(midX * sx, midY * sy, factor);
-      }
-      if (pinch !== active) {
-        return;
-      }
-      pinch.appliedZoom = camera.zoom;
-    }
-    camera.panBy((dx + otherDx) / 2, (dy + otherDy) / 2);
+    applyPinch(rect, sx, sy, oldX, oldY, c.x, c.y, baseOtherX, baseOtherY, other.x, other.y);
   }
 
   function release(id: number, pendingCapture?: AbortController): void {
@@ -1679,6 +1794,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     contact.exceededMoveSeq = 0;
     contact.pendingPanSeq = 0;
     contact.pendingPanEvent = undefined;
+    contact.deferredPanX = contact.deferredPanY = undefined;
     contacts.splice(index, 1);
     press = null;
     dragging = contacts.length > 0;
@@ -1714,12 +1830,27 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     rememberedRelease = false,
     hadContact = false,
   ): void {
-    if (disposed || pointer?.active || contacts[0] !== undefined || !pointer) {
+    if (disposed || !pointer) {
+      return;
+    }
+    const mouseUp = event.pointerType !== 'touch' && event.buttons === 0;
+    if (pointer.active || contacts[0] !== undefined) {
+      if (
+        (blocked || event.defaultPrevented) &&
+        (rememberedRelease || hadContact) &&
+        mouseUp &&
+        pointer.hoverSample === sample &&
+        (preMotion === undefined || pointer.motionSeq === preMotion)
+      ) {
+        pointer.rejectMotion();
+      }
       return;
     }
     if (currentHover(intent, sample, preMotion)) {
       if (blocked || event.defaultPrevented) {
-        pointer.clearHover();
+        if (mouseUp) {
+          pointer.clearHover();
+        }
       } else {
         reportHover(event, false, false, intent, sample, preMotion);
       }
@@ -1730,18 +1861,24 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const sameGen = preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen;
       if (sameGen || (rememberedRelease && (blocked || event.defaultPrevented))) {
         if (blocked || event.defaultPrevented) {
-          pointer.rejectMotion();
+          if (mouseUp) {
+            pointer.rejectMotion();
+          }
         } else {
           reportHover(event, false, true, undefined, sample, preMotion);
         }
-      } else if (
-        hadContact &&
-        !blocked &&
-        !event.defaultPrevented &&
-        event.pointerType !== 'touch' &&
-        event.buttons === 0
-      ) {
-        if (
+      } else if (hadContact && mouseUp) {
+        if (blocked || event.defaultPrevented) {
+          if (
+            intent !== undefined &&
+            preGen !== undefined &&
+            pointer.hoverToken === intent - preGen
+          ) {
+            pointer.clearHover();
+          } else {
+            pointer.rejectMotion();
+          }
+        } else if (
           intent !== undefined &&
           preGen !== undefined &&
           pointer.hoverToken === intent - preGen
@@ -2198,28 +2335,36 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     // A hit getter or selection callback may already have moved the
     // pointer, redirected focus, started a new edit or replaced the scene.
+    const mouseUp =
+      contacts[0] === undefined && event.pointerType !== 'touch' && event.buttons === 0;
     if (currentHover(intent, sample) && (!pointer?.active || owner === pointer.gestureToken)) {
       if (event.defaultPrevented) {
-        pointer?.clearHover();
+        if (mouseUp) {
+          pointer?.clearHover();
+        }
       } else {
         reportHover(event, false, false, intent, sample);
       }
     } else if (
       !disposed &&
       pointer &&
-      !pointer.active &&
-      contacts[0] === undefined &&
-      event.pointerType !== 'touch' &&
-      event.buttons === 0 &&
+      mouseUp &&
       pointer.hoverSample === sample &&
-      pointer.motionSeq === preMotion &&
-      ((preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen) ||
-        (rememberedRelease && (event.defaultPrevented || !acceptsSurfacePointer(event, view))))
+      pointer.motionSeq === preMotion
     ) {
-      if (event.defaultPrevented || !acceptsSurfacePointer(event, view)) {
-        pointer.rejectMotion();
-      } else {
-        reportHover(event, false, true, undefined, sample, preMotion);
+      if (pointer.active) {
+        if (rememberedRelease && (event.defaultPrevented || !acceptsSurfacePointer(event, view))) {
+          pointer.rejectMotion();
+        }
+      } else if (
+        (preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen) ||
+        (rememberedRelease && (event.defaultPrevented || !acceptsSurfacePointer(event, view)))
+      ) {
+        if (event.defaultPrevented || !acceptsSurfacePointer(event, view)) {
+          pointer.rejectMotion();
+        } else {
+          reportHover(event, false, true, undefined, sample, preMotion);
+        }
       }
     }
   }
@@ -2364,6 +2509,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         contact.exceededMoveSeq = 0;
         contact.pendingPanSeq = 0;
         contact.pendingPanEvent = undefined;
+        contact.deferredPanX = contact.deferredPanY = undefined;
         contact.pendingCapture?.abort();
         contact.pendingCapture = undefined;
       }

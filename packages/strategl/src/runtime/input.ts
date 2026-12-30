@@ -853,8 +853,36 @@ export function attachRuntimeInput(
       exitHover(active, hoverToken, sample, event ? x : leaveX, event ? y : leaveY);
       return;
     }
+    const watchPrevent = Boolean(event && event.type !== 'pointerdown' && !event.defaultPrevented);
     const afterView = hover.revision;
-    const sampled = active ? placement.hover(x, y, true, samples) : undefined;
+    const sampled = active
+      ? placement.hover(
+          x,
+          y,
+          true,
+          samples,
+          watchPrevent ? () => !event.defaultPrevented : undefined,
+        )
+      : undefined;
+    if (watchPrevent && event.defaultPrevented) {
+      if (sample === hoverSample && afterMotion === motionSeq) {
+        pointerKnown = false;
+      }
+      const stillActive = active && gesture === placement.token;
+      if (
+        keepHover ||
+        generation !== beforeGeneration ||
+        afterView !== hover.revision ||
+        !isCurrentHoverIntent(hoverToken, sample)
+      ) {
+        if (stillActive) {
+          placement.hover(x, y, false);
+        }
+      } else {
+        exitHover(stillActive, hoverToken, sample, x, y);
+      }
+      return;
+    }
     if (keepHover || !isCurrentHoverIntent(hoverToken, sample) || afterView !== hover.revision) {
       return;
     }

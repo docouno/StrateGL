@@ -149,6 +149,7 @@ interface PlacementInput {
     y: number,
     allowed: boolean,
     samples?: readonly PointerEvent[],
+    eventActive?: () => boolean,
   ): PickResult | undefined;
   prepare(
     renderer: MarkerBackend,
@@ -596,6 +597,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     next: Destination,
     over: SurfaceSample | null,
     stillCurrent: () => boolean,
+    eventActive?: () => boolean,
   ): Destination {
     if (!next.swap) {
       return next;
@@ -620,7 +622,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (!stillCurrent()) {
           return false;
         }
-        if (!input.owns(x, y, over!, liveRect) || !host.previewsReady()) {
+        if (
+          (eventActive && !eventActive()) ||
+          !input.owns(x, y, over!, liveRect) ||
+          !host.previewsReady()
+        ) {
           lost = true;
           return false;
         }
@@ -640,7 +646,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       proposingSwap = previousProposing;
       resolving = previous;
     }
-    if (lost && stillCurrent()) {
+    if ((lost || (eventActive && !eventActive())) && stillCurrent()) {
       finish(s, 'cancelled');
     }
     return reason ? { target: next.target, reason, pair: true } : next;
@@ -999,6 +1005,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, hit.reason ?? 'cancelled');
         return;
       }
+      let checked = 0;
       const drop = {
         current(final: boolean) {
           if (!releaseValid(s, eventActive)) {
@@ -1007,11 +1014,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           if (!final && !intent.swap) {
             return stillShown() && input.focused();
           }
-          if (!stillShown() || !input.focused() || !input.owns(s.x!, s.y!, release)) {
+          const postPolicy = checked++ > 1 || final;
+          const liveRect = postPolicy ? input.rect() : undefined;
+          if (!stillShown() || !input.focused() || !input.owns(s.x!, s.y!, release, liveRect)) {
             return false;
           }
+          if (!postPolicy) {
+            return host.previewsReady() && stillShown() && releaseValid(s, eventActive);
+          }
           const visible = intent.swap
-            ? sameDestination(intent, locate(s, sample(s, s.x!, s.y!), stillShown))
+            ? sameDestination(intent, locate(s, sample(s, s.x!, s.y!, liveRect), stillShown))
             : participantVisible(
                 input,
                 s,
@@ -1019,7 +1031,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 host.regions(),
                 host.directDetail(),
                 stillShown,
-              ) && targetVisible(s, target, stillShown);
+                false,
+                s.nodeId,
+                s.pressPoint,
+                liveRect,
+              ) && targetVisible(s, target, stillShown, false, liveRect);
           return visible && host.previewsReady() && stillShown() && releaseValid(s, eventActive);
         },
         accepted: () => detach(),
@@ -1169,6 +1185,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     dragging: boolean,
     releasing = false,
     initial?: Destination,
+    eventActive?: () => boolean,
   ):
     | { readonly over: SurfaceSample | null; readonly notified: boolean; readonly step: number }
     | undefined {
@@ -1219,6 +1236,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             pending = pendingRelease;
             pendingRelease = undefined;
           }
+        }
+        if (eventActive && !eventActive()) {
+          if (current(s)) {
+            finish(s, 'cancelled');
+          }
+          return;
         }
         if (blocked) {
           if (current(s)) {
@@ -1304,7 +1327,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           return { over, notified: false, step };
         }
-        proposed = propose(s, x, y, next, over, stillStep);
+        proposed = propose(s, x, y, next, over, stillStep, eventActive);
         if (!stillStep()) {
           return;
         }
@@ -1355,11 +1378,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     y: number,
     dragging: boolean,
     samples?: readonly PointerEvent[],
+    eventActive?: () => boolean,
   ) {
     if (!current(s) || s.phase === 'released') {
       return;
     }
-    return probe(s, samples, x, y) ? travel(s, x, y, dragging) : undefined;
+    return probe(s, samples, x, y)
+      ? travel(s, x, y, dragging, false, undefined, eventActive)
+      : undefined;
   }
 
   function activeSwap(s: Gesture): PlacementPreview | undefined {
@@ -1585,8 +1611,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     return {
       blocksTap: s.phase === 'choice',
-      move(x, y, dragging, samples) {
-        motion(s, x, y, dragging, samples);
+      move(x, y, dragging, samples, eventActive) {
+        motion(s, x, y, dragging, samples, eventActive);
       },
       missMove() {
         if (!current(s) || s.phase === 'released') {
@@ -2105,11 +2131,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       overlay?.(renderer);
       overlay = undefined;
     },
-    hover(x, y, allowed, samples) {
+    hover(x, y, allowed, samples, eventActive) {
       const s = gesture;
       if (s?.phase === 'armed') {
         if (allowed) {
-          const sampled = motion(s, x, y, false, samples);
+          const sampled = motion(s, x, y, false, samples, eventActive);
           if (sampled?.over && !sampled.notified && current(s)) {
             return sampled.over.hit;
           }
