@@ -32,6 +32,15 @@ interface RuntimeInputOptions {
   size(this: void): { readonly width: number; readonly height: number };
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
+  pinchAt?(
+    this: void,
+    xCss: number,
+    yCss: number,
+    factor: number,
+    dxCss: number,
+    dyCss: number,
+    beforeInvalidate?: (zoom: number) => void,
+  ): void;
   view(this: void): CameraView | null;
   presentedView(this: void): CameraView | null;
   frameId(this: void): number;
@@ -135,6 +144,20 @@ export function attachRuntimeInput(
   let previewSample = -1;
   let activeEvent: PointerEvent | undefined;
   let activeEventSample = -1;
+  let sampleEventRef: WeakRef<PointerEvent> | undefined;
+  let sampleEventId = -1;
+
+  function trackEvent(event: PointerEvent, sample: number): void {
+    if (event.type !== 'pointerdown') {
+      sampleEventRef = new WeakRef(event);
+      sampleEventId = sample;
+    }
+  }
+
+  function clearTrackedEvent(): void {
+    sampleEventRef = undefined;
+    sampleEventId = -1;
+  }
 
   function watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T {
     const prevEvent = activeEvent;
@@ -151,6 +174,14 @@ export function attachRuntimeInput(
 
   function syncActiveEvent(): void {
     if (activeEvent && activeEventSample === hoverSample && activeEvent.defaultPrevented) {
+      pointerKnown = false;
+      return;
+    }
+    if (
+      sampleEventRef &&
+      sampleEventId === hoverSample &&
+      sampleEventRef.deref()?.defaultPrevented
+    ) {
       pointerKnown = false;
     }
   }
@@ -437,6 +468,11 @@ export function attachRuntimeInput(
     pointerY = y;
     hover.pending = true;
     const sample = hoverSample;
+    if (event) {
+      trackEvent(event, sample);
+    } else {
+      clearTrackedEvent();
+    }
     const motion = motionSeq;
     const ownerGeneration = generation;
     onSample?.(sample);
@@ -652,6 +688,7 @@ export function attachRuntimeInput(
     hoverSample++;
     motionSeq++;
     pointerKnown = false;
+    clearTrackedEvent();
     const index = getControllerTargetIndex(controller);
     if (index?.view === null && !isResident(index.snapshot)) {
       settledHoverSample = hoverSample;
@@ -952,6 +989,7 @@ export function attachRuntimeInput(
     size: options.size,
     scale: options.scale,
     zoomAt: options.zoomAt,
+    ...(options.pinchAt ? { pinchAt: options.pinchAt } : {}),
     allowsPoint,
     startTap,
     interrupt: placement.cancel,
@@ -1001,6 +1039,7 @@ export function attachRuntimeInput(
       // Consumption revokes the location. Only the original hover
       // intent can still publish an exit for this sample.
       pointerKnown = false;
+      clearTrackedEvent();
       if (x !== undefined && y !== undefined && placement.active) {
         placement.hover(x, y, false);
       }
@@ -1043,6 +1082,7 @@ export function attachRuntimeInput(
     },
     hover: (event, held = false, keepHover = false, notifyPlacement = true) =>
       updateHover(event, held, NaN, NaN, notifyPlacement, keepHover),
+    trackEvent,
     watchEvent,
     watchEventSample(sample: number) {
       if (activeEvent) {
@@ -1250,6 +1290,7 @@ export function attachRuntimeInput(
       publishingSample = -1;
       clearProposal();
       previewSample = -1;
+      clearTrackedEvent();
       if (clearPointer) {
         hoverSample++;
         motionSeq++;
@@ -1264,6 +1305,7 @@ export function attachRuntimeInput(
         disposed = true;
         generation++;
         publishingSample = -1;
+        clearTrackedEvent();
         taps.length = 0;
         navigation.dispose();
       }

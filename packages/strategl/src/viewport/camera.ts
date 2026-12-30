@@ -31,6 +31,35 @@ export interface FitOptions {
   readonly durationMs?: number;
 }
 
+type PinchCameraOp = (
+  xCss: number,
+  yCss: number,
+  factor: number,
+  dxCss: number,
+  dyCss: number,
+  beforeInvalidate?: (zoom: number) => void,
+) => void;
+
+const pinchOps = new WeakMap<object, PinchCameraOp>();
+
+/** Atomically zoom around a point and pan with one camera invalidation. */
+export function pinchCamera(
+  camera: Pick<ViewportCamera, 'zoom' | 'panBy' | 'zoomAt'>,
+  xCss: number,
+  yCss: number,
+  factor: number,
+  dxCss: number,
+  dyCss: number,
+  beforeInvalidate?: (zoom: number) => void,
+): boolean {
+  const op = pinchOps.get(camera);
+  if (!op) {
+    return false;
+  }
+  op(xCss, yCss, factor, dxCss, dyCss, beforeInvalidate);
+  return true;
+}
+
 export interface ViewportCamera extends CameraPose {
   readonly mode: ViewMode;
   readonly widthCss: number;
@@ -325,16 +354,24 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
   }
 
   // dx, dy are changes of focus in projected ground coordinates at unit plan scale.
-  function moveFocus(dx: number, dy: number, scale: number): void {
+  function moveFocus(
+    dx: number,
+    dy: number,
+    scale: number,
+    beforeInvalidate?: (zoom: number) => void,
+  ): void {
     const u = finite(pose.centerU + (mode === 'plan' ? dx : dy + dx / 2), 'centerU');
     const v = finite(pose.centerV + (mode === 'plan' ? dy : dy - dx / 2), 'centerV');
     flight = null;
+    const nextZoom = mode === 'plan' ? scale : 2 * scale;
     if (u === pose.centerU && v === pose.centerV && scale === pose.planZoom) {
+      beforeInvalidate?.(nextZoom);
       return;
     }
     pose.centerU = u;
     pose.centerV = v;
     pose.planZoom = scale;
+    beforeInvalidate?.(nextZoom);
     invalidate();
   }
 
@@ -437,5 +474,19 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     },
     advance,
   };
+  pinchOps.set(camera, (x, y, factor, dxCss, dyCss, beforeInvalidate) => {
+    finite(x, 'xCss');
+    finite(y, 'yCss');
+    finite(dxCss, 'dxCss');
+    finite(dyCss, 'dyCss');
+    const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
+    const delta = 1 / pose.planZoom - 1 / next;
+    moveFocus(
+      (x - width / 2) * delta - dxCss / next,
+      (y - height / 2) * delta - dyCss / next,
+      next,
+      beforeInvalidate,
+    );
+  });
   return camera;
 }

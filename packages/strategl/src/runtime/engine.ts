@@ -68,6 +68,7 @@ import {
   createViewportCamera,
   fitBoundsPose,
   MIN_PLAN,
+  pinchCamera,
   validateIsometricFitBounds,
   type CameraPose,
   type CameraView,
@@ -2393,6 +2394,25 @@ export function installEngine(
     finishNavigation();
   }
 
+  function pinchFromPointer(
+    x: number,
+    y: number,
+    factor: number,
+    dx: number,
+    dy: number,
+    beforeInvalidate?: (zoom: number) => void,
+  ): void {
+    active();
+    const resizing = !confirmSurfaceSize();
+    const previousZoom = camera.zoom;
+    pinchCamera(camera, x, y, factor, dx, dy, beforeInvalidate);
+    fit = null;
+    if (resizing && !resizeAnchor && camera.zoom !== previousZoom) {
+      resizeAnchor = { x, y, zoom: previousZoom };
+    }
+    finishNavigation();
+  }
+
   function clearSampleStats(): void {
     sample.detail = 'empty';
     sample.edgeHighlight = null;
@@ -3266,6 +3286,7 @@ export function installEngine(
           size: surfaceSize!.readSize,
           scale: surfaceSize!.readInputScale,
           zoomAt: zoomFromPointer,
+          pinchAt: pinchFromPointer,
           view: presentedView,
           presentedView: () =>
             shown && shownShape === shapeRevision && backend?.state === 'ready' ? presented : null,
