@@ -28,6 +28,7 @@ interface Contact {
   pendingPanFromY?: number;
   pendingPanToX?: number;
   pendingPanToY?: number;
+  deferredPanSeq?: number | undefined;
   deferredPanX?: number | undefined;
   deferredPanY?: number | undefined;
 }
@@ -326,7 +327,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       contact.exceededMoveSeq = 0;
       contact.pendingPanSeq = 0;
       contact.pendingPanEvent = undefined;
-      contact.deferredPanX = contact.deferredPanY = undefined;
+      contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
     }
     pointer?.interrupt();
   }
@@ -461,77 +462,153 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     camera.panBy(stepDx / 2, stepDy / 2);
   }
 
-  function settlePendingMove(contact: Contact, deliveredSeq?: number, transition = false): void {
+  function settlePendingMove(
+    contact: Contact,
+    deliveredSeq?: number,
+    transition = false,
+    otherBaseX?: number,
+    otherBaseY?: number,
+    moveRect?: DOMRectReadOnly,
+  ): { x: number; y: number } | undefined {
     const seq = contact.pendingPanSeq;
     const pendingEvent = contact.pendingPanEvent;
     if (!seq) {
       if (transition && contact.deferredPanX !== undefined) {
         contact.x = contact.deferredPanX;
         contact.y = contact.deferredPanY!;
-        contact.deferredPanX = contact.deferredPanY = undefined;
+        contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
       }
-      return;
+      return undefined;
     }
     const prevented = Boolean(pendingEvent?.defaultPrevented);
     contact.pendingPanEvent = undefined;
     contact.pendingPanSeq = 0;
     if (deliveredSeq !== undefined && seq === deliveredSeq) {
-      return;
+      return undefined;
     }
     const idx = contacts.indexOf(contact);
     if (idx < 0 || idx > 1 || !contact.valid) {
-      contact.deferredPanX = contact.deferredPanY = undefined;
-      return;
+      contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
+      return undefined;
     }
     const toX = contact.pendingPanToX!;
     const toY = contact.pendingPanToY!;
     if (contacts.length === 1) {
-      contact.deferredPanX = contact.deferredPanY = undefined;
+      contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
       if (prevented) {
         panX += toX - contact.pendingPanFromX!;
         panY += toY - contact.pendingPanFromY!;
       }
       contact.x = toX;
       contact.y = toY;
-    } else if (prevented) {
+      return undefined;
+    }
+    if (prevented) {
+      const other = contacts[1 - idx];
+      let oBaseX = otherBaseX ?? other?.x ?? 0;
+      let oBaseY = otherBaseY ?? other?.y ?? 0;
+      let updatedOtherBase: { x: number; y: number } | undefined;
+      if (
+        other?.valid &&
+        other.pendingPanSeq &&
+        other.pendingPanSeq < seq &&
+        other.pendingPanEvent?.defaultPrevented
+      ) {
+        const advancedSelf = settlePendingMove(
+          other,
+          undefined,
+          true,
+          contact.x,
+          contact.y,
+          moveRect,
+        );
+        if (advancedSelf) {
+          contact.x = advancedSelf.x;
+          contact.y = advancedSelf.y;
+        }
+        if (contacts[idx] !== contact || contacts[1 - idx] !== other) {
+          contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
+          pinch = null;
+          contact.x = toX;
+          contact.y = toY;
+          return undefined;
+        }
+        oBaseX = otherBaseX ?? other.x;
+        oBaseY = otherBaseY ?? other.y;
+      }
       const defX = contact.deferredPanX;
       const defY = contact.deferredPanY;
-      contact.deferredPanX = contact.deferredPanY = undefined;
-      if (defX !== undefined && (defX !== contact.x || defY! !== contact.y)) {
-        const other = contacts[1 - idx];
-        if (other?.valid) {
-          const rect = surface.getBoundingClientRect();
-          if (usable(rect) && contacts[idx] === contact && contacts[1 - idx] === other) {
+      contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
+      let otherToX = oBaseX;
+      let otherToY = oBaseY;
+      let consumedOther = false;
+      if (other?.valid) {
+        if (
+          other.pendingPanSeq &&
+          other.pendingPanSeq < seq &&
+          !other.pendingPanEvent?.defaultPrevented
+        ) {
+          otherToX = other.pendingPanToX!;
+          otherToY = other.pendingPanToY!;
+          other.pendingPanSeq = 0;
+          other.pendingPanEvent = undefined;
+          other.deferredPanSeq = other.deferredPanX = other.deferredPanY = undefined;
+          consumedOther = true;
+        } else if (other.deferredPanX !== undefined && (other.deferredPanSeq ?? 0) < seq) {
+          otherToX = other.deferredPanX;
+          otherToY = other.deferredPanY!;
+          other.deferredPanSeq = other.deferredPanX = other.deferredPanY = undefined;
+          consumedOther = true;
+        }
+      }
+      const hasSelf = defX !== undefined && (defX !== contact.x || defY! !== contact.y);
+      const hasOther = consumedOther && (otherToX !== oBaseX || otherToY !== oBaseY);
+      if ((hasSelf || hasOther) && other?.valid) {
+        const rect = moveRect ?? surface.getBoundingClientRect();
+        if (usable(rect) && contacts[idx] === contact && contacts[1 - idx] === other) {
+          if (!moveRect) {
             updateScale(rect);
-            if (contacts[idx] === contact && contacts[1 - idx] === other) {
-              applyPinch(
-                rect,
-                scaleX,
-                scaleY,
-                contact.x,
-                contact.y,
-                defX,
-                defY!,
-                other.x,
-                other.y,
-                other.x,
-                other.y,
-              );
-            }
           }
+          if (contacts[idx] === contact && contacts[1 - idx] === other) {
+            applyPinch(
+              rect,
+              scaleX,
+              scaleY,
+              contact.x,
+              contact.y,
+              hasSelf ? defX : contact.x,
+              hasSelf ? defY! : contact.y,
+              oBaseX,
+              oBaseY,
+              otherToX,
+              otherToY,
+            );
+          }
+        }
+      }
+      if (consumedOther && other) {
+        if (otherBaseX === undefined) {
+          other.x = otherToX;
+          other.y = otherToY;
+        } else {
+          updatedOtherBase = { x: otherToX, y: otherToY };
         }
       }
       pinch = null;
       contact.x = toX;
       contact.y = toY;
-    } else if (transition) {
-      contact.deferredPanX = contact.deferredPanY = undefined;
+      return updatedOtherBase;
+    }
+    if (transition) {
+      contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
       contact.x = toX;
       contact.y = toY;
-    } else {
-      contact.deferredPanX = toX;
-      contact.deferredPanY = toY;
+      return undefined;
     }
+    contact.deferredPanSeq = seq;
+    contact.deferredPanX = toX;
+    contact.deferredPanY = toY;
+    return undefined;
   }
 
   function recordPendingMove(contact: Contact, seq: number, event: PointerEvent): void {
@@ -1579,6 +1656,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       c.exceededMoveSeq = 0;
     }
     settlePendingMove(c, prior?.moveSeq);
+    index = contacts.indexOf(c);
+    if (index < 0) {
+      return;
+    }
     let superseded = prior !== undefined && c.lastMoveSeq !== prior.moveSeq;
     const oldX = c.x,
       oldY = c.y,
@@ -1721,59 +1802,77 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     const other = contacts[1 - index]!;
+    let baseX = oldX;
+    let baseY = oldY;
     if (event.defaultPrevented) {
-      const cDefX = c.deferredPanX;
-      const cDefY = c.deferredPanY;
-      c.deferredPanX = c.deferredPanY = undefined;
-      const otherDefX = other.deferredPanX;
-      const otherDefY = other.deferredPanY;
       const otherWasPrevented = Boolean(other.pendingPanEvent?.defaultPrevented);
       const oldOtherX = other.x;
       const oldOtherY = other.y;
       if (otherWasPrevented) {
-        other.deferredPanX = other.deferredPanY = undefined;
-      }
-      settlePendingMove(other, undefined, true);
-      const otherTargetX = otherWasPrevented ? (otherDefX ?? oldOtherX) : other.x;
-      const otherTargetY = otherWasPrevented ? (otherDefY ?? oldOtherY) : other.y;
-      const hasOtherUnprevented =
-        other.valid && (otherTargetX !== oldOtherX || otherTargetY !== oldOtherY);
-      const hasSelfUnprevented = cDefX !== undefined && (cDefX !== oldX || cDefY! !== oldY);
-      if ((hasSelfUnprevented || hasOtherUnprevented) && other.valid) {
-        applyPinch(
-          rect,
-          sx,
-          sy,
-          oldX,
-          oldY,
-          hasSelfUnprevented ? cDefX : oldX,
-          hasSelfUnprevented ? cDefY! : oldY,
-          oldOtherX,
-          oldOtherY,
-          otherTargetX,
-          otherTargetY,
-        );
+        const advanced = settlePendingMove(other, undefined, true, baseX, baseY, rect);
+        if (advanced) {
+          baseX = advanced.x;
+          baseY = advanced.y;
+        }
+        if (contacts[index] !== c || contacts[1 - index] !== other) {
+          c.deferredPanSeq = c.deferredPanX = c.deferredPanY = undefined;
+          pinch = null;
+          return;
+        }
+        const cDefX = c.deferredPanX;
+        const cDefY = c.deferredPanY;
+        c.deferredPanSeq = c.deferredPanX = c.deferredPanY = undefined;
+        if (cDefX !== undefined && (cDefX !== baseX || cDefY! !== baseY) && other.valid) {
+          applyPinch(rect, sx, sy, baseX, baseY, cDefX, cDefY!, other.x, other.y, other.x, other.y);
+        }
+      } else {
+        const cDefX = c.deferredPanX;
+        const cDefY = c.deferredPanY;
+        c.deferredPanSeq = c.deferredPanX = c.deferredPanY = undefined;
+        settlePendingMove(other, undefined, true, baseX, baseY, rect);
+        if (contacts[index] !== c || contacts[1 - index] !== other) {
+          pinch = null;
+          return;
+        }
+        const hasOtherUnprevented = other.valid && (other.x !== oldOtherX || other.y !== oldOtherY);
+        const hasSelfUnprevented = cDefX !== undefined && (cDefX !== baseX || cDefY! !== baseY);
+        if ((hasSelfUnprevented || hasOtherUnprevented) && other.valid) {
+          applyPinch(
+            rect,
+            sx,
+            sy,
+            baseX,
+            baseY,
+            hasSelfUnprevented ? cDefX : baseX,
+            hasSelfUnprevented ? cDefY! : baseY,
+            oldOtherX,
+            oldOtherY,
+            other.x,
+            other.y,
+          );
+        }
       }
       pinch = null;
-      return;
-    }
-    c.deferredPanX = c.deferredPanY = undefined;
-    const dx = (c.x - oldX) * sx,
-      dy = (c.y - oldY) * sy;
-    if (dx === 0 && dy === 0) {
-      settlePendingMove(other);
       return;
     }
     const oldOtherX = other.x;
     const oldOtherY = other.y;
     const otherPrevented = Boolean(other.pendingPanEvent?.defaultPrevented);
-    settlePendingMove(other, undefined, true);
+    const advanced = settlePendingMove(other, undefined, true, baseX, baseY, rect);
+    if (advanced) {
+      baseX = advanced.x;
+      baseY = advanced.y;
+    }
+    c.deferredPanSeq = c.deferredPanX = c.deferredPanY = undefined;
     if (!other.valid || contacts[index] !== c || contacts[1 - index] !== other) {
       return;
     }
     const baseOtherX = otherPrevented ? other.x : oldOtherX;
     const baseOtherY = otherPrevented ? other.y : oldOtherY;
-    applyPinch(rect, sx, sy, oldX, oldY, c.x, c.y, baseOtherX, baseOtherY, other.x, other.y);
+    if (c.x === baseX && c.y === baseY && other.x === baseOtherX && other.y === baseOtherY) {
+      return;
+    }
+    applyPinch(rect, sx, sy, baseX, baseY, c.x, c.y, baseOtherX, baseOtherY, other.x, other.y);
   }
 
   function release(id: number, pendingCapture?: AbortController): void {
@@ -1794,7 +1893,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     contact.exceededMoveSeq = 0;
     contact.pendingPanSeq = 0;
     contact.pendingPanEvent = undefined;
-    contact.deferredPanX = contact.deferredPanY = undefined;
+    contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
     contacts.splice(index, 1);
     press = null;
     dragging = contacts.length > 0;
@@ -1842,7 +1941,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         pointer.hoverSample === sample &&
         (preMotion === undefined || pointer.motionSeq === preMotion)
       ) {
-        pointer.rejectMotion();
+        if (
+          contacts[0] === undefined &&
+          (currentHover(intent, sample, preMotion) ||
+            (hadContact &&
+              intent !== undefined &&
+              preGen !== undefined &&
+              pointer.hoverToken === intent - preGen))
+        ) {
+          pointer.clearHover(undefined, undefined, false);
+        } else {
+          pointer.rejectMotion();
+        }
       }
       return;
     }
@@ -2218,7 +2328,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         (!travel && postTravel) ||
         ((postTravel || action.blocksTap) && event.shiftKey);
       if (cancelAction) {
-        if (rejectHover && contacts[0] === undefined && currentHover(intent, sample)) {
+        if (
+          rejectHover &&
+          contacts[0] === undefined &&
+          event.pointerType !== 'touch' &&
+          event.buttons === 0 &&
+          currentHover(intent, sample)
+        ) {
           const hoverToken = pointer!.hoverToken;
           pointer!.clearPointer();
           interruptAndExit(hoverToken, pointer!.hoverSample);
@@ -2236,29 +2352,24 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               preMotion,
               preGen,
               rememberedRelease,
+              true,
             );
           } catch {
             // Preserve the original failure from cancel.
           }
           throw error;
         }
-        if (
-          !disposed &&
-          !pointer?.active &&
-          contacts[0] === undefined &&
-          pointer &&
-          pointer.hoverSample === sample &&
-          pointer.motionSeq === preMotion &&
-          ((preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen) ||
-            (rememberedRelease && rejectHover))
-        ) {
-          if (rejectHover) {
-            pointer.rejectMotion();
-          } else {
-            reportHover(event, false, pointer.hoverRevision !== intent, intent, sample, preMotion);
-          }
-          return;
-        }
+        settleReleaseHover(
+          event,
+          intent,
+          sample,
+          rejectHover,
+          preMotion,
+          preGen,
+          rememberedRelease,
+          true,
+        );
+        return;
       } else {
         const hoverMode: ReleaseHoverMode = currentHover(intent, sample)
           ? 'remember'
@@ -2353,15 +2464,38 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       pointer.motionSeq === preMotion
     ) {
       if (pointer.active) {
-        if (rememberedRelease && (event.defaultPrevented || !acceptsSurfacePointer(event, view))) {
-          pointer.rejectMotion();
+        if (
+          (rememberedRelease || Boolean(action)) &&
+          (event.defaultPrevented || !acceptsSurfacePointer(event, view))
+        ) {
+          if (
+            currentHover(intent, sample, preMotion) ||
+            (Boolean(action) &&
+              intent !== undefined &&
+              preGen !== undefined &&
+              pointer.hoverToken === intent - preGen)
+          ) {
+            pointer.clearHover(undefined, undefined, false);
+          } else {
+            pointer.rejectMotion();
+          }
         }
       } else if (
         (preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen) ||
-        (rememberedRelease && (event.defaultPrevented || !acceptsSurfacePointer(event, view)))
+        ((rememberedRelease || Boolean(action)) &&
+          (event.defaultPrevented || !acceptsSurfacePointer(event, view)))
       ) {
         if (event.defaultPrevented || !acceptsSurfacePointer(event, view)) {
-          pointer.rejectMotion();
+          if (
+            Boolean(action) &&
+            intent !== undefined &&
+            preGen !== undefined &&
+            pointer.hoverToken === intent - preGen
+          ) {
+            pointer.clearHover();
+          } else {
+            pointer.rejectMotion();
+          }
         } else {
           reportHover(event, false, true, undefined, sample, preMotion);
         }
@@ -2395,8 +2529,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     runBoth(
       () => pointer!.interrupt(),
       () => {
-        if (!pointer!.active && contacts[0] === undefined) {
-          clearIfCurrent(hoverToken, hoverSample);
+        if (contacts[0] === undefined) {
+          clearIfCurrent(hoverToken, hoverSample, undefined, undefined, !pointer!.active);
         }
       },
     );
@@ -2453,6 +2587,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const owner = pointer?.gestureToken;
       const intent = prior ? prior.hoverRevision : (fallbackIntent ?? pointer?.hoverRevision);
       const sample = prior ? prior.hoverSample : (fallbackSample ?? pointer?.hoverSample);
+      const hoverOwner = event.pointerType !== 'touch';
       runBoth(
         () => end(index),
         () => {
@@ -2460,25 +2595,35 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             return;
           }
           if (owner !== pointer?.gestureToken) {
-            if (!pointer?.active && contacts[0] === undefined && currentHover(intent, sample)) {
+            if (
+              hoverOwner &&
+              !pointer?.active &&
+              contacts[0] === undefined &&
+              currentHover(intent, sample)
+            ) {
               pointer?.clearHover();
             }
             return;
           }
           if (action) {
-            if (currentHover(intent, sample)) {
+            if (hoverOwner && currentHover(intent, sample)) {
               const hoverToken = pointer!.hoverToken;
               pointer!.clearPointer();
               interruptAndExit(hoverToken, pointer!.hoverSample);
             } else {
               pointer!.interrupt();
             }
-          } else if (currentHover(intent, sample)) {
+          } else if (hoverOwner && currentHover(intent, sample)) {
             pointer?.clearHover();
           }
         },
       );
-    } else if (prior?.hadContact && !pointer?.active && contacts[0] === undefined) {
+    } else if (
+      prior?.hadContact &&
+      event.pointerType !== 'touch' &&
+      !pointer?.active &&
+      contacts[0] === undefined
+    ) {
       if (currentHover(prior.hoverRevision, prior.hoverSample)) {
         pointer?.clearHover();
       }
@@ -2509,7 +2654,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         contact.exceededMoveSeq = 0;
         contact.pendingPanSeq = 0;
         contact.pendingPanEvent = undefined;
-        contact.deferredPanX = contact.deferredPanY = undefined;
+        contact.deferredPanSeq = contact.deferredPanX = contact.deferredPanY = undefined;
         contact.pendingCapture?.abort();
         contact.pendingCapture = undefined;
       }
@@ -3248,7 +3393,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             hadContact: true,
           });
           if (cancelToken && pointer.gestureToken === cancelToken) {
-            if (currentHover(hoverRevision, hoverSample)) {
+            if (event.pointerType !== 'touch' && currentHover(hoverRevision, hoverSample)) {
               const hoverToken = pointer.hoverToken;
               pointer.clearPointer();
               interruptAndExit(hoverToken, pointer.hoverSample);
@@ -3283,6 +3428,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               !disposed &&
               !pointer.active &&
               contacts[0] === undefined &&
+              event.pointerType !== 'touch' &&
               currentHover(hoverRevision, hoverSample)
             ) {
               pointer.clearHover();

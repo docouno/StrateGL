@@ -855,15 +855,38 @@ export function attachRuntimeInput(
     }
     const watchPrevent = Boolean(event && event.type !== 'pointerdown' && !event.defaultPrevented);
     const afterView = hover.revision;
-    const sampled = active
-      ? placement.hover(
-          x,
-          y,
-          true,
-          samples,
-          watchPrevent ? () => !event.defaultPrevented : undefined,
-        )
-      : undefined;
+    let sampled: PickResult | undefined;
+    try {
+      sampled = active
+        ? placement.hover(
+            x,
+            y,
+            true,
+            samples,
+            watchPrevent ? () => !event.defaultPrevented : undefined,
+          )
+        : undefined;
+    } catch (error) {
+      if (watchPrevent && event.defaultPrevented) {
+        if (sample === hoverSample && afterMotion === motionSeq) {
+          pointerKnown = false;
+        }
+        if (
+          !disposed &&
+          !keepHover &&
+          generation === beforeGeneration &&
+          afterView === hover.revision &&
+          isCurrentHoverIntent(hoverToken, sample)
+        ) {
+          try {
+            publishHover(null, sample);
+          } catch {
+            // Preserve the original failure from placement.hover.
+          }
+        }
+      }
+      throw error;
+    }
     if (watchPrevent && event.defaultPrevented) {
       if (sample === hoverSample && afterMotion === motionSeq) {
         pointerKnown = false;
