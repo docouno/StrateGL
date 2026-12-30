@@ -2628,13 +2628,12 @@ it('releases detached closed shadow root and surface after standalone navigation
       surf.parentNode = shadow;
       shadowRef = new WeakRef(shadow);
       retainedHandle = attachViewportNavigation(surf as unknown as HTMLElement, camera);
-      // Reparent surface to document and refresh while navigation stays active.
+      // Reparent surface to document without refreshSize(), blur, or dispose().
       surf.root = doc;
       surf.parentNode = doc;
-      retainedHandle.refreshSize();
     })();
   })();
-  // The detached closed ShadowRoot must be collectable before dispose().
+  // The detached closed ShadowRoot must be collectable before refreshSize() or dispose().
   for (let i = 0; i < 4; i++) {
     await new Promise((resolve) => setTimeout(resolve, 0));
     runGc();

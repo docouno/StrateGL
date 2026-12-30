@@ -510,7 +510,7 @@ function createAccessibility(
   let unsubscribe: () => void = noop;
   const abort = new view.AbortController();
   const listenerOptions = { signal: abort.signal };
-  const escapeShadowRoots: ShadowRoot[] = [];
+  const escapeShadowRoots: WeakRef<ShadowRoot>[] = [];
   const borrowed: Array<readonly [string, string | null]> = [];
 
   let index = getControllerTargetIndex(controller);
@@ -765,6 +765,15 @@ function createAccessibility(
 
   // Revocation can happen inside a description or formatter, before refresh
   // is allowed to recurse. Remove both the DOM and its source immediately.
+  function hasEscapeShadowRoot(root: ShadowRoot): boolean {
+    for (const ref of escapeShadowRoots) {
+      if (ref.deref() === root) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function syncEscapeShadowRoots(): void {
     if (disposed || !cancelPlacement) {
       return;
@@ -772,8 +781,11 @@ function createAccessibility(
     let rootNode = surface.getRootNode();
     if (!(rootNode instanceof view.ShadowRoot)) {
       if (escapeShadowRoots.length > 0) {
-        for (const root of escapeShadowRoots) {
-          root.removeEventListener('keydown', captureEscape, true);
+        for (const ref of escapeShadowRoots) {
+          const root = ref.deref();
+          if (root) {
+            root.removeEventListener('keydown', captureEscape, true);
+          }
         }
         escapeShadowRoots.length = 0;
       }
@@ -785,16 +797,18 @@ function createAccessibility(
       rootNode = rootNode.host.getRootNode();
     }
     for (let i = escapeShadowRoots.length - 1; i >= 0; i--) {
-      const root = escapeShadowRoots[i]!;
-      if (!next.includes(root)) {
+      const root = escapeShadowRoots[i]!.deref();
+      if (!root) {
+        escapeShadowRoots.splice(i, 1);
+      } else if (!next.includes(root)) {
         root.removeEventListener('keydown', captureEscape, true);
         escapeShadowRoots.splice(i, 1);
       }
     }
     for (const root of next) {
-      if (!escapeShadowRoots.includes(root)) {
+      if (!hasEscapeShadowRoot(root)) {
         root.addEventListener('keydown', captureEscape, true);
-        escapeShadowRoots.push(root);
+        escapeShadowRoots.push(new WeakRef(root));
       }
     }
   }
@@ -1372,8 +1386,11 @@ function createAccessibility(
 
   function clear(): void {
     disposed = true;
-    for (const root of escapeShadowRoots) {
-      root.removeEventListener('keydown', captureEscape, true);
+    for (const ref of escapeShadowRoots) {
+      const root = ref.deref();
+      if (root) {
+        root.removeEventListener('keydown', captureEscape, true);
+      }
     }
     escapeShadowRoots.length = 0;
     const unsub = unsubscribe;

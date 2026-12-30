@@ -92,6 +92,7 @@ export interface PointerAction {
     unclassified?: boolean,
     eventActive?: () => boolean,
     choiceRadius?: ChoiceRadius,
+    onRemember?: (sample?: number) => void,
   ): number | undefined;
 }
 
@@ -678,7 +679,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     handleSurfaceBlur(event);
   }
 
-  const shadowRoots: ShadowRoot[] = [];
+  const shadowRoots: WeakRef<ShadowRoot>[] = [];
   const onCaptureLeave = pointer
     ? (event: Event): void => {
         if (event.target === surface) {
@@ -686,6 +687,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
       }
     : undefined;
+
+  function hasShadowRoot(root: ShadowRoot): boolean {
+    for (const ref of shadowRoots) {
+      if (ref.deref() === root) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function unbindShadowRoot(root: ShadowRoot): void {
     root.removeEventListener('blur', onCaptureBlur, true);
@@ -702,8 +712,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     let node = surface.getRootNode();
     if (!(node instanceof view.ShadowRoot)) {
       if (shadowRoots.length > 0) {
-        for (const root of shadowRoots) {
-          unbindShadowRoot(root);
+        for (const ref of shadowRoots) {
+          const root = ref.deref();
+          if (root) {
+            unbindShadowRoot(root);
+          }
         }
         shadowRoots.length = 0;
       }
@@ -715,14 +728,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       node = node.host.getRootNode();
     }
     for (let i = shadowRoots.length - 1; i >= 0; i--) {
-      const root = shadowRoots[i]!;
-      if (!next.includes(root)) {
+      const root = shadowRoots[i]!.deref();
+      if (!root) {
+        shadowRoots.splice(i, 1);
+      } else if (!next.includes(root)) {
         unbindShadowRoot(root);
         shadowRoots.splice(i, 1);
       }
     }
     for (const root of next) {
-      if (!shadowRoots.includes(root)) {
+      if (!hasShadowRoot(root)) {
         root.addEventListener('blur', onCaptureBlur, true);
         root.addEventListener('focusin', onFocusIn, true);
         if (onCaptureLeave) {
@@ -731,7 +746,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             passive: true,
           });
         }
-        shadowRoots.push(root);
+        shadowRoots.push(new WeakRef(root));
       }
     }
   }
@@ -751,8 +766,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     // Before the first surface focus there is no surface blur. Catch even
     // a temporary transfer, then check for blur without a new focus target.
     const alreadyObserved =
-      root === surface.ownerDocument ||
-      (root instanceof view.ShadowRoot && shadowRoots.includes(root));
+      root === surface.ownerDocument || (root instanceof view.ShadowRoot && hasShadowRoot(root));
     if (!alreadyObserved) {
       root.addEventListener('focusin', onFocusIn, true);
     }
@@ -1599,27 +1613,36 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       flushPendingMove(c);
       return;
     }
+    const other = contacts[1 - index]!;
     if (event.defaultPrevented) {
+      settlePendingMove(other);
       pinch = null;
       return;
     }
     const dx = (c.x - oldX) * sx,
       dy = (c.y - oldY) * sy;
     if (dx === 0 && dy === 0) {
+      settlePendingMove(other);
       return;
     }
-    const other = contacts[1 - index]!;
-    settlePendingMove(other);
+    const oldOtherX = other.x;
+    const oldOtherY = other.y;
+    const otherPrevented = Boolean(other.pendingPanEvent?.defaultPrevented);
+    settlePendingMove(other, undefined, true);
     if (!other.valid) {
       return;
     }
+    const otherDx = otherPrevented ? 0 : (other.x - oldOtherX) * sx;
+    const otherDy = otherPrevented ? 0 : (other.y - oldOtherY) * sy;
+    const baseOtherX = otherPrevented ? other.x : oldOtherX;
+    const baseOtherY = otherPrevented ? other.y : oldOtherY;
     const after = Math.hypot((c.x - other.x) * sx, (c.y - other.y) * sy);
     if (!pinch || pinch.sx !== sx || pinch.sy !== sy || pinch.appliedZoom !== camera.zoom) {
-      const before = Math.hypot((oldX - other.x) * sx, (oldY - other.y) * sy);
+      const before = Math.hypot((oldX - baseOtherX) * sx, (oldY - baseOtherY) * sy);
       pinch = { distance: before || after, zoom: camera.zoom, appliedZoom: camera.zoom, sx, sy };
     }
-    const midX = (oldX - rect.left + (other.x - rect.left)) / 2;
-    const midY = (oldY - rect.top + (other.y - rect.top)) / 2;
+    const midX = (oldX - rect.left + (baseOtherX - rect.left)) / 2;
+    const midY = (oldY - rect.top + (baseOtherY - rect.top)) / 2;
     // Pointer moves for the two contacts arrive separately. An intermediate
     // clamp or coincidence must not change the pair's reference scale.
     if (after > 0 && pinch.distance > 0) {
@@ -1635,7 +1658,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       pinch.appliedZoom = camera.zoom;
     }
-    camera.panBy(dx / 2, dy / 2);
+    camera.panBy((dx + otherDx) / 2, (dy + otherDy) / 2);
   }
 
   function release(id: number, pendingCapture?: AbortController): void {
@@ -1689,6 +1712,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     preMotion?: number,
     preGen?: number,
     rememberedRelease = false,
+    hadContact = false,
   ): void {
     if (disposed || pointer?.active || contacts[0] !== undefined || !pointer) {
       return;
@@ -1701,14 +1725,31 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
     } else if (
       pointer.hoverSample === sample &&
-      (preMotion === undefined || pointer.motionSeq === preMotion) &&
-      ((preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen) ||
-        (rememberedRelease && (blocked || event.defaultPrevented)))
+      (preMotion === undefined || pointer.motionSeq === preMotion)
     ) {
-      if (blocked || event.defaultPrevented) {
-        pointer.rejectMotion();
-      } else {
-        reportHover(event, false, true, undefined, sample, preMotion);
+      const sameGen = preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen;
+      if (sameGen || (rememberedRelease && (blocked || event.defaultPrevented))) {
+        if (blocked || event.defaultPrevented) {
+          pointer.rejectMotion();
+        } else {
+          reportHover(event, false, true, undefined, sample, preMotion);
+        }
+      } else if (
+        hadContact &&
+        !blocked &&
+        !event.defaultPrevented &&
+        event.pointerType !== 'touch' &&
+        event.buttons === 0
+      ) {
+        if (
+          intent !== undefined &&
+          preGen !== undefined &&
+          pointer.hoverToken === intent - preGen
+        ) {
+          reportHover(event, false, false, pointer.hoverRevision, sample, preMotion);
+        } else {
+          pointer.rememberPosition(event.clientX, event.clientY);
+        }
       }
     }
   }
@@ -1739,6 +1780,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             !acceptsSurfacePointer(event, view),
             preMotion,
             preGen,
+            false,
+            true,
           );
         } else if (
           captured.token !== 0 &&
@@ -1753,6 +1796,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             !acceptsSurfacePointer(event, view),
             preMotion,
             preGen,
+            false,
+            true,
           );
         } else if (intent !== undefined && sample !== undefined && preMotion !== undefined) {
           settleCaptureHover(
@@ -2107,6 +2152,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             unclassified,
             () => !event.defaultPrevented,
             choiceRadius,
+            (remembered) => {
+              if (remembered !== undefined) {
+                sample = remembered;
+              }
+              preMotion = pointer!.motionSeq;
+            },
           );
         } catch (error) {
           try {
@@ -2148,7 +2199,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     // A hit getter or selection callback may already have moved the
     // pointer, redirected focus, started a new edit or replaced the scene.
     if (currentHover(intent, sample) && (!pointer?.active || owner === pointer.gestureToken)) {
-      reportHover(event, false, false, intent, sample);
+      if (event.defaultPrevented) {
+        pointer?.clearHover();
+      } else {
+        reportHover(event, false, false, intent, sample);
+      }
     } else if (
       !disposed &&
       pointer &&
@@ -3460,6 +3515,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     detachContacts,
     reset,
     focus() {
+      syncShadowRoots();
       if (disposed || contacts.length || startingId !== undefined) {
         return false;
       }
@@ -3488,6 +3544,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
     },
     recheck() {
+      syncShadowRoots();
       if (press !== null) {
         const contact = contacts[0]!;
         checkTap(contact.x, contact.y, surface.getBoundingClientRect());
@@ -3502,8 +3559,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       disposed = true;
       abort.abort();
-      for (const root of shadowRoots) {
-        unbindShadowRoot(root);
+      for (const ref of shadowRoots) {
+        const root = ref.deref();
+        if (root) {
+          unbindShadowRoot(root);
+        }
       }
       shadowRoots.length = 0;
       reset();
@@ -3534,12 +3594,18 @@ export function attachViewportNavigation(
   let refresh: (() => void) | null = null;
   try {
     updateMotion();
-    const observer = observeSurfaceSize(surface, view, abort.signal, (width, height) => {
-      if (!width || !height) {
-        navigation?.reset();
-      }
-      camera.resize(width, height);
-    });
+    const observer = observeSurfaceSize(
+      surface,
+      view,
+      abort.signal,
+      (width, height) => {
+        if (!width || !height) {
+          navigation?.reset();
+        }
+        camera.resize(width, height);
+      },
+      () => navigation?.syncRoots(),
+    );
     refresh = observer.refreshSize;
     refresh();
     media.addEventListener('change', updateMotion, { signal: abort.signal });

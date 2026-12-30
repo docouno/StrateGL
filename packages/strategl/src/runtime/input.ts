@@ -738,12 +738,12 @@ export function attachRuntimeInput(
       const hit = resolve(candidate ? 'candidate' : 'displayed', x, y, undefined, detail);
       return hit && owner === generation ? { x, y, hit, rect } : null;
     },
-    owns(x, y, sample) {
+    owns(x, y, sample, measured) {
       // A centered resize can leave the local point unchanged. The layout
       // size must still match the frame that supplied the hit.
       return (
         options.canPick() &&
-        allowsPoint(x, y, surface.getBoundingClientRect()) &&
+        allowsPoint(x, y, measured ?? surface.getBoundingClientRect()) &&
         local.x === sample.x &&
         local.y === sample.y
       );

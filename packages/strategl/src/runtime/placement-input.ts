@@ -77,7 +77,7 @@ interface SurfaceInput {
     detail?: AssemblyDetail,
     measured?: DOMRectReadOnly,
   ): SurfaceSample | null;
-  owns(x: number, y: number, sample: SurfaceSample): boolean;
+  owns(x: number, y: number, sample: SurfaceSample, measured?: DOMRectReadOnly): boolean;
   remember(
     x: number,
     y: number,
@@ -600,16 +600,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!next.swap) {
       return next;
     }
-    // A policy can move the host, cover the pointer, or flush a different
-    // detail cut without changing the installation. Do not ask the next
-    // policy about a stale hit or publish a swap with a summary peak.
+    // A policy can move the host, cover the pointer, source, or markers, or
+    // flush a different detail cut without changing the installation. Do not
+    // ask the next policy about a stale hit or publish a hidden or summary pair.
     const previous = resolving;
     const previousProposing = proposingSwap;
     resolving = s;
     proposingSwap = s;
-    let frame = input.frameId();
-    let regions = host.regions();
-    let regionRev = regions?.revision ?? -1;
+    let checked = 0;
     let lost = false;
     let reason: PlacementReason | undefined;
     try {
@@ -617,18 +615,17 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (!stillCurrent()) {
           return false;
         }
-        if (!input.owns(x, y, over!) || !host.previewsReady()) {
+        const postPolicy = checked++ > 0;
+        const liveRect = postPolicy ? input.rect() : undefined;
+        if (!stillCurrent()) {
+          return false;
+        }
+        if (!input.owns(x, y, over!, liveRect) || !host.previewsReady()) {
           lost = true;
           return false;
         }
-        const nextFrame = input.frameId();
-        const nextRegions = host.regions();
-        const nextRegionRev = nextRegions?.revision ?? -1;
-        if (nextFrame !== frame || nextRegions !== regions || nextRegionRev !== regionRev) {
-          frame = nextFrame;
-          regions = nextRegions;
-          regionRev = nextRegionRev;
-          const refreshed = locate(s, sample(s, x, y), stillCurrent);
+        if (postPolicy) {
+          const refreshed = locate(s, sample(s, x, y, liveRect), stillCurrent);
           if (!stillCurrent()) {
             return false;
           }
@@ -931,9 +928,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.x = press.clientX;
       s.y = press.clientY;
     }
-    const beforeFrame = input.frameId();
-    const beforeRegions = host.regions();
-    const beforeRegionRev = beforeRegions?.revision ?? -1;
     const blocked = host.checkMove(nodeId);
     if (!canStart()) {
       return 'cancelled';
@@ -946,9 +940,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return 'unavailable';
     }
     if (
-      (input.frameId() !== beforeFrame ||
-        host.regions() !== beforeRegions ||
-        (host.regions()?.revision ?? -1) !== beforeRegionRev) &&
       !participantVisible(
         input,
         s,
@@ -1008,9 +999,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, hit.reason ?? 'cancelled');
         return;
       }
-      let frame = input.frameId();
-      let regions = host.regions();
-      let regionRev = regions?.revision ?? -1;
       const drop = {
         current(final: boolean) {
           if (!releaseValid(s, eventActive)) {
@@ -1021,23 +1009,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
           if (!stillShown() || !input.focused() || !input.owns(s.x!, s.y!, release)) {
             return false;
-          }
-          if (!final) {
-            if (!host.previewsReady() || !stillShown()) {
-              return false;
-            }
-            const nextFrame = input.frameId();
-            const nextRegions = host.regions();
-            const nextRegionRev = nextRegions?.revision ?? -1;
-            if (nextFrame !== frame || nextRegions !== regions || nextRegionRev !== regionRev) {
-              frame = nextFrame;
-              regions = nextRegions;
-              regionRev = nextRegionRev;
-              if (!sameDestination(intent, locate(s, sample(s, s.x!, s.y!), stillShown))) {
-                return false;
-              }
-            }
-            return stillShown();
           }
           const visible = intent.swap
             ? sameDestination(intent, locate(s, sample(s, s.x!, s.y!), stillShown))
@@ -1728,6 +1699,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         unclassified = false,
         eventActive,
         choiceRadius,
+        onRemember,
       ) {
         if (gesture !== s || s.phase === 'released') {
           return undefined;
@@ -1755,6 +1727,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (s.phase === 'pressed' && !dragging) {
           const remembered =
             hoverMode !== 'skip' ? input.remember(x, y, undefined, true) : undefined;
+          if (hoverMode !== 'skip') {
+            onRemember?.(undefined);
+          }
           detach();
           return hoverMode === 'remember' ? remembered : undefined;
         }
@@ -1762,8 +1737,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         let remembered: number | undefined;
         if (hoverMode === 'remember') {
           remembered = input.remember(x, y);
+          onRemember?.(remembered);
         } else if (hoverMode === 'position') {
           input.remember(x, y, undefined, true);
+          onRemember?.(undefined);
         }
         let initial: Destination | undefined;
         if (admission && capturedInitial?.admission === admission) {
