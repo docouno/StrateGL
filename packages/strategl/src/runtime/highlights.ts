@@ -1018,9 +1018,11 @@ export function createHighlights(
           }
         }
       }
-      // Keep one reusable Set in reserve whenever a persistent role occupies a chunk,
-      // so hover transitions and post-pan hover restores allocate zero Sets.
-      if (!spareChunkSet && next && (next.roles.length > 1 || next.roles[0] !== 'hovered')) {
+      // Keep one reusable Set in reserve whenever a persistent role newly occupies or
+      // moves chunks, so hover transitions and post-pan hover restores allocate zero Sets.
+      const wasPersistent = Boolean(old && (old.roles.length > 1 || old.roles[0] !== 'hovered'));
+      const isPersistent = Boolean(next && (next.roles.length > 1 || next.roles[0] !== 'hovered'));
+      if (!spareChunkSet && isPersistent && (!wasPersistent || from !== to)) {
         spareChunkSet = new Set();
       }
     }

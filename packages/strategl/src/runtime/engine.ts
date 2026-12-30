@@ -3193,7 +3193,7 @@ export function installEngine(
   }
 
   function connectSurface(owner: ActiveController) {
-    const { surface } = attachment!;
+    const { surface, canvas } = attachment!;
     const keys = createSurfaceKeys(() => presentedView() !== null);
     attachRuntimeAccessibility(
       surface,

@@ -8938,6 +8938,40 @@ it('interrupts active edits when capture release throws and rejects child DOM co
             expect(sCam.centerU, 'standalone-pan-control').toBe(-2);
             sendS('pointerup', 390, 270, 10, 0);
             sCam.flyTo({ centerU: 0, centerV: 0, zoom: 60 }, 0);
+            // Stopped coalesced or direct move crossing 4 px in standalone navigation still
+            // starts panning on subsequent allowed motion.
+            for (const kind of ['direct', 'coalesced'] as const) {
+              const pid = kind === 'direct' ? 15 : 16;
+              sendS('pointerdown', 270, 270, pid, 1);
+              sendS('pointermove', 272, 270, pid, 1);
+              const stoppedEv = Object.assign(new Event('pointermove', { cancelable: true }), {
+                pointerId: pid,
+                pointerType: 'mouse',
+                isPrimary: true,
+                button: 0,
+                buttons: 1,
+                clientX: kind === 'direct' ? 276 : 272,
+                clientY: 270,
+                altKey: false,
+                ctrlKey: false,
+                metaKey: false,
+                shiftKey: false,
+                composedPath: () => [sSurface, sDoc, sWin],
+                ...(kind === 'coalesced'
+                  ? {
+                      getCoalescedEvents: () => [
+                        { clientX: 276, clientY: 270 } as PointerEvent,
+                        { clientX: 272, clientY: 270 } as PointerEvent,
+                      ],
+                    }
+                  : {}),
+              });
+              sWin.dispatchEvent(stoppedEv, true);
+              sendS('pointermove', 273, 270, pid, 1);
+              sendS('pointerup', 273, 270, pid, 0);
+              expect(sCam.centerU, `standalone-stopped-threshold-${kind}`).toBeCloseTo(-0.05, 6);
+              sCam.flyTo({ centerU: 0, centerV: 0, zoom: 60 }, 0);
+            }
             // Nested replacement contact on standalone move must not apply old delta.
             sendS('pointerdown', 270, 270, 1, 1);
             const swapContact = () => {
@@ -9102,13 +9136,15 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           controller.clearSelection('programmatic');
         }
 
-        // u7. Zero Set allocations on pan in a docked scene with production highlight updates.
+        // u7. Zero Set allocations on pan in a docked scene with production highlight updates,
+        //     including cold background start and coincident unary-wrapper containers.
         {
           const dockedLayout = layoutGraph(
             {
               containers: [
                 { id: 'droot', parentId: null },
-                { id: 'c0', parentId: 'droot' },
+                { id: 'wrap', parentId: 'droot' },
+                { id: 'c0', parentId: 'wrap' },
                 { id: 'c1', parentId: 'droot' },
               ],
               nodes: [
@@ -9121,7 +9157,7 @@ it('interrupts active edits when capture release throws and rejects child DOM co
             { placementMode: () => 'docked' },
           );
           const dockedScene = prepareScene(packScene(dockedLayout), world, 'docked-pan-test');
-          expect(dockedScene.docked?.size ?? 0, 'docked-pan-has-docked').toBeGreaterThanOrEqual(2);
+          expect(dockedScene.docked?.get('c0'), 'docked-pan-has-coincident-group').toBeDefined();
           const dockedCam = createViewportCamera({
             mode: 'plan',
             centerU: 2,
@@ -9274,7 +9310,16 @@ it('interrupts active edits when capture release throws and rejects child DOM co
               x: 0,
               y: 0,
             });
-            for (const mode of ['none', 'selected', 'focused', 'background'] as const) {
+            // Run cold background start first on the fresh highlight instance, followed by
+            // none/selected/focused node->container pans and selected/focused docked-wrapper->node pans.
+            for (const mode of [
+              'background',
+              'none',
+              'selected',
+              'focused',
+              'wrapperSelected',
+              'wrapperFocused',
+            ] as const) {
               dockedCam.flyTo({ centerU: 2, centerV: 2, zoom: 60 }, 0);
               dCtrl.clearSelection('programmatic');
               dCtrl.setFocus(null, 'programmatic');
@@ -9283,12 +9328,21 @@ it('interrupts active edits when capture release throws and rejects child DOM co
                 dCtrl.select('d0', 'replace', 'programmatic');
               } else if (mode === 'focused') {
                 dCtrl.setFocus('d0', 'programmatic');
+              } else if (mode === 'wrapperSelected') {
+                dCtrl.select('c0', 'replace', 'programmatic');
+              } else if (mode === 'wrapperFocused') {
+                dCtrl.setFocus('c0', 'programmatic');
               }
-              const startX = mode === 'background' ? 10 : d0Pt.x;
-              const startY = mode === 'background' ? 10 : d0Pt.y;
+              const toNode = mode === 'wrapperSelected' || mode === 'wrapperFocused';
+              const startX = mode === 'background' ? 10 : toNode ? c0Pt.x : d0Pt.x;
+              const startY = mode === 'background' ? 10 : toNode ? c0Pt.y : d0Pt.y;
+              const endX = toNode ? d0Pt.x : c0Pt.x;
+              const endY = toNode ? d0Pt.y : c0Pt.y;
               if (mode !== 'background') {
                 sendD('pointermove', startX, startY, 1, 0);
-                expect(dCtrl.hoveredId, `docked-pan-initial-hover-${mode}`).toBe('d0');
+                expect(dCtrl.hoveredId, `docked-pan-initial-hover-${mode}`).toBe(
+                  toNode ? 'c0' : 'd0',
+                );
               }
               const applyBeforePan = hlApplyCount;
               const startCenterU = dockedCam.centerU;
@@ -9307,19 +9361,19 @@ it('interrupts active edits when capture release throws and rejects child DOM co
                   const t = i / 10;
                   sendD(
                     'pointermove',
-                    startX + (c0Pt.x - startX) * t,
-                    startY + (c0Pt.y - startY) * t,
+                    startX + (endX - startX) * t,
+                    startY + (endY - startY) * t,
                     1,
                     1,
                   );
                 }
-                // Release before the next presented frame so pointerup itself restores hover onto c0.
-                sendD('pointerup', c0Pt.x, c0Pt.y, 1, 0);
+                // Release before the next presented frame so pointerup itself restores hover.
+                sendD('pointerup', endX, endY, 1, 0);
               } finally {
                 globalThis.Set = OrigSet;
               }
               expect(dockedCam.centerU, `docked-pan-moved-camera-${mode}`).not.toBe(startCenterU);
-              expect(dCtrl.hoveredId, `docked-pan-restored-container-${mode}`).toBe('c0');
+              expect(dCtrl.hoveredId, `docked-pan-restored-${mode}`).toBe(toNode ? 'd0' : 'c0');
               expect(hlApplyCount, `docked-pan-applied-highlight-${mode}`).toBeGreaterThan(
                 applyBeforePan,
               );
@@ -10482,6 +10536,282 @@ it('interrupts active edits when capture release throws and rejects child DOM co
           ).toBeUndefined();
           expect('wall' in (spoofOut as object), 'spoof-stripped-public-wall').toBe(false);
           expect((wallOut as WallPolylineBatch)[WALL_CONTOUR], 'wall-sym-preserved').toBe(true);
+        }
+
+        // w7. Stopped + defaultPrevented navigation move excludes its delta on subsequent up/move;
+        //     setPointerCapture acquiring capture then throwing still releases DOM capture;
+        //     throwing onPreview(null) in capture pointerup/pointermove still settles hover;
+        //     closed Shadow DOM sibling control second contact does not cancel first-contact tap.
+        for (const variant of ['releaseSame', 'moveOne', 'coalescedPrevented'] as const) {
+          const id = shiftId++;
+          const beforeU = camera.centerU;
+          directEditable = false;
+          dispatch('pointerdown', p0.x, p0.y, id, { capture: true });
+          const preventStop = (ev: Event) => {
+            win.removeEventListener('pointermove', preventStop);
+            ev.preventDefault();
+            ev.stopPropagation();
+          };
+          win.addEventListener('pointermove', preventStop, { capture: true });
+          if (variant === 'coalescedPrevented') {
+            dispatch('pointermove', p0.x + 2, p0.y, id, {
+              capture: true,
+              coalesced: [
+                { x: p0.x + 6, y: p0.y },
+                { x: p0.x + 2, y: p0.y },
+              ],
+            });
+            win.removeEventListener('pointermove', preventStop);
+            dispatch('pointermove', p0.x + 3, p0.y, id, { capture: true });
+            dispatch('pointerup', p0.x + 3, p0.y, id, { capture: true });
+          } else {
+            dispatch('pointermove', p0.x + 24, p0.y, id, { capture: true });
+            win.removeEventListener('pointermove', preventStop);
+            if (variant === 'moveOne') {
+              dispatch('pointermove', p0.x + 25, p0.y, id, { capture: true });
+              dispatch('pointerup', p0.x + 25, p0.y, id, { capture: true });
+            } else {
+              dispatch('pointerup', p0.x + 24, p0.y, id, { capture: true });
+            }
+          }
+          directEditable = true;
+          const expectedDeltaU = variant === 'releaseSame' ? 0 : -1 / camera.zoom;
+          expect(camera.centerU - beforeU, `stopped-prevented-pan-${variant}`).toBeCloseTo(
+            expectedDeltaU,
+            6,
+          );
+          camera.flyTo({ centerU: beforeU, centerV: camera.centerV, zoom: camera.zoom }, 0);
+        }
+        {
+          // setPointerCapture acquiring capture before throwing must release capture cleanly.
+          const id = shiftId++;
+          expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+          expect(showFrame(), 'throw-after-capture-frame').toBe(16);
+          const origSetCap = surface.setPointerCapture.bind(surface);
+          surface.setPointerCapture = (pid: number) => {
+            origSetCap(pid);
+            throw new Error('post-acquire-capture-boom');
+          };
+          let threw = false;
+          try {
+            dispatch('pointerdown', insideN1, p1.y, id, { capture: true });
+          } catch (error) {
+            threw = error instanceof Error && error.message === 'post-acquire-capture-boom';
+          } finally {
+            Reflect.deleteProperty(surface, 'setPointerCapture');
+          }
+          expect(threw, 'throw-after-capture-propagated').toBe(true);
+          expect(surface.hasPointerCapture(id), 'throw-after-capture-released').toBe(false);
+          expect(runtimeInput.placement.active, 'throw-after-capture-inactive').toBe(false);
+        }
+        for (const evType of ['pointerup', 'pointermove'] as const) {
+          // Throwing onPreview(null) in invalidatePendingDown during capture pointerup/pointermove
+          // must still allow the surface handler to settle hover onto the current target.
+          const id = shiftId++;
+          expect(runtime.editor!.begin('n0'), `throw-inv-hover-${evType}-begin`).toEqual({
+            ok: true,
+          });
+          dispatch('pointermove', insideN1, p1.y, id, { capture: true, buttons: 0 });
+          expect(showFrame(), `throw-inv-hover-${evType}-frame`).toBe(16);
+          expect(controller.hoveredId, `throw-inv-hover-${evType}-before`).toBe('n1');
+          const stopBoth = (ev: Event) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+          };
+          win.addEventListener('pointerdown', stopBoth, { capture: true });
+          const blockedDown = Object.assign(new Event('pointerdown', { cancelable: true }), {
+            pointerId: id,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 1,
+            clientX: p0.x,
+            clientY: p0.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [canvas, surface],
+          });
+          win.dispatchEvent(blockedDown, true);
+          win.removeEventListener('pointerdown', stopBoth);
+          let threwHook = false;
+          onPreviewHook = (val) => {
+            if (val === null && !threwHook) {
+              threwHook = true;
+              onPreviewHook = undefined;
+              throw new Error('invalidate-hover-boom');
+            }
+          };
+          const followEv = Object.assign(new Event(evType, { cancelable: true }), {
+            pointerId: id,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons: 0,
+            clientX: p0.x,
+            clientY: p0.y,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            composedPath: () => [canvas, surface],
+          });
+          let capThrew = false;
+          try {
+            win.dispatchEvent(followEv, true);
+          } catch (error) {
+            capThrew = error instanceof Error && error.message === 'invalidate-hover-boom';
+          } finally {
+            onPreviewHook = undefined;
+          }
+          surface.dispatchEvent(followEv);
+          expect(capThrew, `throw-inv-hover-${evType}-threw`).toBe(true);
+          expect(controller.hoveredId, `throw-inv-hover-${evType}-settled`).toBe('n0');
+        }
+        {
+          // Closed Shadow DOM sibling control second contact must not cancel a first-contact tap.
+          const csWin = new MiniWin();
+          class ClosedRoot {
+            mode = 'closed' as const;
+            host: MiniElement;
+            activeElement: MiniElement | null = null;
+            hitTarget!: MiniElement;
+            constructor(host: MiniElement) {
+              this.host = host;
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            elementFromPoint() {
+              return this.hitTarget;
+            }
+          }
+          csWin.ShadowRoot = ClosedRoot as unknown as typeof csWin.ShadowRoot;
+          const csDoc = new MiniDoc();
+          csDoc.defaultView = csWin;
+          const csHost = new MiniElement();
+          csHost.ownerDocument = csDoc;
+          const csRoot = new ClosedRoot(csHost);
+          const csSurface = new MiniElement();
+          const csCanvas = new MiniElement();
+          const csButton = new MiniElement();
+          csCanvas.parentNode = csSurface;
+          csSurface.ownerDocument = csCanvas.ownerDocument = csButton.ownerDocument = csDoc;
+          csSurface.getRootNode = () => csRoot as unknown as MiniDoc;
+          csRoot.activeElement = csSurface;
+          csRoot.hitTarget = csCanvas;
+          const csInputRef: { current?: ReturnType<typeof attachRuntimeInput> } = {};
+          const { controller: csCtrl } = createInteractionControllerWithLifetime(
+            {
+              interaction: undefined,
+              snapshot: scene.snapshot,
+              validatedTargets: scene.targets,
+              invalidate() {},
+            },
+            () => true,
+            () => true,
+            (hid, settle, hidden) => csInputRef.current?.recordHover(hid, settle, hidden),
+          );
+          csInputRef.current = attachRuntimeInput(
+            csSurface as unknown as HTMLElement,
+            camera,
+            {
+              canvas: csCanvas as unknown as HTMLCanvasElement,
+              controller: csCtrl,
+              placement: {
+                scene: () => undefined,
+                regions: () => undefined,
+                directDetail: () => 'full',
+                previewsReady: () => true,
+                checkMove: () => undefined,
+                preview: { revision: 0 },
+                checkSwap: () => undefined,
+                swap: () => ({ ok: false, reason: 'unavailable' }),
+                move: () => ({ ok: false, reason: 'unavailable' }),
+                invalidate() {},
+              },
+              size: () => ({ width: 600, height: 600 }),
+              scale: () => ({ x: 1, y: 1 }),
+              zoomAt() {},
+              view: () => camera,
+              presentedView: () => camera,
+              frameId: () => 1,
+              shapeRevision: () => 1,
+              canResolve: () => true,
+              canPick: () => true,
+              previews: {
+                contains: () => false,
+                exposedPixel: (x, y, _c, out) => {
+                  out.x = x;
+                  out.y = y;
+                  out.marginX = 1;
+                  out.marginY = 1;
+                  return out;
+                },
+              },
+              resolve(_source, x, y, needsHit) {
+                return pickScene(scene, camera, x, y, 'full', needsHit);
+              },
+            },
+            createSurfaceKeys(() => true),
+          );
+          try {
+            csCtrl.select('n2', 'replace', 'programmatic');
+            const down1 = Object.assign(new Event('pointerdown', { cancelable: true }), {
+              pointerId: 501,
+              pointerType: 'touch',
+              isPrimary: true,
+              button: 0,
+              buttons: 1,
+              clientX: p0.x,
+              clientY: p0.y,
+              altKey: false,
+              ctrlKey: false,
+              metaKey: false,
+              shiftKey: false,
+              composedPath: () => [csHost, csDoc, csWin],
+            });
+            csWin.dispatchEvent(down1, true);
+            csSurface.dispatchEvent(down1);
+            // Second contact clicks sibling control inside closed shadow root (stopped in capture).
+            csRoot.hitTarget = csButton;
+            const down2 = Object.assign(new Event('pointerdown', { cancelable: true }), {
+              pointerId: 502,
+              pointerType: 'mouse',
+              isPrimary: true,
+              button: 0,
+              buttons: 1,
+              clientX: 16,
+              clientY: 16,
+              altKey: false,
+              ctrlKey: false,
+              metaKey: false,
+              shiftKey: false,
+              composedPath: () => [csHost, csDoc, csWin],
+            });
+            csWin.dispatchEvent(down2, true);
+            csRoot.hitTarget = csCanvas;
+            const up1 = Object.assign(new Event('pointerup', { cancelable: true }), {
+              pointerId: 501,
+              pointerType: 'touch',
+              isPrimary: true,
+              button: 0,
+              buttons: 0,
+              clientX: p0.x,
+              clientY: p0.y,
+              altKey: false,
+              ctrlKey: false,
+              metaKey: false,
+              shiftKey: false,
+              composedPath: () => [csHost, csDoc, csWin],
+            });
+            csWin.dispatchEvent(up1, true);
+            csSurface.dispatchEvent(up1);
+            expect(csCtrl.selection, 'closed-shadow-sibling-control-keeps-tap').toEqual(['n0']);
+          } finally {
+            csInputRef.current.dispose();
+          }
         }
       }
 

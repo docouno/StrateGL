@@ -2432,3 +2432,69 @@ it('invokes PlacementOptions.onInstall unbound with frozen policy and guards set
     }
   }
 });
+
+it('releases detached surface and canvas references after dispose even if engine and editor stay retained', async () => {
+  const snap = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  let retainedEditor: unknown;
+  let surfaceRef!: WeakRef<object>;
+  let canvasRef!: WeakRef<object>;
+  let removed = 0;
+  let retainedEngine: ReturnType<typeof mount>;
+  {
+    const host = container();
+    const doc = host.ownerDocument as unknown as {
+      createElement: (tag: string) => { remove: () => void };
+    };
+    const origCreate = doc.createElement.bind(doc);
+    doc.createElement = (tag: string) => {
+      const el = origCreate(tag);
+      const origRemove = el.remove.bind(el);
+      el.remove = () => {
+        removed++;
+        origRemove();
+      };
+      if (tag === 'canvas') {
+        canvasRef = new WeakRef(el);
+      } else if (tag === 'div') {
+        surfaceRef = new WeakRef(el);
+      }
+      return el;
+    };
+    retainedEngine = mount(host, {
+      scene: snap,
+      worldPack: Prisms,
+      placement: {
+        baseKey: 'dispose-gc',
+        canMove: () => true,
+        onInstall(editor) {
+          retainedEditor = editor;
+        },
+      },
+    });
+    expect(surfaceRef.deref()).toBeDefined();
+    expect(canvasRef.deref()).toBeDefined();
+    retainedEngine.dispose();
+    expect(removed).toBeGreaterThanOrEqual(1);
+  }
+  expect(retainedEditor).toBeDefined();
+  const runGc = (globalThis as { gc?: () => void }).gc;
+  if (typeof runGc === 'function') {
+    for (let i = 0; i < 6 && (surfaceRef.deref() || canvasRef.deref()); i++) {
+      runGc();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(surfaceRef.deref()).toBeUndefined();
+    expect(canvasRef.deref()).toBeUndefined();
+  }
+  expect(retainedEngine.getStats().state).toBe('disposed');
+});
