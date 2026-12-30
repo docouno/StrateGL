@@ -146,22 +146,53 @@ export function attachRuntimeInput(
   let activeEventSample = -1;
   let sampleEventRef: WeakRef<PointerEvent> | undefined;
   let sampleEventId = -1;
+  let sampleEventTentative = false;
+  let tentativeBlocked = false;
 
-  function trackEvent(event: PointerEvent, sample: number): void {
+  function trackEvent(event: PointerEvent, sample: number, tentative = false): void {
     if (event.type !== 'pointerdown') {
+      if (sampleEventRef?.deref() !== event) {
+        if (tentativeBlocked && sampleEventId === hoverSample) {
+          pointerKnown = false;
+        }
+        tentativeBlocked = false;
+      }
       sampleEventRef = new WeakRef(event);
       sampleEventId = sample;
+      sampleEventTentative = tentative;
     }
   }
 
   function clearTrackedEvent(): void {
     sampleEventRef = undefined;
     sampleEventId = -1;
+    sampleEventTentative = false;
+    tentativeBlocked = false;
+  }
+
+  function confirmEvent(event: PointerEvent): void {
+    if (sampleEventRef?.deref() === event) {
+      sampleEventTentative = false;
+      if (sampleEventId === hoverSample && (tentativeBlocked || event.defaultPrevented)) {
+        pointerKnown = false;
+        clearTrackedEvent();
+      } else {
+        tentativeBlocked = false;
+      }
+    }
   }
 
   function untrackEvent(event: PointerEvent): void {
     if (sampleEventRef?.deref() === event) {
+      const wasBlocked = tentativeBlocked && sampleEventId === hoverSample;
       clearTrackedEvent();
+      if (wasBlocked && !disposed && pointerKnown) {
+        hover.pending = true;
+        refreshHover();
+        if (!disposed && hover.pending) {
+          options.placement.invalidate();
+        }
+      }
     }
   }
 
@@ -178,18 +209,28 @@ export function attachRuntimeInput(
     }
   }
 
-  function syncActiveEvent(): void {
+  function syncActiveEvent(): boolean {
     if (activeEvent && activeEventSample === hoverSample && activeEvent.defaultPrevented) {
       pointerKnown = false;
-      return;
+      tentativeBlocked = false;
+      return true;
+    }
+    if (tentativeBlocked && sampleEventId === hoverSample) {
+      return true;
     }
     if (
       sampleEventRef &&
       sampleEventId === hoverSample &&
       sampleEventRef.deref()?.defaultPrevented
     ) {
-      pointerKnown = false;
+      if (sampleEventTentative) {
+        tentativeBlocked = true;
+      } else {
+        pointerKnown = false;
+      }
+      return true;
     }
+    return false;
   }
 
   function resolve(
@@ -365,11 +406,17 @@ export function attachRuntimeInput(
   }
 
   function refreshHover(): void {
-    syncActiveEvent();
+    const blocked = syncActiveEvent();
     const intent = hover.revision;
     const owner = generation;
     const sample = hoverSample;
-    if (disposed || !pointerKnown || !options.view() || isHoverStale(owner, intent, sample)) {
+    if (
+      disposed ||
+      !pointerKnown ||
+      blocked ||
+      !options.view() ||
+      isHoverStale(owner, intent, sample)
+    ) {
       return;
     }
     hover.pending = true;
@@ -923,6 +970,34 @@ export function attachRuntimeInput(
     }
     const watchPrevent = Boolean(event && event.type !== 'pointerdown' && !event.defaultPrevented);
     const afterView = hover.revision;
+    const settleLatePrevent = (suppressError: boolean): void => {
+      if (sample === hoverSample && afterMotion === motionSeq) {
+        pointerKnown = false;
+        clearTrackedEvent();
+      }
+      if (disposed) {
+        return;
+      }
+      const stillActive = active && gesture === placement.token;
+      const cleanup = (): void => {
+        if (keepHover || !options.view() || !isCurrentHoverIntent(hoverToken, sample)) {
+          if (stillActive) {
+            placement.hover(x, y, false);
+          }
+        } else {
+          exitHover(stillActive, hoverToken, sample, x, y);
+        }
+      };
+      if (suppressError) {
+        try {
+          cleanup();
+        } catch {
+          // Preserve the original failure from hover callbacks.
+        }
+      } else {
+        cleanup();
+      }
+    };
     let sampled: PickResult | undefined;
     try {
       if (active) {
@@ -937,6 +1012,7 @@ export function attachRuntimeInput(
       if (watchPrevent && event.defaultPrevented) {
         if (sample === hoverSample && afterMotion === motionSeq) {
           pointerKnown = false;
+          clearTrackedEvent();
         }
         if (
           !disposed &&
@@ -954,34 +1030,41 @@ export function attachRuntimeInput(
       throw error;
     }
     if (watchPrevent && event.defaultPrevented) {
-      if (sample === hoverSample && afterMotion === motionSeq) {
-        pointerKnown = false;
-      }
-      const stillActive = active && gesture === placement.token;
-      if (keepHover || !options.view() || !isCurrentHoverIntent(hoverToken, sample)) {
-        if (stillActive) {
-          placement.hover(x, y, false);
-        }
-      } else {
-        exitHover(stillActive, hoverToken, sample, x, y);
-      }
+      settleLatePrevent(false);
       return;
     }
     if (keepHover || !isCurrentHoverIntent(hoverToken, sample) || afterView !== hover.revision) {
       return;
     }
-    if (sampled !== undefined) {
-      if (
-        options.canResolve() &&
-        !disposed &&
-        afterView === hover.revision &&
-        sample === hoverSample &&
-        afterMotion === motionSeq
-      ) {
-        publishHover(sampled, sample);
+    const runPublish = (): void => {
+      if (sampled !== undefined) {
+        if (
+          options.canResolve() &&
+          !disposed &&
+          afterView === hover.revision &&
+          sample === hoverSample &&
+          afterMotion === motionSeq
+        ) {
+          publishHover(sampled, sample);
+        }
+      } else {
+        refreshHover();
+      }
+    };
+    if (watchPrevent && event) {
+      try {
+        watchEvent(event, sample, runPublish);
+      } catch (error) {
+        if (event.defaultPrevented) {
+          settleLatePrevent(true);
+        }
+        throw error;
+      }
+      if (event.defaultPrevented) {
+        settleLatePrevent(false);
       }
     } else {
-      refreshHover();
+      runPublish();
     }
   }
 
@@ -1097,6 +1180,7 @@ export function attachRuntimeInput(
     hover: (event, held = false, keepHover = false, notifyPlacement = true) =>
       updateHover(event, held, NaN, NaN, notifyPlacement, keepHover),
     trackEvent,
+    confirmEvent,
     untrackEvent,
     watchEvent,
     watchEventSample(sample: number) {
@@ -1123,7 +1207,9 @@ export function attachRuntimeInput(
       return (
         hover.pending ||
         settledHoverSample !== hoverSample ||
-        (pointerKnown && proposed === undefined)
+        (pointerKnown &&
+          !(tentativeBlocked && sampleEventId === hoverSample) &&
+          proposed === undefined)
       );
     },
     recordHover(id, settle, hidden) {
@@ -1180,10 +1266,10 @@ export function attachRuntimeInput(
       hover.pending = settledHoverSample !== hoverSample;
     },
     prepareHover(candidate, detail, visibilityChanged) {
-      syncActiveEvent();
+      const blocked = syncActiveEvent();
       preparedHoverRevision = hover.revision;
       preparedHoverSample = hoverSample;
-      if (!pointerKnown) {
+      if (!pointerKnown || blocked) {
         return hover.pending && (visibilityChanged || needsHover(null)) ? null : undefined;
       }
       const owner = generation;

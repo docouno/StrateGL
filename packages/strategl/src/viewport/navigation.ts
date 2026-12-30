@@ -9,6 +9,20 @@ import { observeSurfaceSize } from './surface-size.js';
 import { pinchCamera, type ViewportCamera } from './camera.js';
 
 const capturedSurfaces = new WeakMap<object, Map<number, WeakRef<HTMLElement>>>();
+const mountedSurfaces = new WeakMap<HTMLElement, number>();
+
+function registerMountedSurface(surface: HTMLElement): void {
+  mountedSurfaces.set(surface, (mountedSurfaces.get(surface) ?? 0) + 1);
+}
+
+function unregisterMountedSurface(surface: HTMLElement): void {
+  const count = mountedSurfaces.get(surface) ?? 0;
+  if (count <= 1) {
+    mountedSurfaces.delete(surface);
+  } else {
+    mountedSurfaces.set(surface, count - 1);
+  }
+}
 
 function recordSurfaceCapture(view: object, id: number, surface: HTMLElement): void {
   let map = capturedSurfaces.get(view);
@@ -39,24 +53,14 @@ function hasOtherSurfaceCapture(view: object, id: number, surface: HTMLElement):
     return false;
   }
   const holder = map.get(id)?.deref();
-  if (!holder) {
+  if (!holder || !holder.isConnected) {
     map.delete(id);
     if (map.size === 0) {
       capturedSurfaces.delete(view);
     }
     return false;
   }
-  if (holder === surface) {
-    return false;
-  }
-  if (!holder.hasPointerCapture(id)) {
-    map.delete(id);
-    if (map.size === 0) {
-      capturedSurfaces.delete(view);
-    }
-    return false;
-  }
-  return true;
+  return holder !== surface;
 }
 
 interface Contact {
@@ -223,7 +227,8 @@ interface PointerNavigation<Press> {
   ownsTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
   hover(event: PointerEvent, held?: boolean, keepHover?: boolean, notifyPlacement?: boolean): void;
-  trackEvent(event: PointerEvent, sample: number): void;
+  trackEvent(event: PointerEvent, sample: number, tentative?: boolean): void;
+  confirmEvent(event: PointerEvent): void;
   untrackEvent(event: PointerEvent): void;
   watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T;
   watchEventSample(sample: number): void;
@@ -284,6 +289,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   dispose(): void;
 } {
   let disposed = false;
+  registerMountedSurface(surface);
   const contacts: Contact[] = [];
   let seenDown: WeakSet<PointerEvent> | undefined;
   let uneditableDown: WeakSet<PointerEvent> | undefined;
@@ -296,6 +302,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let idleMotion = 0;
   let idleGen = 0;
   let idleToken = 0;
+  let deferKind: 0 | 1 | 2 = 0;
+  let deferEventRef: WeakRef<PointerEvent> | undefined;
+  let deferRev = 0;
+  let deferSample = 0;
+  let deferMotion = 0;
+  let deferGen = 0;
+  let deferToken = 0;
+  let foreignShadowCaptures: Map<number, WeakRef<Node>> | undefined;
   let focusLossSeq = 0;
   let handledBlur: WeakSet<Event> | undefined;
   let handledVisibility: WeakSet<Event> | undefined;
@@ -416,9 +430,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     pinch = null;
     press = null;
     dragging = contacts.length > 0;
-    if (pendingPanContact && contacts.includes(pendingPanContact)) {
-      pendingPanContact.x = pendingPanToX;
-      pendingPanContact.y = pendingPanToY;
+    const hadPending = Boolean(pendingPanContact && contacts.includes(pendingPanContact));
+    const pendingEv = hadPending ? pendingPanEvent : undefined;
+    const pendingRev = pendingPanRev;
+    const pendingSample = pendingPanSample;
+    const singleContact = contacts.length === 1;
+    if (hadPending) {
+      pendingPanContact!.x = pendingPanToX;
+      pendingPanContact!.y = pendingPanToY;
     }
     clearPendingPan();
     for (const contact of contacts) {
@@ -426,7 +445,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       contact.exceededMoveSeq = 0;
       clearReleaseUp(contact);
     }
-    pointer?.interrupt();
+    runBoth(
+      () => pointer?.interrupt(),
+      () => {
+        if (
+          !disposed &&
+          singleContact &&
+          pendingEv?.defaultPrevented &&
+          pendingEv.pointerType !== 'touch' &&
+          pointer &&
+          pointer.hoverSample === pendingSample
+        ) {
+          if (pointer.hoverRevision !== pendingRev) {
+            pointer.rejectMotion();
+          } else {
+            pointer.clearHover();
+          }
+        }
+      },
+    );
   }
 
   let usableWidth = 0;
@@ -670,10 +707,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           pointer &&
           pointer.hoverSample === pendingSample
         ) {
-          if (pointer.hoverRevision !== pendingIntent) {
-            pointer.rejectMotion();
-          } else {
+          if (clearHover && pointer.hoverRevision === pendingIntent) {
             pointer.clearHover();
+          } else {
+            pointer.rejectMotion();
           }
         }
         return;
@@ -973,43 +1010,131 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     return false;
   }
 
-  function eventMayHitSurface(event: PointerEvent): boolean {
-    const target = event.target;
-    if (target && typeof view.Node === 'function' && target instanceof view.Node) {
-      if (surface.contains(target)) {
+  function isSurfaceShadowHost(target: Node): boolean {
+    let node = surface.getRootNode();
+    while (node instanceof view.ShadowRoot) {
+      if (node.host === target) {
         return true;
       }
-      let node = surface.getRootNode();
-      const surfaceRoot = node;
-      let closed = false;
-      while (node instanceof view.ShadowRoot) {
-        closed ||= node.mode === 'closed';
-        if (target === node.host || node.host.contains(target)) {
-          if (closed) {
-            if (hasOtherSurfaceCapture(view, event.pointerId, surface)) {
-              return false;
-            }
-            if (
-              surfaceRoot instanceof view.ShadowRoot &&
-              typeof surfaceRoot.elementFromPoint === 'function'
-            ) {
-              const hit = surfaceRoot.elementFromPoint(event.clientX, event.clientY);
-              return (
-                hit !== null &&
-                ((typeof surface.contains === 'function' && surface.contains(hit)) ||
-                  nodeInSurface(hit))
-              );
-            }
-            return true;
-          }
-          const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
-          return path && path.length > 0 ? path.includes(surface) : target === node.host;
-        }
-        node = node.host.getRootNode();
-      }
-      return false;
+      node = node.host.getRootNode();
     }
-    return true;
+    return false;
+  }
+
+  type SurfaceHit = 'hit' | 'tentative' | 'defer' | 'miss';
+
+  function classifySurfaceEvent(event: PointerEvent): SurfaceHit {
+    const target = event.target;
+    if (!target || typeof view.Node !== 'function' || !(target instanceof view.Node)) {
+      return 'hit';
+    }
+    if (
+      (typeof surface.contains === 'function' && surface.contains(target)) ||
+      nodeInSurface(target)
+    ) {
+      return 'hit';
+    }
+    let node = surface.getRootNode();
+    const surfaceRoot = node;
+    let closedHost: Element | undefined;
+    while (node instanceof view.ShadowRoot) {
+      if (node.mode === 'closed') {
+        closedHost = node.host;
+      }
+      if (target === node.host) {
+        if (!closedHost) {
+          const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
+          return path && path.length > 0 ? (path.includes(surface) ? 'hit' : 'miss') : 'hit';
+        }
+        if (node.mode !== 'closed') {
+          const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
+          if (path && path.length > 0 && !path.includes(closedHost)) {
+            return 'miss';
+          }
+        }
+        if (hasOtherSurfaceCapture(view, event.pointerId, surface)) {
+          return 'defer';
+        }
+        const foreignRef = foreignShadowCaptures?.get(event.pointerId);
+        if (foreignRef) {
+          const holder = foreignRef.deref();
+          if (!holder || !(holder as HTMLElement).isConnected) {
+            foreignShadowCaptures!.delete(event.pointerId);
+          } else if (mountedSurfaces.has(holder as HTMLElement)) {
+            return 'defer';
+          } else if (typeof (holder as HTMLElement).hasPointerCapture === 'function') {
+            if ((holder as HTMLElement).hasPointerCapture(event.pointerId)) {
+              return 'miss';
+            }
+            foreignShadowCaptures!.delete(event.pointerId);
+          } else {
+            return 'miss';
+          }
+        }
+        let ancestor = surfaceRoot;
+        while (ancestor instanceof view.ShadowRoot) {
+          const host = ancestor.host as HTMLElement;
+          if (
+            !mountedSurfaces.has(host) &&
+            typeof host.hasPointerCapture === 'function' &&
+            host.hasPointerCapture(event.pointerId)
+          ) {
+            return 'miss';
+          }
+          if (ancestor === node) {
+            break;
+          }
+          ancestor = host.getRootNode();
+        }
+        if (
+          surfaceRoot instanceof view.ShadowRoot &&
+          typeof surfaceRoot.elementFromPoint === 'function'
+        ) {
+          const hit = surfaceRoot.elementFromPoint(event.clientX, event.clientY);
+          const inside =
+            hit !== null &&
+            ((typeof surface.contains === 'function' && surface.contains(hit)) ||
+              nodeInSurface(hit));
+          return inside ? 'tentative' : 'miss';
+        }
+        return 'tentative';
+      }
+      node = node.host.getRootNode();
+    }
+    return 'miss';
+  }
+
+  function recordIdleCapture(
+    kind: 1 | 2,
+    event: PointerEvent,
+    rev: number,
+    sample: number,
+    motion: number,
+    gen: number,
+    token: number,
+  ): void {
+    const hit = classifySurfaceEvent(event);
+    if (hit === 'hit' || hit === 'tentative') {
+      if (idleKind !== 0) {
+        idleEvicted++;
+      }
+      idleKind = kind;
+      idleEventRef = new WeakRef(event);
+      idleRev = rev;
+      idleSample = sample;
+      idleMotion = motion;
+      idleGen = gen;
+      idleToken = token;
+      pointer!.trackEvent(event, sample, hit === 'tentative');
+    } else if (hit === 'defer') {
+      deferKind = kind;
+      deferEventRef = new WeakRef(event);
+      deferRev = rev;
+      deferSample = sample;
+      deferMotion = motion;
+      deferGen = gen;
+      deferToken = token;
+    }
   }
 
   function blurTargetsSurface(event: Event): boolean {
@@ -1077,7 +1202,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     handleSurfaceBlur(event);
   }
 
-  const shadowRoots: WeakRef<ShadowRoot>[] = [];
+  type ShadowRootEntry = { readonly ref: WeakRef<ShadowRoot>; trackPointer: boolean };
+  const shadowRoots: ShadowRootEntry[] = [];
   const onCaptureLeave = pointer
     ? (event: Event): void => {
         if (event.target === surface) {
@@ -1089,42 +1215,142 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     ? (event: Event): void => {
         const ptr = event as PointerEvent;
         const target = ptr.target;
-        if (
-          target &&
-          typeof view.Node === 'function' &&
-          target instanceof view.Node &&
-          !(
-            (typeof surface.contains === 'function' && surface.contains(target)) ||
-            nodeInSurface(target)
-          )
-        ) {
-          if (idleEventRef?.deref() === ptr) {
-            idleKind = 0;
-            idleEventRef = undefined;
+        if (!target || typeof view.Node !== 'function' || !(target instanceof view.Node)) {
+          return;
+        }
+        const inSurface =
+          (typeof surface.contains === 'function' && surface.contains(target)) ||
+          nodeInSurface(target);
+        if (inSurface) {
+          if (deferEventRef?.deref() === ptr) {
+            pointer.trackEvent(ptr, deferSample, false);
+          } else {
+            const armed = armedMoves?.get(ptr);
+            if (armed) {
+              pointer.trackEvent(ptr, armed.hoverSample, false);
+            } else {
+              const rel = releases?.get(ptr);
+              if (
+                rel &&
+                !rel.contact &&
+                contacts.length === 0 &&
+                ptr.pointerType !== 'touch' &&
+                ptr.buttons === 0
+              ) {
+                pointer.trackEvent(ptr, rel.hoverSample, false);
+              }
+            }
           }
-          pointer.untrackEvent(ptr);
+          pointer.confirmEvent(ptr);
+          return;
+        }
+        if (isSurfaceShadowHost(target)) {
+          return;
+        }
+        if (idleEventRef?.deref() === ptr) {
+          idleKind = 0;
+          idleEventRef = undefined;
+        }
+        if (deferEventRef?.deref() === ptr) {
+          deferKind = 0;
+          deferEventRef = undefined;
+        }
+        pointer.untrackEvent(ptr);
+      }
+    : undefined;
+  const onShadowGotCapture = pointer
+    ? (event: Event): void => {
+        const ptr = event as PointerEvent;
+        const target = ptr.target;
+        if (!target || typeof view.Node !== 'function' || !(target instanceof view.Node)) {
+          return;
+        }
+        const inSurface =
+          (typeof surface.contains === 'function' && surface.contains(target)) ||
+          nodeInSurface(target);
+        if (inSurface) {
+          foreignShadowCaptures?.delete(ptr.pointerId);
+          return;
+        }
+        if (isSurfaceShadowHost(target)) {
+          return;
+        }
+        (foreignShadowCaptures ??= new Map()).set(ptr.pointerId, new WeakRef(target));
+      }
+    : undefined;
+  const onShadowLostCapture = pointer
+    ? (event: Event): void => {
+        const ptr = event as PointerEvent;
+        const ref = foreignShadowCaptures?.get(ptr.pointerId);
+        if (!ref) {
+          return;
+        }
+        const holder = ref.deref();
+        if (!holder || holder === ptr.target) {
+          foreignShadowCaptures!.delete(ptr.pointerId);
         }
       }
     : undefined;
 
-  function hasShadowRoot(root: ShadowRoot): boolean {
-    for (const ref of shadowRoots) {
-      if (ref.deref() === root) {
-        return true;
+  function findShadowRoot(root: ShadowRoot): ShadowRootEntry | undefined {
+    for (const entry of shadowRoots) {
+      if (entry.ref.deref() === root) {
+        return entry;
       }
     }
-    return false;
+    return undefined;
   }
 
-  function unbindShadowRoot(root: ShadowRoot): void {
+  function hasShadowRoot(root: ShadowRoot): boolean {
+    return findShadowRoot(root) !== undefined;
+  }
+
+  function bindShadowPointer(root: ShadowRoot): void {
+    if (onShadowPointer) {
+      root.addEventListener('pointermove', onShadowPointer, {
+        capture: true,
+        passive: true,
+      });
+      root.addEventListener('pointerup', onShadowPointer, {
+        capture: true,
+        passive: true,
+      });
+    }
+    if (onShadowGotCapture) {
+      root.addEventListener('gotpointercapture', onShadowGotCapture, {
+        capture: true,
+        passive: true,
+      });
+    }
+    if (onShadowLostCapture) {
+      root.addEventListener('lostpointercapture', onShadowLostCapture, {
+        capture: true,
+        passive: true,
+      });
+    }
+  }
+
+  function unbindShadowPointer(root: ShadowRoot): void {
+    if (onShadowPointer) {
+      root.removeEventListener('pointermove', onShadowPointer, true);
+      root.removeEventListener('pointerup', onShadowPointer, true);
+    }
+    if (onShadowGotCapture) {
+      root.removeEventListener('gotpointercapture', onShadowGotCapture, true);
+    }
+    if (onShadowLostCapture) {
+      root.removeEventListener('lostpointercapture', onShadowLostCapture, true);
+    }
+  }
+
+  function unbindShadowRoot(root: ShadowRoot, trackPointer: boolean): void {
     root.removeEventListener('blur', onCaptureBlur, true);
     root.removeEventListener('focusin', onFocusIn, true);
     if (onCaptureLeave) {
       root.removeEventListener('pointerleave', onCaptureLeave, true);
     }
-    if (onShadowPointer && root.mode === 'closed') {
-      root.removeEventListener('pointermove', onShadowPointer, true);
-      root.removeEventListener('pointerup', onShadowPointer, true);
+    if (trackPointer) {
+      unbindShadowPointer(root);
     }
   }
 
@@ -1135,32 +1361,53 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     let node = surface.getRootNode();
     if (!(node instanceof view.ShadowRoot)) {
       if (shadowRoots.length > 0) {
-        for (const ref of shadowRoots) {
-          const root = ref.deref();
+        for (const entry of shadowRoots) {
+          const root = entry.ref.deref();
           if (root) {
-            unbindShadowRoot(root);
+            unbindShadowRoot(root, entry.trackPointer);
           }
         }
         shadowRoots.length = 0;
+        foreignShadowCaptures?.clear();
       }
       return;
     }
     const next: ShadowRoot[] = [];
+    let outermostClosed = -1;
     while (node instanceof view.ShadowRoot) {
+      if (node.mode === 'closed') {
+        outermostClosed = next.length;
+      }
       next.push(node);
       node = node.host.getRootNode();
     }
     for (let i = shadowRoots.length - 1; i >= 0; i--) {
-      const root = shadowRoots[i]!.deref();
+      const entry = shadowRoots[i]!;
+      const root = entry.ref.deref();
       if (!root) {
         shadowRoots.splice(i, 1);
       } else if (!next.includes(root)) {
-        unbindShadowRoot(root);
+        unbindShadowRoot(root, entry.trackPointer);
         shadowRoots.splice(i, 1);
       }
     }
-    for (const root of next) {
-      if (!hasShadowRoot(root)) {
+    if (outermostClosed < 0) {
+      foreignShadowCaptures?.clear();
+    }
+    for (let i = 0; i < next.length; i++) {
+      const root = next[i]!;
+      const wantPointer = Boolean(pointer) && i <= outermostClosed;
+      const existing = findShadowRoot(root);
+      if (existing) {
+        if (existing.trackPointer !== wantPointer) {
+          if (wantPointer) {
+            bindShadowPointer(root);
+          } else {
+            unbindShadowPointer(root);
+          }
+          existing.trackPointer = wantPointer;
+        }
+      } else {
         root.addEventListener('blur', onCaptureBlur, true);
         root.addEventListener('focusin', onFocusIn, true);
         if (onCaptureLeave) {
@@ -1169,17 +1416,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             passive: true,
           });
         }
-        if (onShadowPointer && root.mode === 'closed') {
-          root.addEventListener('pointermove', onShadowPointer, {
-            capture: true,
-            passive: true,
-          });
-          root.addEventListener('pointerup', onShadowPointer, {
-            capture: true,
-            passive: true,
-          });
+        if (wantPointer) {
+          bindShadowPointer(root);
         }
-        shadowRoots.push(new WeakRef(root));
+        shadowRoots.push({ ref: new WeakRef(root), trackPointer: wantPointer });
       }
     }
   }
@@ -1874,6 +2114,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function move(event: PointerEvent): void {
+    pointer?.confirmEvent(event);
     const prior = cancelHover?.get(event);
     if (prior) {
       cancelHover!.delete(event);
@@ -1986,6 +2227,28 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           const capToken = idleToken;
           idleKind = 0;
           idleEventRef = undefined;
+          settleCaptureHover(
+            event,
+            capRev,
+            capSample,
+            capMotion,
+            capGen,
+            capToken,
+            !acceptsSurfacePointer(event, view),
+          );
+          return;
+        }
+        if (deferKind === 1 && deferEventRef?.deref() === event) {
+          if (event.pointerType === 'touch' || event.buttons !== 0) {
+            return;
+          }
+          const capRev = deferRev;
+          const capSample = deferSample;
+          const capMotion = deferMotion;
+          const capGen = deferGen;
+          const capToken = deferToken;
+          deferKind = 0;
+          deferEventRef = undefined;
           settleCaptureHover(
             event,
             capRev,
@@ -2115,6 +2378,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (!superseded && contacts.length === 1) {
         panX = c.x;
         panY = c.y;
+        if (
+          event.defaultPrevented &&
+          event.pointerType !== 'touch' &&
+          pointer &&
+          pointer.hoverSample === sample
+        ) {
+          if (pointer.hoverRevision !== intent) {
+            pointer.rejectMotion();
+          } else {
+            pointer.clearHover();
+          }
+        }
       }
       if (superseded) {
         flushPendingMove(c);
@@ -2491,6 +2766,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function up(event: PointerEvent): void {
+    pointer?.confirmEvent(event);
     const captured = releases?.get(event);
     if (captured) {
       releases!.delete(event);
@@ -2555,6 +2831,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           const capToken = idleToken;
           idleKind = 0;
           idleEventRef = undefined;
+          settleCaptureHover(
+            event,
+            capRev,
+            capSample,
+            capMotion,
+            capGen,
+            capToken,
+            !acceptsSurfacePointer(event, view),
+          );
+          return;
+        }
+        if (deferKind === 2 && deferEventRef?.deref() === event && pointer) {
+          const capRev = deferRev;
+          const capSample = deferSample;
+          const capMotion = deferMotion;
+          const capGen = deferGen;
+          const capToken = deferToken;
+          deferKind = 0;
+          deferEventRef = undefined;
           settleCaptureHover(
             event,
             capRev,
@@ -3610,20 +3905,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             contacts.length === 0 &&
             !ending &&
             pointerType !== 'touch' &&
-            event.buttons === 0 &&
-            eventMayHitSurface(event)
+            event.buttons === 0
           ) {
-            if (idleKind !== 0) {
-              idleEvicted++;
-            }
-            idleKind = 1;
-            idleEventRef = new WeakRef(event);
-            idleRev = hoverRevision;
-            idleSample = hoverSample;
-            idleMotion = motionSeq;
-            idleGen = generation;
-            idleToken = pointer.gestureToken;
-            pointer.trackEvent(event, hoverSample);
+            recordIdleCapture(
+              1,
+              event,
+              hoverRevision,
+              hoverSample,
+              motionSeq,
+              generation,
+              pointer.gestureToken,
+            );
           }
         }
         if (disposed) {
@@ -3775,8 +4067,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             generation: hoverRevision - pointer.hoverToken,
           };
           (armedMoves ??= new WeakMap()).set(event, record);
-          if (eventMayHitSurface(event)) {
-            pointer.trackEvent(event, hoverSample);
+          const armedHit = classifySurfaceEvent(event);
+          if (armedHit === 'hit' || armedHit === 'tentative') {
+            pointer.trackEvent(event, hoverSample, armedHit === 'tentative');
           }
           pointer.captureMove(
             event,
@@ -3797,19 +4090,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           pointerType !== 'touch' &&
           event.buttons === 0
         ) {
-          if (eventMayHitSurface(event)) {
-            if (idleKind !== 0) {
-              idleEvicted++;
-            }
-            idleKind = 1;
-            idleEventRef = new WeakRef(event);
-            idleRev = hoverRevision;
-            idleSample = hoverSample;
-            idleMotion = motionSeq;
-            idleGen = generation;
-            idleToken = pointer.gestureToken;
-            pointer.trackEvent(event, hoverSample);
-          }
+          recordIdleCapture(
+            1,
+            event,
+            hoverRevision,
+            hoverSample,
+            motionSeq,
+            generation,
+            pointer.gestureToken,
+          );
         } else if (
           initialContact !== undefined ||
           pointer.active ||
@@ -3866,20 +4155,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             contacts.length === 0 &&
             !ending &&
             event.pointerType !== 'touch' &&
-            event.buttons === 0 &&
-            eventMayHitSurface(event)
+            event.buttons === 0
           ) {
-            if (idleKind !== 0) {
-              idleEvicted++;
-            }
-            idleKind = 2;
-            idleEventRef = new WeakRef(event);
-            idleRev = hoverRevision;
-            idleSample = hoverSample;
-            idleMotion = motionSeq;
-            idleGen = generation;
-            idleToken = pointer.gestureToken;
-            pointer.trackEvent(event, hoverSample);
+            recordIdleCapture(
+              2,
+              event,
+              hoverRevision,
+              hoverSample,
+              motionSeq,
+              generation,
+              pointer.gestureToken,
+            );
           }
         }
         if (disposed) {
@@ -3920,30 +4206,22 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               token,
               hadContact: initialContact !== undefined,
             });
-            if (
-              contacts.length === 0 &&
-              event.pointerType !== 'touch' &&
-              event.buttons === 0 &&
-              eventMayHitSurface(event)
-            ) {
-              pointer.trackEvent(event, hoverSample);
+            if (contacts.length === 0 && event.pointerType !== 'touch' && event.buttons === 0) {
+              const hit = classifySurfaceEvent(event);
+              if (hit === 'hit' || hit === 'tentative') {
+                pointer.trackEvent(event, hoverSample, hit === 'tentative');
+              }
             }
-          } else if (
-            event.pointerType !== 'touch' &&
-            event.buttons === 0 &&
-            eventMayHitSurface(event)
-          ) {
-            if (idleKind !== 0) {
-              idleEvicted++;
-            }
-            idleKind = 2;
-            idleEventRef = new WeakRef(event);
-            idleRev = hoverRevision;
-            idleSample = hoverSample;
-            idleMotion = motionSeq;
-            idleGen = generation;
-            idleToken = pointer.gestureToken;
-            pointer.trackEvent(event, hoverSample);
+          } else if (event.pointerType !== 'touch' && event.buttons === 0) {
+            recordIdleCapture(
+              2,
+              event,
+              hoverRevision,
+              hoverSample,
+              motionSeq,
+              generation,
+              pointer.gestureToken,
+            );
           }
           return;
         }
@@ -4611,14 +4889,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return;
       }
       disposed = true;
+      unregisterMountedSurface(surface);
       idleKind = 0;
       idleEventRef = undefined;
       idleEvicted = 0;
+      deferKind = 0;
+      deferEventRef = undefined;
+      foreignShadowCaptures?.clear();
       abort.abort();
-      for (const ref of shadowRoots) {
-        const root = ref.deref();
+      for (const entry of shadowRoots) {
+        const root = entry.ref.deref();
         if (root) {
-          unbindShadowRoot(root);
+          unbindShadowRoot(root, entry.trackPointer);
         }
       }
       shadowRoots.length = 0;
