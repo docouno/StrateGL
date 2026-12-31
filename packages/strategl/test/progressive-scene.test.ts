@@ -2817,7 +2817,7 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       }),
     });
     const hostEl = new MountA11yElement(a11yDoc);
-    const { host, requestFrame } = graphSurface(hostEl as unknown as HTMLElement);
+    const { host, requestFrame, draw } = graphSurface(hostEl as unknown as HTMLElement);
     const readActivePosInSet = () => {
       let activeId: string | null = null;
       const findQueue: A11yElement[] = [hostEl];
@@ -2847,14 +2847,14 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       }
       return null;
     };
-    const tick = () => {
-      nowMs += 16;
+    const tick = (deltaMs = 16) => {
+      nowMs += deltaMs;
       requestFrame.mock.calls.at(-1)![0]();
     };
     const setHitTarget = (el: MountA11yElement | null) => {
       a11yDoc.hitTarget = el;
     };
-    return { a11yDoc, hostEl, host, requestFrame, readActivePosInSet, tick, setHitTarget };
+    return { a11yDoc, hostEl, host, requestFrame, draw, readActivePosInSet, tick, setHitTarget };
   };
 
   const makeSnapshot = (minFreeSlots = 1) =>
@@ -3188,9 +3188,11 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
         canMove: () => true,
         onChange(change) {
           changes.push(change.kind);
+          onChangeIdle.push(engine.getStats().idle);
         },
       },
     });
+    const onChangeIdle: boolean[] = [];
     try {
       tick();
       const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
@@ -3255,10 +3257,180 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       engine.interaction.setFocus('n0');
       expect(engine.placement!.revision).toBe(1);
       expect(changes).toEqual(['move']);
+      expect(onChangeIdle).toEqual([false]);
       expect(engine.placement!.cancel()).toBe(false);
+      // Consecutive frame scheduled by the deferred input flush preserves frameTimeMs continuity.
+      tick();
+      expect(engine.getStats().frameTimeMs).toBe(16);
+      expect(engine.getStats().idle).toBe(true);
     } finally {
       attachSpy.mockRestore();
       inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 6. Deferred onFrame preserves frameTimeMs continuity for dirtyInvalidate-only adaptive focus
+  //    refocus and controlled selection callbacks, and resets continuity once truly idle.
+  for (const mode of ['adaptive-refocus', 'controlled-select'] as const) {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, tick } = makeHarness();
+    let controlledSelection: readonly string[] = [];
+    const frameTimes: Array<number | null> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      ...(mode === 'adaptive-refocus' ? { lod: { maxInstances: 500 } } : {}),
+      ...(mode === 'controlled-select'
+        ? {
+            interaction: {
+              selection: controlledSelection,
+              onSelectionChange(event) {
+                controlledSelection = event.next;
+                engine.interaction.sync({ selection: event.next });
+              },
+            },
+          }
+        : {}),
+      placement: {
+        baseKey: `deferred-continuity-${mode}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push(engine.getStats().frameTimeMs);
+        if (frameId === 2) {
+          if (mode === 'adaptive-refocus') {
+            engine.interaction.setFocus('n0');
+          } else {
+            engine.interaction.select('n2', 'add');
+          }
+        }
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+        tick();
+      });
+      if (mode === 'controlled-select') {
+        engine.interaction.setFocus('n1');
+      } else {
+        engine.interaction.select('n0');
+      }
+      tick();
+      expect(frameTimes).toEqual([null, null, 16]);
+      expect(engine.getStats().idle).toBe(true);
+      // Resuming from idle must report null frameTimeMs again.
+      engine.panBy(1, 0);
+      tick();
+      expect(frameTimes[3]).toBeNull();
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 7. Reentrant renderFrame isolation: (a) an aborted offscreen nested frame does not blank an
+  //    already-committed outer frame, and (b) a flight completed on a nested frame does not get
+  //    re-invalidated by the outer frame's stale animated flag.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { hostEl, host, draw, tick } = makeHarness();
+    let abortNextDraw = false;
+    const baseDraw = draw.getMockImplementation()!;
+    draw.mockImplementation((frame, blend) => {
+      if (abortNextDraw) {
+        abortNextDraw = false;
+        return false;
+      }
+      return baseDraw(frame, blend);
+    });
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-aborted-nested-frame',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    try {
+      tick();
+      expect(engine.getStats().frameId).toBe(1);
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        abortNextDraw = true;
+        tick();
+      });
+      tick();
+      expect(engine.getStats().frameId).toBe(2);
+      expect(engine.getPresentedCamera()).not.toBeNull();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      );
+      expect((canvasEl?.style as { visibility?: string } | undefined)?.visibility).not.toBe(
+        'hidden',
+      );
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, requestFrame, tick } = makeHarness();
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-flight-complete-no-extra-raf',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      engine.flyTo({ centerU: 4, centerV: 4, zoom: 60 }, 50);
+      let ran = false;
+      let rafAfterNested = 0;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        // Complete the flight on the nested frame 3 so outer frame 2's animated flag is stale.
+        tick(100);
+        rafAfterNested = requestFrame.mock.calls.length;
+      });
+      tick(16);
+      expect(engine.getStats().frameId).toBe(3);
+      expect(requestFrame.mock.calls.length).toBe(rafAfterNested);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
       engine.dispose();
     }
   }

@@ -1098,10 +1098,21 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function holderAssociatedWithRoot(holder: Node, root: ShadowRoot): boolean {
-    if (holderInRoot(holder, root)) {
-      return true;
-    }
     let cur: Node = root;
+    while (cur instanceof view.ShadowRoot) {
+      if (
+        holderInRoot(holder, cur) ||
+        (typeof cur.host.contains === 'function' && cur.host.contains(holder))
+      ) {
+        return true;
+      }
+      cur = cur.host.getRootNode();
+    }
+    return false;
+  }
+
+  function canBeSlottedIntoSurfaceRoot(holder: Node, surfaceRoot: ShadowRoot): boolean {
+    let cur: Node = surfaceRoot;
     while (cur instanceof view.ShadowRoot) {
       if (typeof cur.host.contains === 'function' && cur.host.contains(holder)) {
         return true;
@@ -1153,7 +1164,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     );
   }
 
-  function classifySlottedInRoot(holder: Node, root: ShadowRoot): 'own' | 'foreign' | 'unverified' {
+  function classifySlottedInRoot(
+    holder: Node,
+    root: ShadowRoot,
+    surfaceRoot: ShadowRoot,
+  ): 'own' | 'foreign' | 'unverified' {
     let cur: Node | null = holder;
     while (cur) {
       const assigned: HTMLSlotElement | null =
@@ -1161,7 +1176,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (assigned) {
         let slotRoot: Node = assigned.getRootNode();
         while (slotRoot instanceof view.ShadowRoot) {
-          if (slotRoot === root) {
+          if (slotRoot === surfaceRoot) {
             return isInSurfaceTree(assigned) ? 'own' : 'foreign';
           }
           slotRoot = slotRoot.host.getRootNode();
@@ -1175,10 +1190,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       cur = cur.parentNode;
     }
     let checkedSlots = false;
-    let searchRoot: Node = surface.getRootNode();
+    let searchRoot: Node = surfaceRoot;
     while (searchRoot instanceof view.ShadowRoot) {
       if (typeof searchRoot.querySelectorAll === 'function') {
         const slots = searchRoot.querySelectorAll('slot');
+        if (slots.length === 0) {
+          checkedSlots = true;
+        }
         for (let i = 0; i < slots.length; i++) {
           const slot = slots[i] as HTMLSlotElement;
           if (typeof slot.assignedNodes !== 'function') {
@@ -1212,19 +1230,31 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (!holder || !(holder as HTMLElement).isConnected) {
       return 'dead';
     }
-    if (holderInRoot(holder, root)) {
-      return isInSurfaceTree(holder) ? 'own' : 'foreign';
+    if (isInSurfaceTree(holder)) {
+      return 'own';
+    }
+    const surfaceRoot = surface.getRootNode();
+    if (surfaceRoot instanceof view.ShadowRoot && holderInRoot(holder, surfaceRoot)) {
+      return 'foreign';
     }
     if (!holderAssociatedWithRoot(holder, root)) {
       return 'dead';
     }
-    const live = classifySlottedInRoot(holder, root);
+    if (
+      !(surfaceRoot instanceof view.ShadowRoot) ||
+      !canBeSlottedIntoSurfaceRoot(holder, surfaceRoot)
+    ) {
+      return 'foreign';
+    }
+    const live = classifySlottedInRoot(holder, root, surfaceRoot);
     if (live !== 'unverified') {
       return live;
     }
     if (
       readSlotAttr(holder) !== entry.holderSlotAttr ||
-      (entry.holderParent && entry.holderParent.deref() !== holder.parentNode)
+      (entry.holderParent
+        ? entry.holderParent.deref() !== holder.parentNode
+        : holder.parentNode !== null)
     ) {
       return 'unknown';
     }
@@ -1232,6 +1262,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const hostChild = entry.hostChild.deref();
       if (
         !hostChild ||
+        !nodeContainsOrEquals(hostChild, holder) ||
         readSlotAttr(hostChild) !== entry.hostChildSlotAttr ||
         (entry.hostChildParent && entry.hostChildParent.deref() !== hostChild.parentNode)
       ) {
@@ -1255,7 +1286,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     own: boolean,
     path: EventTarget[] | undefined,
   ): ShadowCaptureEntry {
-    if (holderInRoot(holder, root)) {
+    const surfaceRoot = surface.getRootNode();
+    if (surfaceRoot instanceof view.ShadowRoot && holderInRoot(holder, surfaceRoot)) {
       return {
         holder: new WeakRef(holder),
         root: rootRef,
@@ -1271,23 +1303,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     let slotNode: Node | undefined;
     if (path) {
+      const targetRoot = surfaceRoot instanceof view.ShadowRoot ? surfaceRoot : root;
       for (let i = 1; i < path.length; i++) {
         const step = path[i];
-        if (step === root) {
+        if (step === targetRoot) {
           break;
         }
-        if (step instanceof view.Node && step.getRootNode() === root) {
+        if (step instanceof view.Node && step.getRootNode() === targetRoot) {
           slotNode = step;
           break;
         }
       }
     }
+    const slotHost = surfaceRoot instanceof view.ShadowRoot ? surfaceRoot.host : root.host;
     let hostChildNode: Node | undefined;
     let cur: Node | null = holder;
-    while (cur && cur.parentNode && cur.parentNode !== root.host) {
+    while (cur && cur.parentNode && cur.parentNode !== slotHost && cur.parentNode !== root.host) {
       cur = cur.parentNode;
     }
-    if (cur && cur !== holder && cur.parentNode === root.host) {
+    if (cur && cur !== holder && (cur.parentNode === slotHost || cur.parentNode === root.host)) {
       hostChildNode = cur;
     }
     return {

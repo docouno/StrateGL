@@ -531,6 +531,7 @@ export interface InteractionPresentation {
   isPrepared(): boolean;
   commit(): void;
   readonly publishing: boolean;
+  readonly draining: boolean;
   /** Run even on teardown or a failed observer, after publishing any pending ARIA changes. */
   afterAccessibility(release: () => void): void;
   releasePublished(this: void): void;
@@ -621,6 +622,7 @@ export function createInteractionControllerWithLifetime(
   isHitCurrent = () => true,
   recordHover?: (id: string | null | undefined, settle?: HoverSettle, hidden?: boolean) => void,
   hasPresentation = () => true,
+  onDrainEnd?: () => void,
 ): {
   controller: ActiveController;
   presentation: InteractionPresentation;
@@ -1032,24 +1034,40 @@ export function createInteractionControllerWithLifetime(
           } finally {
             refreshingAccessibilityDepth--;
           }
-          releasePublished();
-          // A description, announcement, or deferred release can commit a newer state.
-          // Finish publishing its highlights and ARIA tree before notifying the host.
           if (dirtySubscribe || pendingScene?.waiting) {
             dirtySubscribe = true;
             continue;
           }
-          if (highlightChanges !== undefined) {
-            runDrained(flushHighlights);
-          }
-          if (dirtyInvalidate) {
-            dirtyInvalidate = false;
-            if (invalidate !== undefined) {
-              runDrained(invalidate);
+          let restart = false;
+          while (
+            isLive() &&
+            (pendingReleases.length > 0 || highlightChanges !== undefined || dirtyInvalidate) &&
+            (!drainFailed || recoveryPasses++ < 8)
+          ) {
+            releasePublished();
+            // A description, announcement, or deferred release can commit a newer state.
+            // Finish publishing its highlights and ARIA tree before notifying the host.
+            if (dirtySubscribe || pendingScene?.waiting) {
+              dirtySubscribe = true;
+              restart = true;
+              break;
+            }
+            if (highlightChanges !== undefined) {
+              runDrained(flushHighlights);
+            }
+            if (dirtyInvalidate) {
+              dirtyInvalidate = false;
+              if (invalidate !== undefined) {
+                runDrained(invalidate);
+              }
+            }
+            if (dirtySubscribe || pendingScene?.waiting) {
+              dirtySubscribe = true;
+              restart = true;
+              break;
             }
           }
-          if (dirtySubscribe || pendingScene?.waiting) {
-            dirtySubscribe = true;
+          if (restart) {
             continue;
           }
           // Subscriber exceptions cannot undo an accepted installation.
@@ -1106,16 +1124,20 @@ export function createInteractionControllerWithLifetime(
       drainFailed = false;
       drainError = undefined;
       draining = false;
-      if (hadFailure) {
-        while (pendingReleases.length && (!pendingScene?.waiting || !isLive())) {
-          try {
-            pendingReleases.shift()!();
-          } catch {
-            // Keep the original drain error.
+      try {
+        if (hadFailure) {
+          while (pendingReleases.length && (!pendingScene?.waiting || !isLive())) {
+            try {
+              pendingReleases.shift()!();
+            } catch {
+              // Keep the original drain error.
+            }
           }
+        } else {
+          releasePublished();
         }
-      } else {
-        releasePublished();
+      } finally {
+        onDrainEnd?.();
       }
     }
   }
@@ -1950,6 +1972,9 @@ export function createInteractionControllerWithLifetime(
     },
     get publishing() {
       return dirtySubscribe || refreshingAccessibilityDepth > 0;
+    },
+    get draining() {
+      return draining;
     },
     afterAccessibility(release) {
       if (presentation.publishing) {
