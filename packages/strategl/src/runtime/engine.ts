@@ -577,44 +577,138 @@ export function installEngine(
   let frameStatus: 'idle' | 'pending' | 'requested' = 'idle';
   let preparing = false;
   let continuous = false;
-  let deferredPostFrameId: number | null = null;
-  let deferredPostFrameCount = 0;
+  type DeferredPostFrame = {
+    readonly frameId: number;
+    count: number;
+    binding: SceneBinding | undefined;
+    input: typeof input;
+    presentation: typeof presentation;
+    notify: EngineOptions['onFrame'];
+  };
+  let deferredPostFrame: DeferredPostFrame | undefined;
   let deferredContinueFrameId: number | null = null;
 
   function clearDeferredPostFrame(): void {
-    deferredPostFrameId = null;
-    deferredPostFrameCount = 0;
-  }
-
-  function beginDeferredPostFrame(frameId: number): void {
-    if (deferredPostFrameId !== frameId) {
-      deferredPostFrameId = frameId;
-      deferredPostFrameCount = 0;
+    if (deferredPostFrame) {
+      deferredPostFrame.count = 0;
+      deferredPostFrame.binding = undefined;
+      deferredPostFrame.input = undefined;
+      deferredPostFrame.presentation = undefined;
+      deferredPostFrame.notify = undefined;
+      deferredPostFrame = undefined;
     }
-    deferredPostFrameCount++;
   }
 
-  function endDeferredPostFrame(frameId: number): void {
-    if (deferredPostFrameId === frameId && deferredPostFrameCount > 0) {
-      if (--deferredPostFrameCount === 0) {
-        deferredPostFrameId = null;
+  function beginDeferredPostFrame(
+    frameId: number,
+    binding: SceneBinding,
+    committedInput: NonNullable<typeof input>,
+    committedPresentation: NonNullable<typeof presentation>,
+    notify: EngineOptions['onFrame'],
+  ): DeferredPostFrame {
+    if (deferredPostFrame?.frameId !== frameId) {
+      clearDeferredPostFrame();
+      deferredPostFrame = {
+        frameId,
+        count: 0,
+        binding,
+        input: committedInput,
+        presentation: committedPresentation,
+        notify,
+      };
+    }
+    deferredPostFrame.count++;
+    return deferredPostFrame;
+  }
+
+  function endDeferredPostFrame(pending: DeferredPostFrame): void {
+    if (deferredPostFrame === pending && pending.count > 0) {
+      if (--pending.count === 0) {
+        clearDeferredPostFrame();
       }
     }
   }
 
   function preserveDeferredContinuity(
     frameId: number,
-    committedPresentation: ReturnType<
-      typeof createInteractionControllerWithLifetime
-    >['presentation'],
+    activePresentation: NonNullable<typeof presentation>,
   ): void {
-    if (!disposed && presentation === committedPresentation && sample.frameId === frameId) {
+    if (
+      !disposed &&
+      backend?.state === 'ready' &&
+      presentation === activePresentation &&
+      sample.frameId === frameId
+    ) {
       if (frameStatus !== 'idle') {
         continuous = true;
-      } else if (committedPresentation.draining) {
+      } else if (shown && activePresentation.draining) {
         deferredContinueFrameId = frameId;
       }
     }
+  }
+
+  function runDeferredOnFrame(pending: DeferredPostFrame): void {
+    const activeBinding = pending.binding;
+    const activePresentation = pending.presentation;
+    const activeNotify = pending.notify;
+    pending.binding = undefined;
+    pending.notify = undefined;
+    let notified = false;
+    try {
+      if (
+        !disposed &&
+        deferredPostFrame === pending &&
+        activeBinding !== undefined &&
+        scene === activeBinding &&
+        presentation === activePresentation &&
+        presentedView() &&
+        sample.frameId === pending.frameId
+      ) {
+        notified = true;
+        activeNotify?.(pending.frameId);
+      }
+    } finally {
+      endDeferredPostFrame(pending);
+      if (notified && activePresentation) {
+        preserveDeferredContinuity(pending.frameId, activePresentation);
+      }
+    }
+  }
+
+  function runDeferredInputFlush(pending: DeferredPostFrame): void {
+    const activeInput = pending.input;
+    const activePresentation = pending.presentation;
+    pending.input = undefined;
+    let flushed = false;
+    try {
+      if (
+        !disposed &&
+        deferredPostFrame === pending &&
+        activeInput !== undefined &&
+        input === activeInput &&
+        presentation === activePresentation &&
+        presentedView() &&
+        sample.frameId === pending.frameId
+      ) {
+        flushed = true;
+        activeInput.flush();
+      }
+    } finally {
+      endDeferredPostFrame(pending);
+      if (flushed && activePresentation) {
+        preserveDeferredContinuity(pending.frameId, activePresentation);
+      }
+    }
+  }
+
+  // Create the release closure outside renderFrame so V8's function context
+  // does not retain renderFrame's binding or input locals across setScene.
+  function deferPostFrame(
+    pending: DeferredPostFrame,
+    run: (pending: DeferredPostFrame) => void,
+    target: NonNullable<typeof presentation>,
+  ): void {
+    target.afterAccessibility(() => run(pending));
   }
   let reduce = false;
   let shapeRevision = 0;
@@ -975,6 +1069,7 @@ export function installEngine(
   function discardPresentation(): void {
     shown = false;
     presentedSnapshot = null;
+    clearDeferredPostFrame();
     lodFrame?.reset();
     pressed = undefined;
     shownShape = -1;
@@ -1118,6 +1213,9 @@ export function installEngine(
         if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
           const ready = online && (!hadInstall || isBackendOnline());
           if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
+            if (!ready) {
+              clearDeferredPostFrame();
+            }
             if (ready) {
               offlineAriaPending = false;
               if (controller && awaitingScene(controller)) {
@@ -1662,7 +1760,9 @@ export function installEngine(
       !camera.widthCss ||
       !camera.heightCss
     ) {
-      continuous = false;
+      if (!preparing || !isBackendOnline(renderer) || disposed) {
+        continuous = false;
+      }
       if (binding?.storage === 'pyramid' && binding === scene && shown) {
         pauseNavigation();
       }
@@ -1677,8 +1777,8 @@ export function installEngine(
     const prevPreparing = preparing;
     const prevCommitted = committedFrame;
     const prevPendingFrameFlush = pendingFrameFlush;
+    const startFrameId = sample.frameId;
     let frameCommitted = false;
-    let frameId = 0;
     committedFrame = false;
     const token = lifetime;
     const currentScene = scene;
@@ -1750,7 +1850,6 @@ export function installEngine(
             }
           });
           if (!frameReady()) {
-            continuous = false;
             return;
           }
         }
@@ -1785,7 +1884,6 @@ export function installEngine(
           candidate = prepareCut(preparedLod, now, !!targets);
         }
         if (!frameReady() || !frameViewIntact()) {
-          continuous = false;
           if (frameReady()) {
             invalidate();
           }
@@ -1817,7 +1915,6 @@ export function installEngine(
         }
         visible = binding.countVisible(frameCamera, chunks, frustum.marginCss);
         if (!frameReady()) {
-          continuous = false;
           return;
         }
         detail = binding.diagram ? 'full' : chooseDetail(directDetail, visible, pitch);
@@ -1847,7 +1944,6 @@ export function installEngine(
           ? input!.prepareHover(frameCamera, detail, recheckHover)
           : undefined;
       if (!frameReady() || !frameViewIntact()) {
-        continuous = false;
         if (frameReady()) {
           invalidate();
         }
@@ -1859,7 +1955,6 @@ export function installEngine(
         binding.storage === 'pyramid' ? preparedLod : undefined,
       );
       if (updates === false) {
-        continuous = false;
         if (stillCurrent()) {
           invalidate();
         }
@@ -1880,7 +1975,6 @@ export function installEngine(
           }
         });
         if (!frameReady() || !frameViewIntact()) {
-          continuous = false;
           if (frameReady()) {
             invalidate();
           }
@@ -1931,7 +2025,6 @@ export function installEngine(
           }
         }, true);
         if (!frameReady() || !frameViewIntact()) {
-          continuous = false;
           if (frameReady()) {
             invalidate();
           }
@@ -1955,7 +2048,6 @@ export function installEngine(
           }
         }, true);
         if (!canSubmit()) {
-          continuous = false;
           if (frameReady()) {
             invalidate();
           }
@@ -1969,7 +2061,6 @@ export function installEngine(
           rows = preparedLod!.append(candidate!, drawIds, canSubmit, edge, hint);
         }, true);
         if (rows === null || !frameReady() || !frameViewIntact()) {
-          continuous = false;
           if (frameReady()) {
             invalidate();
           }
@@ -2003,7 +2094,6 @@ export function installEngine(
       }
       if (!presentation!.isPrepared() || !frameViewIntact()) {
         presentation!.discard();
-        continuous = false;
         if (frameReady()) {
           invalidate();
         }
@@ -2034,7 +2124,6 @@ export function installEngine(
       // Font and canvas callbacks can invalidate this attempt, even if a
       // toggle restores the original value before measurement returns.
       if (!canSubmit() || dynamic?.cancelled) {
-        continuous = false;
         if (frameReady()) {
           invalidate();
         }
@@ -2064,7 +2153,6 @@ export function installEngine(
           presentation!.discard();
           invalidate();
         }
-        continuous = false;
         return;
       }
       const submittedB = blend?.submittedB ?? 0;
@@ -2115,8 +2203,11 @@ export function installEngine(
       sample.submittedInstances = renderer.submittedInstances;
       sample.requiredInstances = selection?.requiredInstances ?? null;
       sample.deferredExpansions = selection?.deferredExpansions ?? 0;
-      sample.frameTimeMs = continuous && sample.frameAtMs !== null ? now - sample.frameAtMs : null;
-      frameId = ++sample.frameId;
+      sample.frameTimeMs =
+        (continuous || deferredContinueFrameId === sample.frameId) && sample.frameAtMs !== null
+          ? now - sample.frameAtMs
+          : null;
+      const frameId = ++sample.frameId;
       clearDeferredPostFrame();
       deferredContinueFrameId = null;
       sample.frameAtMs = now;
@@ -2156,6 +2247,7 @@ export function installEngine(
       committedPresentation.commit();
       frameCommitted = true;
       committedFrame = true;
+      continuous = true;
       pendingFrameFlush = true;
       committedInput.commitHover();
       if (replacement) {
@@ -2262,27 +2354,14 @@ export function installEngine(
       try {
         if (notify && scene === binding && presentedView() && sample.frameId === frameId) {
           if (presentation === committedPresentation && committedPresentation.publishing) {
-            beginDeferredPostFrame(frameId);
-            committedPresentation.afterAccessibility(() => {
-              let notified = false;
-              try {
-                if (
-                  !disposed &&
-                  scene === binding &&
-                  presentation === committedPresentation &&
-                  presentedView() &&
-                  sample.frameId === frameId
-                ) {
-                  notified = true;
-                  notify(frameId);
-                }
-              } finally {
-                endDeferredPostFrame(frameId);
-                if (notified) {
-                  preserveDeferredContinuity(frameId, committedPresentation);
-                }
-              }
-            });
+            const pending = beginDeferredPostFrame(
+              frameId,
+              binding,
+              committedInput,
+              committedPresentation,
+              notify,
+            );
+            deferPostFrame(pending, runDeferredOnFrame, committedPresentation);
           } else {
             notify(frameId);
           }
@@ -2295,27 +2374,14 @@ export function installEngine(
         // A different installation has a separate input queue.
         if (input === committedInput && presentedView() && sample.frameId === frameId) {
           if (presentation === committedPresentation && committedPresentation.publishing) {
-            beginDeferredPostFrame(frameId);
-            committedPresentation.afterAccessibility(() => {
-              let flushed = false;
-              try {
-                if (
-                  !disposed &&
-                  input === committedInput &&
-                  presentation === committedPresentation &&
-                  presentedView() &&
-                  sample.frameId === frameId
-                ) {
-                  flushed = true;
-                  committedInput.flush();
-                }
-              } finally {
-                endDeferredPostFrame(frameId);
-                if (flushed) {
-                  preserveDeferredContinuity(frameId, committedPresentation);
-                }
-              }
-            });
+            const pending = beginDeferredPostFrame(
+              frameId,
+              binding,
+              committedInput,
+              committedPresentation,
+              notify,
+            );
+            deferPostFrame(pending, runDeferredInputFlush, committedPresentation);
           } else {
             committedInput.flush();
           }
@@ -2390,15 +2456,12 @@ export function installEngine(
       preparing = prevPreparing;
       committedFrame = prevCommitted;
       pendingFrameFlush = prevPendingFrameFlush;
-      if (frameCommitted) {
-        if (sample.frameId === frameId) {
-          continuous = frameStatus !== 'idle';
-          if (!continuous && !disposed && presentation?.draining) {
-            deferredContinueFrameId = frameId;
-          }
+      if (!prevPreparing) {
+        const wasContinuous = continuous && sample.frameId !== startFrameId;
+        continuous = wasContinuous && frameStatus !== 'idle';
+        if (wasContinuous && !continuous && !disposed && presentation?.draining) {
+          deferredContinueFrameId = sample.frameId;
         }
-      } else if (!prevCommitted) {
-        continuous = false;
       }
       const affected = frameHighlights;
       frameHighlights = undefined;
@@ -2988,6 +3051,10 @@ export function installEngine(
       world = next.world;
       lodFrame = undefined;
       if (changingPack) {
+        if (deferredPostFrame && deferredPostFrame.binding === previous) {
+          deferredPostFrame.binding = undefined;
+          deferredPostFrame.notify = undefined;
+        }
         worldPack = getWorldPackSnapshot(next.world);
         preservePress(previous!);
         if (presented.mode === 'isometric' || next.overview) {
@@ -4151,7 +4218,8 @@ export function installEngine(
           frameStatus === 'idle' &&
           !deferredSurfaceFrame &&
           !preparing &&
-          deferredPostFrameCount === 0,
+          deferredPostFrame === undefined &&
+          deferredContinueFrameId === null,
       });
     },
     dispose() {

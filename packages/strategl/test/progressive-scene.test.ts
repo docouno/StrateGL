@@ -18,7 +18,12 @@ import { drain } from '../src/layout/steps.js';
 import type { GraphDelivery } from '../src/progressive/produce.js';
 import type { GraphState } from '../src/progressive/source.js';
 import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
-import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
+import type {
+  RenderBackendState,
+  RenderChunk,
+  RenderFrame,
+  RenderOverlay,
+} from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
 import { WebGLRenderer } from '../src/render/webgl-renderer.js';
 import * as webgl from '../src/render/webgl2.js';
@@ -3271,7 +3276,8 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
   }
 
   // 6. Deferred onFrame preserves frameTimeMs continuity for dirtyInvalidate-only adaptive focus
-  //    refocus and controlled selection callbacks, and resets continuity once truly idle.
+  //    refocus and controlled selection callbacks, reports idle === false throughout drain while
+  //    deferred continuity is active, and resets continuity once truly idle.
   for (const mode of ['adaptive-refocus', 'controlled-select'] as const) {
     const attachSpy = vi
       .spyOn(a11y, 'attachRuntimeAccessibility')
@@ -3279,6 +3285,7 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
     const { host, tick } = makeHarness();
     let controlledSelection: readonly string[] = [];
     const frameTimes: Array<number | null> = [];
+    const selectionCallbackIdle: Array<{ beforeSync: boolean; afterSync: boolean }> = [];
     const engine = mount(host, {
       scene: makeSnapshot(),
       ...(mode === 'adaptive-refocus' ? { lod: { maxInstances: 500 } } : {}),
@@ -3287,8 +3294,13 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
             interaction: {
               selection: controlledSelection,
               onSelectionChange(event) {
+                const beforeSync = engine.getStats().idle;
                 controlledSelection = event.next;
                 engine.interaction.sync({ selection: event.next });
+                selectionCallbackIdle.push({
+                  beforeSync,
+                  afterSync: engine.getStats().idle,
+                });
               },
             },
           }
@@ -3326,6 +3338,9 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
         engine.interaction.setFocus('n1');
       } else {
         engine.interaction.select('n0');
+      }
+      if (mode === 'controlled-select') {
+        expect(selectionCallbackIdle).toEqual([{ beforeSync: false, afterSync: false }]);
       }
       tick();
       expect(frameTimes).toEqual([null, null, 16]);
@@ -3429,6 +3444,308 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       expect(engine.getStats().frameId).toBe(3);
       expect(requestFrame.mock.calls.length).toBe(rafAfterNested);
       expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 8. Reentrant renderFrame continuity: (a) a nested frame committed during a committed outer
+  //    frame preserves frameTimeMs continuity for both the nested frame and a follow-up frame
+  //    scheduled before the outer frame exits, and (b) an aborted nested frame does not clobber
+  //    continuity for the outer frame's follow-up frame.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, tick } = makeHarness();
+    const frameTimes: Array<{ frameId: number; frameTimeMs: number | null }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-frame-continuity',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push({ frameId, frameTimeMs: engine.getStats().frameTimeMs });
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        engine.panBy(1, 0);
+        tick(16);
+        // Schedule frame 4 after nested frame 3 has already exited its inner finally.
+        engine.panBy(1, 0);
+      });
+      // Outer frame 2 resumes from idle, then nested frame 3 runs inside committedPresentation.flush().
+      tick(16);
+      // Frame 4 scheduled before outer frame 2 exits must stay continuous from frame 3.
+      tick(16);
+      expect(engine.getStats().idle).toBe(true);
+      // Resuming from idle again must report null.
+      engine.panBy(1, 0);
+      tick(16);
+      expect(frameTimes).toEqual([
+        { frameId: 1, frameTimeMs: null },
+        { frameId: 3, frameTimeMs: 16 },
+        { frameId: 4, frameTimeMs: 16 },
+        { frameId: 5, frameTimeMs: null },
+      ]);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, draw, tick } = makeHarness();
+    let abortNextDraw = false;
+    const baseDraw = draw.getMockImplementation()!;
+    draw.mockImplementation((frame, blend) => {
+      if (abortNextDraw) {
+        abortNextDraw = false;
+        return false;
+      }
+      return baseDraw(frame, blend);
+    });
+    const frameTimes: Array<{ frameId: number; frameTimeMs: number | null }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-aborted-frame-continuity',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push({ frameId, frameTimeMs: engine.getStats().frameTimeMs });
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        abortNextDraw = true;
+        tick(16);
+        engine.panBy(1, 0);
+      });
+      tick(16);
+      tick(16);
+      expect(frameTimes).toEqual([
+        { frameId: 1, frameTimeMs: null },
+        { frameId: 2, frameTimeMs: null },
+        { frameId: 3, frameTimeMs: 32 },
+      ]);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 9. Deferred post-frame closures release scene bindings and reset idle across webglcontextlost
+  //    followed by offline setScene inside drain().
+  {
+    v8.setFlagsFromString('--expose_gc');
+    const runGc = vm.runInNewContext('gc') as () => void;
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    let nowMs = 0;
+    const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      requestAnimationFrame: requestFrame,
+      cancelAnimationFrame() {},
+      Document: MountA11yDoc,
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      Node: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const size = { width: 800, height: 600 };
+    vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+      resize(size.width, size.height);
+      return {
+        readSize: () => size,
+        readInputScale: () => null,
+        sizeIsCurrent: () => true,
+        writeBackingSize: (_, out) => Object.assign(out, size),
+      };
+    });
+    const base = renderer();
+    let backendState: RenderBackendState = 'ready';
+    let contextLost = false;
+    let notifyBackendState: ((state: RenderBackendState) => void) | undefined;
+    const batch = (
+      apply: () => void,
+      _onlyIfMutated?: boolean,
+      publish?: (online: boolean) => void,
+    ) => {
+      const before = base.pages.size;
+      apply();
+      publish?.(backendState === 'ready' && !contextLost);
+      return before - base.pages.size;
+    };
+    vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce((_canvas, opts) => {
+      notifyBackendState = opts?.onStateChange;
+      return {
+        ...base,
+        get state() {
+          return backendState;
+        },
+        get contextLost() {
+          return contextLost;
+        },
+        batchSceneChunks: batch,
+        commitSceneChunks: batch,
+        visitPages() {
+          throw new Error('Progressive graphs have no ground labels');
+        },
+        error: null,
+        gpuRenderer: null,
+        chunkUploads: 0,
+        previewChunkUploads: 0,
+        attributeUploadBytes: 0,
+        setTemplate() {},
+        setMaterialAtlas() {},
+        patchInstances() {},
+        resizeDrawingBuffer() {
+          return false;
+        },
+        hasBindings: () => false,
+        didEnterResolve: () => false,
+        interruptDraw() {},
+        dispose() {
+          backendState = 'disposed';
+        },
+        draw: () => true,
+        submittedInstances: 0,
+      };
+    });
+    const makeSnap = (nodes: readonly string[]) =>
+      packScene(
+        layoutGraph(
+          {
+            containers: [{ id: 'root', parentId: null }],
+            nodes: nodes.map((id) => ({ id, containerId: 'root' })),
+            landmarks: [],
+            edges: [],
+          },
+          { minFreeSlots: 1 },
+        ),
+      );
+    const tick = (deltaMs = 16) => {
+      nowMs += deltaMs;
+      requestFrame.mock.calls.at(-1)![0]();
+    };
+    let snap1Ref!: WeakRef<object>;
+    const snap2 = makeSnap(['a0', 'b0']);
+    let describeTickArmed = false;
+    let triggerOfflineReplace = false;
+    let restored = false;
+    const restoredDescribeIdle: boolean[] = [];
+    const onFrameIds: number[] = [];
+
+    const mountWithSnap1 = () => {
+      const snap1 = makeSnap(['a0', 'a1']);
+      snap1Ref = new WeakRef(snap1);
+      return mount(hostEl as unknown as HTMLElement, {
+        scene: snap1,
+        accessibility: {
+          describeTarget(target) {
+            if (restored) {
+              restoredDescribeIdle.push(engine.getStats().idle);
+            }
+            if (describeTickArmed) {
+              describeTickArmed = false;
+              tick(16);
+            }
+            if (triggerOfflineReplace) {
+              triggerOfflineReplace = false;
+              contextLost = true;
+              backendState = 'lost';
+              notifyBackendState?.('lost');
+              engine.setScene(snap2);
+            }
+            return target.id;
+          },
+        },
+        onFrame(frameId) {
+          onFrameIds.push(frameId);
+        },
+      });
+    };
+
+    const engine = mountWithSnap1();
+    try {
+      tick(16);
+      expect(onFrameIds).toEqual([1]);
+      engine.panBy(1, 0);
+      describeTickArmed = true;
+      triggerOfflineReplace = true;
+      engine.interaction.setFocus('a0');
+      expect(engine.getStats().state).toBe('lost');
+      expect(onFrameIds).toEqual([1]);
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        runGc();
+      }
+      expect(snap1Ref.deref()).toBeUndefined();
+
+      restored = true;
+      contextLost = false;
+      backendState = 'ready';
+      notifyBackendState?.('ready');
+      expect(restoredDescribeIdle.length).toBeGreaterThan(0);
+      expect(restoredDescribeIdle.every((idle) => idle === true)).toBe(true);
+      expect(onFrameIds).toEqual([1]);
     } finally {
       attachSpy.mockRestore();
       engine.dispose();

@@ -1114,7 +1114,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   function canBeSlottedIntoSurfaceRoot(holder: Node, surfaceRoot: ShadowRoot): boolean {
     let cur: Node = surfaceRoot;
     while (cur instanceof view.ShadowRoot) {
-      if (typeof cur.host.contains === 'function' && cur.host.contains(holder)) {
+      if (
+        cur.host !== holder &&
+        typeof cur.host.contains === 'function' &&
+        cur.host.contains(holder)
+      ) {
         return true;
       }
       cur = cur.host.getRootNode();
@@ -1166,57 +1170,71 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
 
   function classifySlottedInRoot(
     holder: Node,
-    root: ShadowRoot,
     surfaceRoot: ShadowRoot,
   ): 'own' | 'foreign' | 'unverified' {
-    let cur: Node | null = holder;
-    while (cur) {
-      const assigned: HTMLSlotElement | null =
-        cur instanceof view.Element ? cur.assignedSlot : null;
-      if (assigned) {
-        let slotRoot: Node = assigned.getRootNode();
-        while (slotRoot instanceof view.ShadowRoot) {
-          if (slotRoot === surfaceRoot) {
-            return isInSurfaceTree(assigned) ? 'own' : 'foreign';
-          }
-          slotRoot = slotRoot.host.getRootNode();
-        }
-        cur = assigned;
-        continue;
-      }
-      if (cur === root.host) {
+    const chain: ShadowRoot[] = [];
+    let nextRoot: Node = surfaceRoot;
+    while (nextRoot instanceof view.ShadowRoot) {
+      chain.push(nextRoot);
+      if (
+        nextRoot.host !== holder &&
+        typeof nextRoot.host.contains === 'function' &&
+        nextRoot.host.contains(holder)
+      ) {
         break;
       }
-      cur = cur.parentNode;
+      nextRoot = nextRoot.host.getRootNode();
     }
-    let checkedSlots = false;
-    let searchRoot: Node = surfaceRoot;
-    while (searchRoot instanceof view.ShadowRoot) {
-      if (typeof searchRoot.querySelectorAll === 'function') {
-        const slots = searchRoot.querySelectorAll('slot');
+    let cur: Node = holder;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const sr = chain[i]!;
+      if (sr.host === cur || typeof sr.host.contains !== 'function' || !sr.host.contains(cur)) {
+        return 'foreign';
+      }
+      let hostChild: Node | null = cur;
+      while (hostChild && hostChild.parentNode !== sr.host) {
+        hostChild = hostChild.parentNode;
+      }
+      if (!hostChild) {
+        return 'foreign';
+      }
+      let matchedSlot: HTMLSlotElement | null = null;
+      const directAssigned = hostChild instanceof view.Element ? hostChild.assignedSlot : null;
+      if (directAssigned && directAssigned.getRootNode() === sr) {
+        matchedSlot = directAssigned;
+      } else if (typeof sr.querySelectorAll === 'function') {
+        const slots = sr.querySelectorAll('slot');
         if (slots.length === 0) {
-          checkedSlots = true;
+          return 'foreign';
         }
-        for (let i = 0; i < slots.length; i++) {
-          const slot = slots[i] as HTMLSlotElement;
+        let checked = false;
+        for (let j = 0; j < slots.length; j++) {
+          const slot = slots[j] as HTMLSlotElement;
           if (typeof slot.assignedNodes !== 'function') {
             continue;
           }
-          checkedSlots = true;
-          const assigned = slot.assignedNodes({ flatten: true });
-          for (let j = 0; j < assigned.length; j++) {
-            if (nodeContainsOrEquals(assigned[j]!, holder)) {
-              return isInSurfaceTree(slot) ? 'own' : 'foreign';
+          checked = true;
+          const assigned = slot.assignedNodes();
+          for (let k = 0; k < assigned.length; k++) {
+            const node = assigned[k]!;
+            if (node === hostChild || nodeContainsOrEquals(node, cur)) {
+              matchedSlot = slot;
+              break;
             }
           }
+          if (matchedSlot) {
+            break;
+          }
         }
+        if (!matchedSlot) {
+          return checked ? 'foreign' : 'unverified';
+        }
+      } else {
+        return 'unverified';
       }
-      if (searchRoot === root) {
-        break;
-      }
-      searchRoot = searchRoot.host.getRootNode();
+      cur = matchedSlot;
     }
-    return checkedSlots ? 'foreign' : 'unverified';
+    return isInSurfaceTree(cur) ? 'own' : 'foreign';
   }
 
   function classifyShadowCapture(
@@ -1246,7 +1264,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     ) {
       return 'foreign';
     }
-    const live = classifySlottedInRoot(holder, root, surfaceRoot);
+    const live = classifySlottedInRoot(holder, surfaceRoot);
     if (live !== 'unverified') {
       return live;
     }

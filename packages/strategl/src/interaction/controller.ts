@@ -972,6 +972,7 @@ export function createInteractionControllerWithLifetime(
         if (wasDraining || pendingScene?.waiting || !isLive()) {
           if (!wasDraining) {
             skippedAccessibility = undefined;
+            onDrainEnd?.();
           }
           if (waitingFailed) {
             throw waitingError;
