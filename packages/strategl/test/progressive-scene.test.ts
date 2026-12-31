@@ -1,6 +1,7 @@
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { expect, it, vi } from 'vitest';
+import * as a11y from '../src/interaction/accessibility.js';
 import { pickScene } from '../src/interaction/pick.js';
 import {
   buildHighlights,
@@ -37,6 +38,7 @@ import { createViewportCamera, type ViewportCamera } from '../src/viewport/camer
 import { attachViewportNavigation } from '../src/viewport/navigation.js';
 import * as assemblies from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
+import { Element as A11yElement } from './accessibility-fixture.js';
 import { produceGraph } from './produce-graph.js';
 import { summaryGraph } from './summary-fixture.js';
 
@@ -83,6 +85,7 @@ vi.mock('../src/runtime/input.js', () => ({
     commitHover() {},
     discardHover() {},
     recordHover() {},
+    commitMove() {},
     commit() {},
     flush() {},
     dispose() {},
@@ -930,8 +933,8 @@ function renderer() {
   };
 }
 
-function graphSurface() {
-  const host = container();
+function graphSurface(customHost?: HTMLElement) {
+  const host = customHost ?? container();
   const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
   Object.assign(host.ownerDocument.defaultView!, {
     requestAnimationFrame: requestFrame,
@@ -2648,4 +2651,155 @@ it('releases detached closed shadow root and surface after standalone navigation
   // Retained disposed handle remains safe to call.
   expect(() => retainedHandle.refreshSize()).not.toThrow();
   expect(() => retainedHandle.dispose()).not.toThrow();
+});
+
+it('defers onFrame until accessibility finishes publishing after a reentrant swap and draw inside interaction.subscribe', async () => {
+  const realA11y = await vi.importActual<typeof a11y>('../src/interaction/accessibility.js');
+  const attachSpy = vi
+    .spyOn(a11y, 'attachRuntimeAccessibility')
+    .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+  interface MountA11yDoc extends EventTarget {
+    defaultView: EventTarget;
+    createElement(): MountA11yElement;
+  }
+  class MountA11yElement extends A11yElement {
+    constructor(doc: MountA11yDoc) {
+      super();
+      Object.defineProperty(this, 'ownerDocument', { value: doc, configurable: true });
+    }
+    prepend(child: A11yElement) {
+      this.children.unshift(child);
+    }
+    getContext() {
+      return { isContextLost: () => true };
+    }
+  }
+  const a11yDoc: MountA11yDoc = Object.assign(new EventTarget(), {
+    defaultView: Object.assign(new EventTarget(), {
+      Document: class {},
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      performance,
+      matchMedia: () => new EventTarget(),
+    }),
+    createElement: (): MountA11yElement => new MountA11yElement(a11yDoc),
+  });
+  const hostEl = new MountA11yElement(a11yDoc);
+  const { host, requestFrame } = graphSurface(hostEl as unknown as HTMLElement);
+  const snapshot = packScene(
+    layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({ id, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    ),
+  );
+  const readActivePosInSet = () => {
+    let activeId: string | null = null;
+    const findQueue: A11yElement[] = [hostEl];
+    while (findQueue.length > 0) {
+      const el = findQueue.shift()!;
+      const descendant = el.getAttribute('aria-activedescendant');
+      if (descendant) {
+        activeId = descendant;
+        break;
+      }
+      for (const child of el.children) {
+        findQueue.push(child);
+      }
+    }
+    if (!activeId) {
+      return null;
+    }
+    const queue: A11yElement[] = [hostEl];
+    while (queue.length > 0) {
+      const el = queue.shift()!;
+      if (el.id === activeId || el.getAttribute('id') === activeId) {
+        return el.getAttribute('aria-posinset');
+      }
+      for (const child of el.children) {
+        queue.push(child);
+      }
+    }
+    return null;
+  };
+  let swappedTx: ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
+  let inSubscriber = false;
+  const frameObservations: Array<{
+    frameId: number;
+    inSubscriber: boolean;
+    posInSet: string | null;
+    undoOk?: boolean;
+  }> = [];
+  const engine = mount(host, {
+    scene: snapshot,
+    placement: {
+      baseKey: 'reentrant-sub-onframe',
+      canMove: () => true,
+      canSwap: () => true,
+    },
+    onFrame(frameId) {
+      const posInSet = readActivePosInSet();
+      const entry: {
+        frameId: number;
+        inSubscriber: boolean;
+        posInSet: string | null;
+        undoOk?: boolean;
+      } = {
+        frameId,
+        inSubscriber,
+        posInSet,
+      };
+      if (frameId === 2 && swappedTx?.ok) {
+        const undo = engine.placement!.undo(swappedTx.transaction);
+        entry.undoOk = undo.ok;
+      }
+      frameObservations.push(entry);
+    },
+  });
+  const tick = () => requestFrame.mock.calls.at(-1)![0]();
+  try {
+    tick();
+    expect(engine.getStats().frameId).toBe(1);
+    engine.interaction.setFocus('n0');
+    expect(readActivePosInSet()).toBe('1');
+    let ran = false;
+    const unsub = engine.interaction.subscribe(() => {
+      if (ran) {
+        return;
+      }
+      ran = true;
+      unsub();
+      inSubscriber = true;
+      try {
+        swappedTx = engine.placement!.swap('n0', 'n1', 0);
+        expect(swappedTx).toMatchObject({ ok: true });
+        tick();
+      } finally {
+        inSubscriber = false;
+      }
+    });
+    engine.interaction.select('n0');
+    expect(frameObservations).toHaveLength(2);
+    expect(frameObservations[1]).toEqual({
+      frameId: 2,
+      inSubscriber: false,
+      posInSet: '2',
+      undoOk: true,
+    });
+    tick();
+    expect(readActivePosInSet()).toBe('1');
+  } finally {
+    attachSpy.mockRestore();
+    engine.dispose();
+  }
 });

@@ -146,11 +146,11 @@ export function attachRuntimeInput(
   let activeEventSample = -1;
   let sampleEventRef: WeakRef<PointerEvent> | undefined;
   let sampleEventId = -1;
-  let sampleEventTentative = false;
+  let sampleEventMode: 0 | 1 | 2 = 0;
   let sampleEventToken = -1;
   let tentativeBlocked = false;
 
-  function trackEvent(event: PointerEvent, sample: number, tentative = false): void {
+  function trackEvent(event: PointerEvent, sample: number, mode: 0 | 1 | 2 = 0): void {
     if (event.type !== 'pointerdown') {
       if (sampleEventRef?.deref() !== event) {
         if (tentativeBlocked && sampleEventId === hoverSample) {
@@ -161,21 +161,21 @@ export function attachRuntimeInput(
       }
       sampleEventRef = new WeakRef(event);
       sampleEventId = sample;
-      sampleEventTentative = tentative;
+      sampleEventMode = mode;
     }
   }
 
   function clearTrackedEvent(): void {
     sampleEventRef = undefined;
     sampleEventId = -1;
-    sampleEventTentative = false;
+    sampleEventMode = 0;
     sampleEventToken = -1;
     tentativeBlocked = false;
   }
 
   function confirmEvent(event: PointerEvent): void {
     if (sampleEventRef?.deref() === event) {
-      sampleEventTentative = false;
+      sampleEventMode = 0;
       if (sampleEventId === hoverSample && (tentativeBlocked || event.defaultPrevented)) {
         pointerKnown = false;
         clearTrackedEvent();
@@ -201,7 +201,7 @@ export function attachRuntimeInput(
   }
 
   function untrackTentative(event: PointerEvent): boolean {
-    if (sampleEventTentative && sampleEventRef?.deref() === event) {
+    if (sampleEventMode !== 0 && sampleEventRef?.deref() === event) {
       untrackEvent(event);
       return true;
     }
@@ -237,17 +237,19 @@ export function attachRuntimeInput(
     }
     if (sampleEventRef && sampleEventId === hoverSample) {
       const tracked = sampleEventRef.deref();
-      if (tracked && sampleEventTentative && navigation.isForeignEvent(tracked)) {
+      if (tracked && sampleEventMode !== 0 && navigation.isForeignEvent(tracked)) {
         clearTrackedEvent();
         return false;
       }
       if (tracked?.defaultPrevented) {
-        if (sampleEventTentative) {
-          tentativeBlocked = true;
-        } else {
+        if (sampleEventMode === 0) {
           pointerKnown = false;
+          return true;
         }
-        return true;
+        if (sampleEventMode === 1 || hover.revision - generation !== sampleEventToken) {
+          tentativeBlocked = true;
+          return true;
+        }
       }
     }
     return false;
@@ -1254,7 +1256,7 @@ export function attachRuntimeInput(
         proposalTarget = id;
         proposalPreserved = false;
       } else if (settle === 'always') {
-        if (!sampleEventTentative && syncActiveEvent() && !pointerKnown) {
+        if (sampleEventMode === 0 && syncActiveEvent() && !pointerKnown) {
           clearTrackedEvent();
         }
         settledHoverSample = hoverSample;

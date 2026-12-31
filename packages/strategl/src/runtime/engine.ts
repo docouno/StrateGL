@@ -2202,9 +2202,25 @@ export function installEngine(
           failure ??= { error };
         }
       }
+      const frameId = sample.frameId;
+      const notify = onFrame;
       try {
-        if (scene === binding && presentedView()) {
-          onFrame?.(sample.frameId);
+        if (notify && scene === binding && presentedView()) {
+          if (presentation === committedPresentation && committedPresentation.publishing) {
+            committedPresentation.afterAccessibility(() => {
+              if (
+                !disposed &&
+                scene === binding &&
+                presentation === committedPresentation &&
+                presentedView() &&
+                sample.frameId === frameId
+              ) {
+                notify(frameId);
+              }
+            });
+          } else {
+            notify(frameId);
+          }
         }
       } catch (error) {
         failure ??= { error };
