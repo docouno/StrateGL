@@ -9426,10 +9426,10 @@ it('interrupts active edits when capture release throws and rejects child DOM co
               for (let i = 0; i < 6; i++) {
                 sendD('pointermove', c0Pt.x, c0Pt.y, 2, 0);
                 dHighlights.prepareDirect([0], dockedCam, 0, () => 0);
-                dHighlights.append(0, 'plan', 'full', outIds, 0, true);
+                dHighlights.appendChunks([0], 'plan', 'full', outIds, 0);
                 sendD('pointermove', d0Pt.x, d0Pt.y, 2, 0);
                 dHighlights.prepareDirect([0], dockedCam, 0, () => 0);
-                dHighlights.append(0, 'plan', 'full', outIds, 0, true);
+                dHighlights.appendChunks([0], 'plan', 'full', outIds, 0);
               }
             } finally {
               Object.defineProperty(WeakSet.prototype, 'add', wsDesc);

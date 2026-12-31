@@ -118,7 +118,7 @@ export function dispose() {
 
 Use `mount(host, { scene: diagram })` or `mountAsync` with a [checked sheet](plan-diagrams.md). The default projection for this input is `plan`. `engine.setScene(diagram)` enters plan as part of installation. Returning to a map keeps plan until you change it. While a diagram is active, requesting isometric view throws.
 
-Pass a diagram directly without a second argument to `setScene`. Diagram inputs reject map options `placement`, `routing`, `lod`, `containerAccents` and `labels`. The commands `patchAttribute`, `setLabels` and `setEdgeHighlight` are unavailable on a sheet. The engine remembers map label visibility and debug preferences across scene changes. Diagram text follows its own [reading scale](plan-diagrams.md#reserve-space-for-reading). Debug overlays apply to specimen previews and stay off the sheet.
+Pass a diagram directly without a second argument to `setScene`. Diagram inputs reject map options `placement`, `routing`, `lod`, `containerAccents` and `labels`. The commands `patchAttribute`, `setLabels`, `setEdgeHighlight` and `setTargetHighlights` are unavailable on a sheet. The engine remembers map label visibility and debug preferences across scene changes. Diagram text follows its own [reading scale](plan-diagrams.md#reserve-space-for-reading). Debug overlays apply to specimen previews and stay off the sheet.
 
 Use `engine.setDiagramHighlight(connectionIds)` to [trace supplied connections](plan-diagrams.md#trace-a-path). Theme, monochrome, world pack and camera changes preserve the request. Context restoration uses the latest valid request. A new scene clears it. For edits, build a new diagram and [replace the sheet](plan-diagrams.md#replace-a-sheet). The installed data is a private copy.
 
@@ -139,6 +139,8 @@ On a ready map, inspect `engine.getStats().pyramid.detail` to decide what to do 
 - `failed` counts failed visible reads. `lastError` is either `null` or `{ operation, partId, error }`, with operation `'locate'` or `'part'` and a nullable part ID. Call `engine.pyramid.retry()` to repeat failed reads still needed by the current view. Leaving a region and returning also allows a fresh attempt. To retry a failed ID lookup, issue a new `reveal` command.
 
 Use `engine.setScene({ source, limits, cache }, { lod: { maxInstances: 32_000 } })` for each replacement. Every installation starts with a fresh request and new handles, even if the source and IDs match. It discards the previous map’s names and keeps the engine’s visibility setting. Read `engine.interaction` again and resubscribe. `engine.pyramid` is `null` outside a ready map. The old navigation handle cancels `reveal` and `loadEntityEdges` and ignores `retry` and `setEdgeHighlight`. An edge read reports its own outcome, independently of `pyramid.detail`. To retry it, repeat the edge command.
+
+The signal passed to `source.loadPart` for the root stays active after the read completes. The engine aborts it when the installation ends, even on an idle map. Child reads and lookups can be cancelled independently while the map stays open.
 
 To revoke access, stop serving the old publication, drop host-owned values and pending confirmations, then call `engine.setScene(null)`. This synchronously hides the canvas, releases cached data and removes input, selections, pending work and accessibility labels, even without browser focus. Revocation also detaches subscriptions queued during loading. Late responses and WebGL context restoration cannot bring back the withdrawn map.
 
@@ -340,11 +342,27 @@ On a local map, the request retains every docked contact crossed by the final li
 
 Container endpoints use their flat ground bounds (`z = 0`) for visibility checks in both projections, and empty leaf containers are revealed once their parent opens. A hidden or over-budget path reappears automatically once eligible. The line uses the palette accent at 3 CSS pixels and overlays occluding volumes. It leaves camera, focus, selection and picking unchanged. The engine retains only the current route's pages and reuses them on camera movement. Changing the ID may upload those pages. It leaves scene geometry and attributes intact. Context loss keeps the last successful statistics until the next successful draw. Check `state` before interpreting them.
 
+## Highlight target sets
+
+Use `engine.setTargetHighlights(ids)` to mark a host-owned set of target IDs in Pass 3 without changing `engine.interaction.selection`, triggering data requests, or pinning cache entries.
+
+```ts
+engine.setTargetHighlights(['requests', 'returns', 'bay-01']);
+console.log(engine.highlightedTargetIds); // ['requests', 'returns', 'bay-01']
+engine.setTargetHighlights([]);
+```
+
+`setTargetHighlights(ids)` accepts a dense array (`readonly string[]`) of nonempty strings, including IDs that are not currently resident or loaded. It copies, validates and deduplicates the IDs in input order, exposes the result as a frozen `readonly string[]` on `engine.highlightedTargetIds`, and throws `RangeError` on invalid input while leaving the previous set intact. Calling `setTargetHighlights` on a `PlanDiagram` throws `RangeError`; calling it with a nonempty array when no map scene, progressive graph or loading precomputed map is installed also throws `RangeError` (passing `[]` is allowed on a cleared engine).
+
+- **Exact objects and containers only:** target highlights draw Pass-3 contours for visible exact objects (`COARSE` or `FULL` detail) and visible primary containers. Promoted peaks inside `SUMMARY` regions are never highlighted so an unexpanded region does not misrepresent a whole target set as a single peak.
+- **Pass-3 order** runs from target highlights through diagnostic marks, hover, selection or focus contours, the highlighted edge and placement markers. In adaptive scenes the [instance budget](spatial-summaries.md#budget-and-recovery) admits whole targets individually after hover. On editable grids the contours follow [moves and undo](picking-and-focus.md#editable-snapshots) by ID.
+- **Lifecycle:** the target set survives camera motion, projection changes, themes, `setWorldPack`, `patchAttribute`, updating options or labels on the same `SceneSnapshot` via `setScene`, and WebGL context loss/restoration. Replacing or removing the scene (`setScene` with a different snapshot/pyramid/diagram or `null`, `setGraph`), `revokeGraph()` and `dispose()` clear it synchronously.
+
 ## Camera and interaction
 
 `engine.project(u, v, z, out)` uses the camera as commanded. A pan, projection change or an earlier listener can move it ahead of the displayed view, even inside `onFrame`. For an application layer tied to the image, read `engine.getPresentedCamera()` on each submission and when the layer changes. It returns a frozen `PresentedCamera` (`CameraView` with a read-only `frameId` for this engine), created lazily and reused for repeated reads of the same frame. Pass it to `createViewportCamera` to project world anchors or unproject a CSS point onto a chosen plane. Keep the engine and installation with any pending action. Frame numbers alone can repeat across mounts.
 
-The view is `null` before the first reliable frame, after scene replacement or removal, during a size mismatch, at zero size, with unsupported coverage or invalidated hit geometry, and after context loss, failure or disposal. After context restoration, wait for a successful submission. Pending camera and theme commands preserve the last reliable view. Use [`pickPresented`](picking-and-focus.md#read-a-mounted-frame) to check which object owns a point on that view.
+The view is `null` before the first reliable frame, after scene replacement or removal, during a size mismatch, at zero size, with unsupported coverage or invalidated hit geometry, and after context loss, failure or disposal. After context restoration, wait for a successful submission. Pending camera and theme commands preserve the last reliable view. Use [`pickPresented`, `getPresentedTarget`, `getPresentedContainers` and `queryPresentedObjects`](picking-and-focus.md#read-a-mounted-frame) to inspect the targets shown on that exact frame.
 
 After a temporary resize, the original frame can become valid again without an `onFrame` event. If the view becomes unavailable, hide the layer and recheck after the engine confirms the surface size. The [Workbench example](../apps/workbench/src/question/interaction.ts) requests a fresh resize observation and checks once more in a task after observer delivery.
 

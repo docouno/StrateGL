@@ -1,72 +1,65 @@
 import type { Page } from '@playwright/test';
-import {
-  compileWorldPack,
-  createViewportCamera,
-  Prisms,
-  type CompiledWorldPack,
-  type PresentedCamera,
-  type ScreenPoint,
-} from 'strategl';
-import { packScene, type PlacedScene } from 'strategl/layout';
+import { createViewportCamera, type PresentedCamera, type ScreenPoint } from 'strategl';
 import type { Question } from '../src/question/state.js';
-import { expect, openApp } from './app-fixture.js';
+import { expect, openApp, waitIdle } from './app-fixture.js';
 
-export const key = 'strategl.workbench.shared-corridors.question';
-export const query = 'scene=shared-corridors&mode=plan&motion=reduce&drawer=controls';
+export const key = 'strategl.workbench.overlay-regions.question';
+export const query =
+  'scene=overlay-regions&edition=v1&access=all&cache=default&mode=plan&motion=reduce&drawer=controls';
 export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 export const show = (page: Page) => page.getByRole('checkbox', { name: 'Show question' });
 export const lines = (page: Page) => page.getByRole('checkbox', { name: 'Show lines' });
 export const marker = (page: Page) => page.locator('.question-marker');
+export const badge = (page: Page, containerId: string) =>
+  page.locator(`.question-region-badge[data-container-id="${containerId}"]`);
+export const targetSetSelect = (page: Page) => page.getByLabel('Target set');
+export const matchSelect = (page: Page) => page.getByLabel('Match to focus');
 export const saved = (page: Page) =>
-  page.evaluate((key) => JSON.parse(localStorage.getItem(key)!) as Question, key);
+  page.evaluate((storageKey) => {
+    const raw = localStorage.getItem(storageKey);
+    return raw ? (JSON.parse(raw) as Question) : null;
+  }, key);
 export const links = (page: Page) =>
   page
     .locator('.question-lines line')
     .evaluateAll((elements) => elements.map((line) => line.getAttribute('data-target')).sort());
 
-interface NodeAnchor {
-  u: number;
-  v: number;
-  roofZ: number;
+export async function waitHostReady(page: Page) {
+  await expect(page.locator('.question-tools')).not.toContainText('Loading targets…');
 }
 
-let compiledPrisms: CompiledWorldPack | undefined;
-
-function prismsWorld(): CompiledWorldPack {
-  return (compiledPrisms ??= compileWorldPack(Prisms));
+export async function setTargetSet(
+  page: Page,
+  value: 'group:tag-urgent' | 'group:container-orders' | 'group:tag-review' | 'fixed',
+) {
+  await targetSetSelect(page).selectOption(value);
+  await waitHostReady(page);
+  await waitIdle(page);
 }
 
-function resolveAnchors(placed: PlacedScene): Map<string, NodeAnchor> {
-  const world = prismsWorld();
-  const snapshot = packScene(placed);
-  const map = new Map<string, NodeAnchor>();
-  for (const { origin, nodes } of snapshot.chunks) {
-    const originU = origin[0]!;
-    const originV = origin[1]!;
-    for (let row = 0; row < nodes.entityIndex.length; row++) {
-      const node = snapshot.nodes[nodes.entityIndex[row]!]!;
-      const spanU = nodes.spanU[row]!;
-      const spanV = nodes.spanV[row]!;
-      const baseZ = nodes.baseZ[row]!;
-      const heightEnvelope = nodes.heightEnvelope[row]!;
-      const { silhouette } = world.resolve({
-        source: { type: 'node', footprint: [spanU, spanV], heightEnvelope },
-        attributes: node.attributes,
-        view: { mode: 'isometric' },
-        detail: 'full',
-      });
-      const top =
-        silhouette.type === 'rectangle'
-          ? 0
-          : Math.max(...silhouette.boxes.map((box) => box.max[2]));
-      map.set(node.id, {
-        u: originU + (nodes.u[row]! + spanU / 2),
-        v: originV + (nodes.v[row]! + spanV / 2),
-        roofZ: baseZ + top,
-      });
-    }
-  }
-  return map;
+export async function openRegion(
+  page: Page,
+  containerId: 'orders' | 'finance' | 'warehouse' | 'archive',
+) {
+  const regionBtn = page.locator(`.question-tools button[data-container-id="${containerId}"]`);
+  await regionBtn.click();
+  await expect
+    .poll(() =>
+      page.evaluate((cid) => {
+        const engine = window.appTrace.engine!;
+        const view = engine.getPresentedCamera();
+        const stats = engine.getStats();
+        const target = view ? engine.getPresentedTarget(view.frameId, cid) : null;
+        return (
+          target?.kind === 'container' &&
+          target.state === 'open' &&
+          stats.idle &&
+          stats.detailTransition === null
+        );
+      }, containerId),
+    )
+    .toBe(true);
+  await waitIdle(page);
 }
 
 async function presentedGeometry(page: Page): Promise<{
@@ -74,7 +67,6 @@ async function presentedGeometry(page: Page): Promise<{
   rect: { left: number; top: number; width: number; height: number };
   innerWidth: number;
   innerHeight: number;
-  placed: PlacedScene;
 }> {
   return page.evaluate(() => {
     const engine = window.appTrace.engine!;
@@ -85,23 +77,8 @@ async function presentedGeometry(page: Page): Promise<{
       rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
-      placed: window.appTrace.scene!.nested!,
     };
   });
-}
-
-function projectClient(
-  view: PresentedCamera,
-  rect: { left: number; top: number; width: number; height: number },
-  anchor: NodeAnchor,
-): ScreenPoint {
-  const camera = createViewportCamera(view);
-  const z = view.mode === 'plan' ? 0 : anchor.roofZ;
-  const local = camera.project(anchor.u, anchor.v, z, { x: 0, y: 0 });
-  return {
-    x: rect.left + (local.x * rect.width) / view.widthCss,
-    y: rect.top + (local.y * rect.height) / view.heightCss,
-  };
 }
 
 export async function center(page: Page) {
@@ -110,31 +87,43 @@ export async function center(page: Page) {
 }
 
 export async function nodeCenter(page: Page, id: string): Promise<ScreenPoint> {
-  const { view, rect, placed } = await presentedGeometry(page);
-  const anchor = resolveAnchors(placed).get(id);
-  if (!anchor) {
-    throw new Error('Unknown scene node: ' + id);
+  const result = await page.evaluate((targetId) => {
+    const engine = window.appTrace.engine!;
+    const view = engine.getPresentedCamera();
+    if (!view) {
+      return null;
+    }
+    const target = engine.getPresentedTarget(view.frameId, targetId);
+    if (!target) {
+      return null;
+    }
+    const surface = document.querySelector<HTMLElement>('[role="application"]')!;
+    const rect = surface.getBoundingClientRect();
+    return {
+      view,
+      rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      anchor: target.anchor,
+    };
+  }, id);
+  if (!result) {
+    throw new Error('Target is not currently presented: ' + id);
   }
-  return projectClient(view, rect, anchor);
+  const cam = createViewportCamera(result.view);
+  const local = cam.project(result.anchor.u, result.anchor.v, result.anchor.z, { x: 0, y: 0 });
+  return {
+    x: result.rect.left + (local.x * result.rect.width) / result.view.widthCss,
+    y: result.rect.top + (local.y * result.rect.height) / result.view.heightCss,
+  };
 }
 
-export async function allNodesBox(
-  page: Page,
-  ids: readonly string[] = ['annex', 'block', 'court', 'depot', 'gate', 'hall', 'tower'],
-  pad = 24,
-) {
-  const { view, rect, innerWidth, innerHeight, placed } = await presentedGeometry(page);
-  const anchors = resolveAnchors(placed);
+export async function nodesBox(page: Page, ids: readonly string[], pad = 16) {
+  const { innerWidth, innerHeight } = await presentedGeometry(page);
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
   for (const id of ids) {
-    const anchor = anchors.get(id);
-    if (!anchor) {
-      throw new Error('Unknown scene node: ' + id);
-    }
-    const { x, y } = projectClient(view, rect, anchor);
+    const { x, y } = await nodeCenter(page, id);
     minX = Math.min(minX, x);
     minY = Math.min(minY, y);
     maxX = Math.max(maxX, x);
@@ -156,11 +145,24 @@ export async function drag(page: Page, from: ScreenPoint, to: ScreenPoint) {
   await page.mouse.up();
 }
 
-export async function enable(page: Page) {
-  await openApp(page, query);
+export async function enable(page: Page, customQuery = query) {
+  await openApp(page, customQuery);
   await expect(show(page)).not.toBeChecked();
   await show(page).check();
   await expect(marker(page)).toBeVisible();
+  await waitHostReady(page);
+  await waitIdle(page);
+}
+
+/** Open the overlay-regions map, enable the question, switch to Fixed selection, and open Orders so exact key nodes are visible. */
+export async function enableOrdersFixed(page: Page, customQuery = query) {
+  await enable(page, customQuery);
+  await openRegion(page, 'orders');
+  const controls = button(page, 'Controls');
+  if ((await controls.getAttribute('aria-expanded')) !== 'true') {
+    await controls.click();
+  }
+  await setTargetSet(page, 'fixed');
 }
 
 export async function expectContextLoss(page: Page) {

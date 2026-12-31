@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
-import type { ScreenPoint } from 'strategl';
-import { createEdgeRouter, layoutGraph } from 'strategl/layout';
+import type { SceneOptions, ScreenPoint } from 'strategl';
+import { createEdgeRouter, layoutGraph, type SceneSnapshot } from 'strategl/layout';
 import {
   expect,
   frame,
@@ -239,20 +239,15 @@ for (const dpr of [1, 2]) {
           const between = project(8.5, 19);
           const overlap = project(7.75, 9.5);
           // Keep the entire route in the sample with Controls open. Exclude the buttons.
-          const image = (mapOnly = false) =>
+          const image = () =>
             page.screenshot({
               clip: { x: 0, y: 0, width: 900, height: 720 },
-              ...(mapOnly && { style: '.question-layer, .question-message { visibility:hidden }' }),
             });
           const off = await image();
+          await expect(page.getByRole('checkbox', { name: 'Show question' })).toHaveCount(0);
           const active = await surface.getAttribute('aria-activedescendant');
           expect(active).toBeTruthy();
-          async function choose(
-            id: string,
-            label: string,
-            key?: 'Enter' | 'Space',
-            mapOnly = false,
-          ) {
+          async function choose(id: string, label: string, key?: 'Enter' | 'Space') {
             const control = button(id);
             if (key) {
               await control.focus();
@@ -280,7 +275,7 @@ for (const dpr of [1, 2]) {
             });
             expect(await surface.getAttribute('aria-activedescendant')).toBe(active);
             expect(page.url()).toBe(url);
-            return image(mapOnly);
+            return image();
           }
 
           const label = 'A · tower.west → hall.west · shown';
@@ -311,28 +306,6 @@ for (const dpr of [1, 2]) {
           const blocked = await choose('Blocked', 'Blocked · root → tower.west · blocked');
           expect(await pixelDiff(page, off, blocked)).toBe(0);
           expect(await pixelDiff(page, a, await choose('A', label))).toBe(0);
-          // Keep the selected node, route and frame. Only hide the application
-          // ink for the pixel comparison with the two traced branches above.
-          const before = await frame(page);
-          const show = page.getByRole('checkbox', { name: 'Show question' });
-          await show.check();
-          await page.getByRole('button', { name: '+ annex' }).click();
-          await page.getByRole('checkbox', { name: 'Show lines' }).check();
-          const line = page.locator('.question-lines line[data-target="annex"]');
-          await expect(line).toBeVisible();
-          expect(await frame(page)).toEqual(before);
-          expect(await pixelDiff(page, a, await image())).toBeGreaterThan(0);
-          expect(await pixelDiff(page, a, await image(true))).toBe(0);
-          expect(await pixelDiff(page, b, await choose('B', labelB, 'Enter', true))).toBe(0);
-          const withQuestion = await choose(
-            'Blocked',
-            'Blocked · root → tower.west · blocked',
-            'Space',
-            true,
-          );
-          expect(await pixelDiff(page, off, withQuestion)).toBe(0);
-          await expect(line).toBeVisible();
-          await show.uncheck();
           expect(
             await pixelDiff(page, off, await choose('Off', 'Choose an edge to trace its route.')),
           ).toBe(0);
@@ -360,3 +333,225 @@ for (const dpr of [1, 2]) {
     }
   });
 }
+
+function watchNextSnapshot(page: Page) {
+  return page.evaluateHandle(() => {
+    const engine = window.appTrace.engine!;
+    const original = Object.getOwnPropertyDescriptor(engine, 'setScene')!;
+    let ref: WeakRef<SceneSnapshot>;
+    Object.defineProperty(engine, 'setScene', {
+      value(snapshot: SceneSnapshot, options: SceneOptions) {
+        Object.defineProperty(engine, 'setScene', original);
+        ref = new WeakRef(snapshot);
+        engine.setScene(snapshot, options);
+      },
+    });
+    return () => ref.deref();
+  });
+}
+
+async function enterSharedCorridors(page: Page) {
+  await openApp(page, 'scene=prisms-100&mode=plan&motion=reduce&drawer=controls');
+  const installed = await watchNextSnapshot(page);
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  await waitIdle(page);
+  expect(await installed.evaluate((read) => !!read())).toBe(true);
+  return installed;
+}
+
+async function collectGarbage(page: Page) {
+  const client = await page.context().newCDPSession(page);
+  await client.send('HeapProfiler.collectGarbage');
+  await client.detach();
+}
+
+async function clearContextLoss(page: Page) {
+  await page.waitForFunction(() => window.appTrace.losses > 0);
+  expect(
+    await page.evaluate(() => {
+      const trace = window.appTrace;
+      const gl = [...trace.contexts][0]!;
+      gl.getError();
+      const failed = trace.errors.filter((code) => code !== gl.CONTEXT_LOST_WEBGL);
+      const losses = trace.losses;
+      trace.errors.length = trace.losses = 0;
+      return { losses, failed };
+    }),
+  ).toEqual({ losses: 1, failed: [] });
+}
+
+test('releases the incoming shared-corridors snapshot if disposal interrupts its installation', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=prisms-100&mode=plan&motion=reduce&drawer=controls');
+  const installed = await watchNextSnapshot(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const stop = engine.interaction.subscribe(() => {
+      if (engine.interaction.getTarget('hall')) {
+        stop();
+        engine.dispose();
+      }
+    });
+  });
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  await clearContextLoss(page);
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await page.evaluate(() => {
+    window.appTrace.scene = null;
+    window.appTrace.frames.length = 0;
+  });
+  await page.getByRole('button', { name: 'Controls', exact: true }).click();
+  await page.getByRole('button', { name: 'Controls', exact: true }).click();
+  await collectGarbage(page);
+  expect(await installed.evaluate((read) => !!read())).toBe(false);
+});
+
+test('releases the shared-corridors snapshot when a benchmark report outlives the visit', async ({
+  page,
+}) => {
+  const installed = await enterSharedCorridors(page);
+  const preset = page.getByLabel('Scene preset');
+  await page
+    .getByRole('button', { name: 'Run benchmark', exact: true })
+    .evaluate((run: HTMLButtonElement) => {
+      run.click();
+      document.hasFocus = () => false;
+    });
+  await expect(page.getByText(/Benchmark tab is not active/)).toBeVisible();
+  await page.evaluate(() => Reflect.deleteProperty(document, 'hasFocus'));
+  expect(await installed.evaluate((read) => !!read())).toBe(true);
+  for (const scene of ['prisms-100', 'spatial-summaries']) {
+    await preset.selectOption(scene);
+    await waitIdle(page);
+  }
+  await expect(page.getByRole('link', { name: 'Download report' })).toBeVisible();
+  await collectGarbage(page);
+  expect(await installed.evaluate((read) => !!read())).toBe(false);
+});
+
+test('releases the shared-corridors snapshot behind disabled controls after a terminal failure', async ({
+  page,
+}) => {
+  const installed = await enterSharedCorridors(page);
+  await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [context] = trace.contexts;
+    Object.defineProperty(context!, 'clear', {
+      value() {
+        throw new Error('Injected drawing failure');
+      },
+    });
+    trace.engine!.panBy(5, 0);
+  });
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await page.evaluate(() => {
+    window.appTrace.scene = null;
+    window.appTrace.frames.length = 0;
+  });
+  await page.getByRole('button', { name: 'Controls', exact: true }).click();
+  await page.getByRole('button', { name: 'Controls', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'A', exact: true })).toBeDisabled();
+  await collectGarbage(page);
+  expect(await installed.evaluate((read) => !!read())).toBe(false);
+});
+
+test('rejects stale shared-corridors geometryRevision even when IDs, fragments and routes still match', async ({
+  page,
+}) => {
+  const installed = await enterSharedCorridors(page);
+  const earlier = await installed.evaluateHandle((read) => structuredClone(read()!));
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('placement-modes');
+  await waitIdle(page);
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  const sameFragment = await earlier.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    const fragment = snapshot.fragments.at(-1)!;
+    const target = engine.interaction.getTarget(fragment.logicalContainerId);
+    const matches =
+      target?.kind === 'container' &&
+      target.storage === 'snapshot' &&
+      target.fragmentIds[0] === fragment.fragmentId &&
+      target.geometryRevision !== snapshot.geometryRevision;
+    engine.setScene(snapshot, { routing: true, lod: { maxInstances: 512 } });
+    return matches;
+  });
+  expect(sameFragment).toBe(true);
+  // The replacement frame itself must withdraw commands for the old revision.
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('button', { name: 'A', exact: true })).toHaveCount(0);
+});
+
+test('withdraws shared-corridors edge commands if a replacement kept the fragment but dropped routing', async ({
+  page,
+}) => {
+  const installed = await enterSharedCorridors(page);
+  await installed.evaluate((read) => window.appTrace.engine!.setScene(structuredClone(read()!)));
+  await waitIdle(page);
+  await page.getByRole('button', { name: 'B', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('button', { name: 'Run benchmark', exact: true })).toBeDisabled();
+  await page.getByLabel('Scene preset').selectOption('prisms-100');
+  await waitIdle(page);
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  await waitIdle(page);
+  await page.getByRole('button', { name: 'B', exact: true }).click();
+  await expect(page.getByText('B ·', { exact: false })).toContainText('shown');
+});
+
+test('withdraws shared-corridors commands when removed before its first frame or after focus revocation', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=routed-plan&mode=plan&motion=reduce&drawer=controls');
+  const removed = await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    return new Promise<boolean>((resolve) => {
+      const observer = new MutationObserver(() => {
+        const command = Array.from(document.querySelectorAll('button')).find(
+          (btn) => btn.textContent === 'A',
+        );
+        if (command) {
+          observer.disconnect();
+          const waiting = !engine.getPresentedCamera() && !!engine.interaction.getTarget('hall');
+          engine.setScene(null);
+          // A listener can still reach the old handler before React retires it.
+          command.click();
+          resolve(waiting);
+        }
+      });
+      observer.observe(document.querySelector('main')!, { childList: true, subtree: true });
+      const preset = document.querySelector<HTMLSelectElement>('.controls select')!;
+      preset.value = 'shared-corridors';
+      preset.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  });
+  expect(removed).toBe(true);
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('button', { name: 'A', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Run benchmark', exact: true })).toBeDisabled();
+
+  // Also verify focus-revocation path on a settled shared-corridors scene.
+  await openApp(page, 'scene=shared-corridors&mode=plan&motion=reduce&drawer=controls');
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    engine.interaction.setFocus('hall');
+    engine.setScene(null);
+  });
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('button', { name: 'A', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Run benchmark', exact: true })).toBeDisabled();
+});
+
+test('disables shared-corridors edge controls on terminal disposal', async ({ page }) => {
+  await openApp(page, 'scene=shared-corridors&mode=plan&motion=reduce&drawer=controls');
+  await expect(page.getByRole('checkbox', { name: 'Show question' })).toHaveCount(0);
+  await page.evaluate(() => window.appTrace.engine!.dispose());
+  await clearContextLoss(page);
+  await expect(page.getByRole('main')).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await expect(page.getByRole('button', { name: 'A', exact: true })).toBeDisabled();
+  await expect(page.getByLabel('Scene preset')).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Light', exact: true })).toBeDisabled();
+});

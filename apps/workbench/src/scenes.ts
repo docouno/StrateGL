@@ -18,7 +18,7 @@ import {
 } from 'strategl/layout';
 import { drakonPlan } from './drakon/review.js';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
-import { prepareAnchors, type Anchors } from './question/anchors.js';
+import { overlayRegionsScene } from './overlay-regions/host.js';
 import { regionNames, streetMap } from './label-presets.js';
 import { placementGraph } from './placement-graph.js';
 import { mermaidPlan } from './mermaid-plan.js';
@@ -69,7 +69,14 @@ function mixedGraph(): LayoutGraph {
 
 /** Leave placement, packing and the first camera fit to the engine for live graphs. */
 export function prepareSource(
-  { scene, placement, lod }: Pick<Settings, 'scene' | 'placement' | 'lod'>,
+  {
+    scene,
+    placement,
+    lod,
+    edition,
+    access,
+    cache,
+  }: Pick<Settings, 'scene' | 'placement' | 'lod' | 'edition' | 'access' | 'cache'>,
   revision: number,
   onMapAbort: () => void,
 ) {
@@ -84,6 +91,9 @@ export function prepareSource(
   }
   if (scene === 'precomputed') {
     return precomputedScene(onMapAbort);
+  }
+  if (scene === 'overlay-regions') {
+    return overlayRegionsScene(edition, access, cache, onMapAbort);
   }
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
     return {
@@ -334,7 +344,6 @@ export function preparePreset(
 ): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
-  anchors?: Anchors;
   options: SceneOptions;
   labels?: typeof regionNames;
   specimenSource: SpecimenSource;
@@ -347,7 +356,6 @@ export function preparePreset(
     ...preset,
     snapshot,
     specimenSource,
-    ...(scene === 'shared-corridors' && { anchors: prepareAnchors(snapshot, prisms) }),
   };
 }
 

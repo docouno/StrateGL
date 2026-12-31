@@ -1,16 +1,33 @@
 import type { PresentedCamera, ScreenPoint } from 'strategl';
+import type { ContainerCount } from '../overlay-regions/host.js';
 import type { PointerObserver } from '../pointers.js';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { ground, within } from './anchors.js';
+import { exactObjectAnchor, ground, objectsInBox, within } from './anchors.js';
 import { targetFocus } from './focus.js';
-import { presentation, samePose, type PresentedFrame } from './presentation.js';
+import {
+  presentation,
+  samePose,
+  type DrawOverlayState,
+  type PresentedFrame,
+} from './presentation.js';
 import type { Question } from './state.js';
 
 type Mode = 'box' | 'place';
 export interface Availability {
-  ready: boolean;
-  add: string | null;
-  mode: Mode | null;
+  readonly ready: boolean;
+  readonly add: string | null;
+  readonly mode: Mode | null;
+}
+
+export interface OverlayDisplay {
+  readonly question: Question;
+  readonly showLines: boolean;
+  readonly authorizedIds: readonly string[];
+  readonly focusedMatchId: string | null;
+  readonly containerCounts: ReadonlyMap<string, ContainerCount>;
+  readonly containerLabels: Readonly<Record<string, string>>;
+  readonly overviewMode: boolean;
+  readonly assetsOpen: boolean;
 }
 
 interface Gesture {
@@ -40,31 +57,25 @@ export function connectQuestion(
     read: () => Question;
     save: (before: Question, patch: Partial<Question>, confirm?: () => boolean) => boolean;
   },
-  revealMap: (point?: ScreenPoint) => void,
-  setAvailable: (state: Availability) => void,
-  notify: (message: string) => void,
+  callbacks: {
+    revealMap: (point?: ScreenPoint) => void;
+    setAvailable: (state: Availability) => void;
+    notify: (message: string) => void;
+    onFocusMatch: (id: string) => void;
+    onClearFocusedMatch: () => void;
+    onContainerOpened: (containerId: string) => void;
+  },
 ) {
   const { engine, surface } = session;
-  const { anchors } = visit;
   const abort = new AbortController();
   const options = { signal: abort.signal, capture: true };
   const announce = (text: string) => {
-    if (!abort.signal.aborted) {
-      notify(text);
+    if (!abort.signal.aborted && visit.ownsScene()) {
+      callbacks.notify(text);
     }
   };
-  const view = presentation(session, visit, layer);
-  let refreshing = false;
-  const focus = targetFocus(session, visit, view, revealMap, announce, () => {
-    if (!refreshing) {
-      refresh();
-    }
-  });
-  const { field, marker, box } = view;
-  // Draw what React has committed. Commands read the latest accepted edit,
-  // even if the previous buttons are still mounted.
-  let question: Question;
-  let lines = false;
+
+  let overlay: OverlayDisplay | undefined;
   let assets: HTMLElement | null = null;
   let available: Availability | undefined;
   let gesture: Gesture | null = null;
@@ -74,8 +85,35 @@ export function connectQuestion(
   let lastFrameId = engine.getStats().frameId;
   let lastFocused = engine.interaction.focusedId;
   let lastSelected = selectedId();
-
+  let refreshing = false;
   let candidate: { frame: PresentedFrame; id: string; point: ScreenPoint | null } | undefined;
+
+  const view = presentation(session, visit, layer, (containerId) => {
+    openRegion(containerId);
+  });
+  const focus = targetFocus(
+    session,
+    visit,
+    view,
+    callbacks.revealMap,
+    announce,
+    () => {
+      if (!refreshing) {
+        refresh();
+      }
+    },
+    (containerId) => {
+      if (!abort.signal.aborted && visit.ownsScene()) {
+        callbacks.onContainerOpened(containerId);
+      }
+    },
+    (id) => {
+      if (!abort.signal.aborted && visit.ownsScene()) {
+        callbacks.onFocusMatch(id);
+      }
+    },
+  );
+  const { field, marker, box } = view;
 
   function selectedId() {
     const ids = engine.interaction.selection;
@@ -88,7 +126,7 @@ export function connectQuestion(
       return null;
     }
     if (verify || candidate?.frame !== frame || candidate.id !== id) {
-      const point = anchors.exact(frame, id);
+      const point = exactObjectAnchor(frame, id);
       if (!point && view.read() !== frame) {
         return null;
       }
@@ -103,20 +141,32 @@ export function connectQuestion(
     const held = pointer;
     pointer = undefined;
     gesture = null;
-    field.hidden = box.hidden = true;
-    view.card.inert = false;
     if (held !== undefined && capture?.hasPointerCapture(held)) {
       capture.releasePointerCapture(held);
     }
   }
 
   function draw(frame: PresentedFrame) {
+    if (!overlay) {
+      return false;
+    }
     const id = focus.marker(frame.view);
-    const target = id ? anchors.exact(frame, id) : null;
+    const target = id ? exactObjectAnchor(frame, id) : null;
     if (id && !target && view.read() !== frame) {
       return false;
     }
-    return view.draw(frame, question, lines, gesture?.drag ?? null, target, assets);
+    const drawState: DrawOverlayState = {
+      question: overlay.question,
+      showLines: overlay.showLines,
+      authorizedIds: overlay.authorizedIds,
+      focusedMatchId: overlay.focusedMatchId,
+      containerCounts: overlay.containerCounts,
+      containerLabels: overlay.containerLabels,
+      overviewMode: overlay.overviewMode,
+    };
+    const armed = gesture !== null && !gesture.pending && gesture.kind !== 'drag';
+    const keepBox = armed && gesture!.kind === 'box' && !!gesture!.contact;
+    return view.draw(frame, drawState, gesture?.drag ?? null, target, assets, armed, keepBox);
   }
 
   function canEdit(kind: Gesture['kind']) {
@@ -148,7 +198,7 @@ export function connectQuestion(
   }
 
   function refresh() {
-    if (abort.signal.aborted || !question) {
+    if (abort.signal.aborted || !overlay) {
       return;
     }
     const wasRefreshing = refreshing;
@@ -189,7 +239,7 @@ export function connectQuestion(
         available.mode !== mode
       ) {
         available = { ready, add, mode };
-        setAvailable(available);
+        callbacks.setAvailable(available);
       }
     } finally {
       refreshing = wasRefreshing;
@@ -203,6 +253,33 @@ export function connectQuestion(
       announce('Cancelled.');
     }
     refresh();
+  }
+
+  function requestFocus(current: Question, start: () => void) {
+    focus.request(() => {
+      const hadGesture = gesture !== null || pointer !== undefined;
+      if (hadGesture) {
+        end();
+      }
+      const ready = !!view.read() && read() === current;
+      if (!ready || hadGesture) {
+        refresh();
+      }
+      return ready;
+    }, start);
+  }
+
+  function openRegion(containerId: string) {
+    const current = read();
+    if (
+      !current.enabled ||
+      overlay?.question !== current ||
+      !Object.hasOwn(overlay.containerLabels, containerId)
+    ) {
+      return;
+    }
+    const label = overlay.containerLabels[containerId]!;
+    requestFocus(current, () => focus.revealContainer(containerId, label));
   }
 
   function stable() {
@@ -248,7 +325,7 @@ export function connectQuestion(
       cancel();
       return;
     }
-    const drag = target === marker && !question.column;
+    const drag = target === marker && !overlay?.question.column;
     if (!drag && target !== field && target !== box) {
       return;
     }
@@ -406,7 +483,7 @@ export function connectQuestion(
       kind === 'box' ||
       (engine.pickPresented(frame.id, at.x, at.y) &&
         ((!offset.x && !offset.y) || engine.pickPresented(frame.id, anchor.x, anchor.y)));
-    const targets = kind === 'box' ? anchors.inBox(frame, start, at, area) : null;
+    const targets = kind === 'box' ? objectsInBox(frame, start, at, area) : null;
     if (!accepted || contactFrame(action) !== frame) {
       if (action === gesture) {
         cancel();
@@ -417,7 +494,10 @@ export function connectQuestion(
       if (targets) {
         if (!targets.length) {
           announce('No visible centers.');
-        } else if (save(before, { targets }, () => gesture === null)) {
+        } else if (
+          save(before, { source: { kind: 'fixed' }, fixedTargets: targets }, () => gesture === null)
+        ) {
+          callbacks.onClearFocusedMatch();
           announce(
             targets.length === 1 ? 'Linked one target.' : 'Linked ' + targets.length + ' targets.',
           );
@@ -517,7 +597,6 @@ export function connectQuestion(
       focus.presented();
     },
     interaction() {
-      focus.interaction();
       const current = engine.interaction.hoveredId;
       const hoverChanged = hover !== current;
       if (hoverChanged) {
@@ -541,10 +620,10 @@ export function connectQuestion(
     focusChanged: focus.focusChanged,
   });
   return {
-    display(next: Question, showLines: boolean, assetsOpen: boolean) {
-      question = next;
-      lines = showLines;
-      assets = assetsOpen ? view.panel : null;
+    refresh,
+    display(next: OverlayDisplay) {
+      overlay = next;
+      assets = next.assetsOpen ? view.panel : null;
       view.invalidateCardMetrics();
       if (assets && gesture && !gesture.contact && !gesture.pending) {
         return cancel();
@@ -570,11 +649,18 @@ export function connectQuestion(
       if (!before.enabled || read() !== before) {
         return;
       }
-      const { targets } = before;
+      const { fixedTargets, source } = before;
+      const nextTargets = fixedTargets.includes(id) ? fixedTargets : [...fixedTargets, id].sort();
+      const switched = source.kind !== 'fixed';
       if (
-        targets.includes(id) ||
-        save(before, { targets: [...targets, id].sort() }, () => selectedId() === id)
+        (!switched && nextTargets === fixedTargets) ||
+        save(
+          before,
+          { source: { kind: 'fixed' }, fixedTargets: nextTargets },
+          () => selectedId() === id,
+        )
       ) {
+        callbacks.onClearFocusedMatch();
         announce('Linked ' + id + '.');
       }
     },
@@ -590,14 +676,12 @@ export function connectQuestion(
         return;
       }
       gesture = { kind: next, pose: frame.view, bounds: surface.getBoundingClientRect() };
-      view.card.inert = true;
-      field.hidden = false;
       announce(
         next === 'box'
           ? 'Drag a box around node centers. Esc cancels.'
           : 'Choose a point on the map. Esc cancels.',
       );
-      revealMap();
+      callbacks.revealMap();
       refresh();
     },
     center() {
@@ -627,23 +711,26 @@ export function connectQuestion(
     },
     focus(id: string) {
       const current = read();
-      if (!current.enabled || !current.targets.includes(id)) {
+      // The store commits synchronously. React can still expose a button
+      // from the previous target set until the end of the current event.
+      if (
+        !current.enabled ||
+        overlay?.question !== current ||
+        !overlay.authorizedIds.includes(id)
+      ) {
         return;
       }
-      if (gesture || pointer !== undefined) {
-        end();
-      }
-      focus.request(id);
-      refresh();
+      requestFocus(current, () => focus.revealMatch(id));
     },
+    openRegion,
     dispose(this: void) {
       abort.abort();
       focus.cancel(false);
+      end();
       view.dispose();
       stop();
       observer.disconnect();
       window.clearTimeout(afterResize);
-      end();
     },
   };
 }

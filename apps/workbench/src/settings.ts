@@ -1,5 +1,6 @@
 import type { DebugFlags, ViewMode, WorldTheme } from 'strategl';
 import type { PlacementMode } from 'strategl/layout';
+import type { OverlayAccess, OverlayCache, OverlayEdition } from './overlay-regions/host.js';
 
 export const sceneLabels = {
   'prisms-100': 'Prisms 100',
@@ -18,6 +19,7 @@ export const sceneLabels = {
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
   precomputed: 'Precomputed map · Load regions',
+  'overlay-regions': 'Overlay regions · Reveal targets',
   'spatial-summaries': 'Spatial summaries',
   'lod-regions': 'LOD · Neighboring regions',
   'lod-uneven': 'LOD · Uneven branches',
@@ -26,16 +28,24 @@ export const sceneLabels = {
   'far-coords': 'Far coordinates · ±1e6',
 };
 export const placements = ['separated', 'continuous', 'docked'] as const;
+export const overlayEditions: readonly OverlayEdition[] = ['v1', 'v2'];
+export const overlayAccessLevels: readonly OverlayAccess[] = ['all', 'restricted'];
+export const overlayCaches: readonly OverlayCache[] = ['default', 'tight'];
 export type ScenePreset = keyof typeof sceneLabels;
 type PlanPreset = 'routed-plan' | 'mermaid-flowchart' | 'drakon';
+type PrecomputedPreset = 'precomputed' | 'overlay-regions';
 
 export function isPlan(scene: ScenePreset): scene is PlanPreset {
   return scene === 'routed-plan' || scene === 'mermaid-flowchart' || scene === 'drakon';
 }
 
+export function isPrecomputed(scene: ScenePreset): scene is PrecomputedPreset {
+  return scene === 'precomputed' || scene === 'overlay-regions';
+}
+
 export type PlacedPreset = Exclude<
   ScenePreset,
-  PlanPreset | 'precomputed' | `progressive-${string}`
+  PlanPreset | PrecomputedPreset | `progressive-${string}`
 >;
 const scenes = Object.keys(sceneLabels) as ScenePreset[];
 const debugKeys = ['footprint', 'ports', 'origin'] as const;
@@ -43,6 +53,9 @@ const debugKeys = ['footprint', 'ports', 'origin'] as const;
 export interface Settings {
   readonly scene: ScenePreset;
   readonly placement: PlacementMode;
+  readonly edition: OverlayEdition;
+  readonly access: OverlayAccess;
+  readonly cache: OverlayCache;
   readonly mode: ViewMode;
   readonly pack: 'prisms';
   readonly drawer: 'closed' | 'assets' | 'controls';
@@ -62,6 +75,9 @@ export interface Settings {
 export const defaultSettings: Settings = {
   scene: 'prisms-10k',
   placement: 'separated',
+  edition: 'v1',
+  access: 'all',
+  cache: 'default',
   mode: 'isometric',
   pack: 'prisms',
   drawer: 'closed',
@@ -115,6 +131,18 @@ export function parseSettings(search: string): Settings {
       scene === 'placement-modes'
         ? choice('placement', placements, defaultSettings.placement)
         : defaultSettings.placement,
+    edition:
+      scene === 'overlay-regions'
+        ? choice('edition', overlayEditions, defaultSettings.edition)
+        : defaultSettings.edition,
+    access:
+      scene === 'overlay-regions'
+        ? choice('access', overlayAccessLevels, defaultSettings.access)
+        : defaultSettings.access,
+    cache:
+      scene === 'overlay-regions'
+        ? choice('cache', overlayCaches, defaultSettings.cache)
+        : defaultSettings.cache,
     mode: isPlan(scene) ? 'plan' : choice('mode', ['isometric', 'plan'], defaultSettings.mode),
     pack: 'prisms',
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
@@ -153,6 +181,12 @@ export function serializeSettings(settings: Settings): string {
     if (
       (key === 'placement' && settings.scene !== 'placement-modes') ||
       ((key === 'edit' || key === 'lod') && settings.scene !== 'placement')
+    ) {
+      continue;
+    }
+    if (
+      (key === 'edition' || key === 'access' || key === 'cache') &&
+      settings.scene !== 'overlay-regions'
     ) {
       continue;
     }

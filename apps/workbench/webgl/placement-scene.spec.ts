@@ -187,6 +187,187 @@ for (const mode of ['plan', 'isometric'] as const) {
 }
 
 for (const adaptive of [false, true]) {
+  test(`moves presented targets and passive contours across chunks, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { adaptive });
+    const result = await page.evaluate(
+      (destination) => {
+        const { engine, step, area } = window.runtimeLab;
+        const editor = engine.placement!;
+        const rect = (u: number, v: number) => {
+          const { x, y } = engine.project(u, v, 0, { x: 0, y: 0 });
+          return { x: x - 13, y: y - 13, width: 26, height: 26 };
+        };
+        const pixels = (v: number) => {
+          const { x, y, width, height } = rect(1.5, v);
+          return area(x, y, width, height);
+        };
+        engine.setTargetHighlights(['n0', 'n1']);
+        engine.flyTo({ centerU: 3.5, centerV: 10.5, zoom: 18 }, 0);
+        const before = step().frameId;
+        const original = pixels(1.5);
+        const move = editor.move('n0', destination);
+        if (!move.ok) {
+          throw new Error(move.reason);
+        }
+        const stale = [
+          engine.getPresentedTarget(before, 'n0'),
+          engine.queryPresentedObjects(before, rect(1.5, 1.5)),
+          engine.getPresentedContainers(before),
+        ];
+        const current = step().frameId;
+        const target = engine.getPresentedTarget(current, 'n0');
+        const ids = (u: number, v: number) =>
+          engine.queryPresentedObjects(current, rect(u, v))?.map((row) => row.id);
+        const rows = [ids(1.5, 1.5), ids(1.5, 19.5), ids(3.5, 1.5)];
+        const old = pixels(1.5);
+        const moved = pixels(19.5);
+        engine.setTargetHighlights(['n1']);
+        step();
+        const pixelsAtOld = pixels(1.5);
+        const noGhost = old.every((byte, i) => byte === pixelsAtOld[i]);
+        const plain = pixels(19.5);
+        engine.interaction.select('n0');
+        engine.setTargetHighlights(['n0', 'n1']);
+        step();
+        engine.interaction.clearSelection();
+        step();
+        const restored = pixels(19.5);
+        // Resolve the neighbor's first isometric contour after its row was repacked.
+        engine.setViewMode('isometric');
+        engine.flyTo({ centerU: 3.5, centerV: 1.5, zoom: 48 }, 0);
+        step();
+        const neighbor = area(301, 145, 38, 84);
+        if (!editor.undo(move.transaction).ok) {
+          throw new Error('Expected undo');
+        }
+        step();
+        const unchanged = area(301, 145, 38, 84);
+        engine.setViewMode('plan');
+        engine.flyTo({ centerU: 3.5, centerV: 10.5, zoom: 18 }, 0);
+        const undone = step().frameId;
+        const afterUndo = pixels(1.5);
+        return {
+          stale,
+          rows,
+          noGhost,
+          moved: target?.bounds.minV,
+          changed: moved.some((byte, i) => byte !== plain[i]),
+          restored: moved.every((byte, i) => byte === restored[i]),
+          neighbor: neighbor.every((byte, i) => byte === unchanged[i]),
+          undone: engine.getPresentedTarget(undone, 'n0')?.bounds.minV,
+          original: original.every((byte, i) => byte === afterUndo[i]),
+        };
+      },
+      slot(1, 19),
+    );
+    expect(result).toEqual({
+      stale: [null, null, null],
+      rows: [[], ['n0'], ['n1']],
+      noGhost: true,
+      moved: 19,
+      changed: true,
+      restored: true,
+      neighbor: true,
+      undone: 1,
+      original: true,
+    });
+  });
+
+  test(`swaps presented targets and passive contours across chunks, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { adaptive, swap: true });
+    const result = await page.evaluate(
+      (destination) => {
+        const { engine, step, area } = window.runtimeLab;
+        const editor = engine.placement!;
+        const rect = (u: number, v: number) => {
+          const { x, y } = engine.project(u, v, 0, { x: 0, y: 0 });
+          return { x: x - 13, y: y - 13, width: 26, height: 26 };
+        };
+        const pixels = (v: number) => {
+          const { x, y, width, height } = rect(1.5, v);
+          return area(x, y, width, height);
+        };
+        engine.flyTo({ centerU: 3.5, centerV: 10.5, zoom: 18 }, 0);
+        step();
+        // Relocate n1 to another chunk first so n0 (1, 1) and n1 (1, 19) swap across chunks.
+        const seed = editor.move('n1', destination);
+        if (!seed.ok) {
+          throw new Error(seed.reason);
+        }
+        engine.setTargetHighlights(['n0', 'n1']);
+        const before = step().frameId;
+        const beforeTop = pixels(1.5);
+        const beforeBot = pixels(19.5);
+        const swap = editor.swap('n0', 'n1', editor.revision);
+        if (!swap.ok) {
+          throw new Error(swap.reason);
+        }
+        const stale = [
+          engine.getPresentedTarget(before, 'n0'),
+          engine.getPresentedTarget(before, 'n1'),
+          engine.queryPresentedObjects(before, rect(1.5, 1.5)),
+        ];
+        const current = step().frameId;
+        const afterN0 = engine.getPresentedTarget(current, 'n0')?.bounds.minV;
+        const afterN1 = engine.getPresentedTarget(current, 'n1')?.bounds.minV;
+        const ids = (v: number) =>
+          engine.queryPresentedObjects(current, rect(1.5, v))?.map((row) => row.id);
+        const rows = [ids(1.5), ids(19.5)];
+        const swappedTop = pixels(1.5);
+        const swappedBot = pixels(19.5);
+        // Clearing n0 must unhighlight only (1, 19) while keeping n1 highlighted at (1, 1).
+        engine.setTargetHighlights(['n1']);
+        step();
+        const onlyN1Top = pixels(1.5);
+        const onlyN1Bot = pixels(19.5);
+        // Clearing n1 must unhighlight only (1, 1) while keeping n0 highlighted at (1, 19).
+        engine.setTargetHighlights(['n0']);
+        step();
+        const onlyN0Top = pixels(1.5);
+        const onlyN0Bot = pixels(19.5);
+        engine.setTargetHighlights(['n0', 'n1']);
+        step();
+        if (!editor.undo(swap.transaction).ok) {
+          throw new Error('Expected undo');
+        }
+        const undone = step().frameId;
+        return {
+          stale,
+          afterN0,
+          afterN1,
+          rows,
+          n0Moved: swappedBot.some((b, i) => b !== onlyN1Bot[i]),
+          n1KeptOnTop: swappedTop.every((b, i) => b === onlyN1Top[i]),
+          n1Moved: swappedTop.some((b, i) => b !== onlyN0Top[i]),
+          n0KeptOnBot: swappedBot.every((b, i) => b === onlyN0Bot[i]),
+          undoneN0: engine.getPresentedTarget(undone, 'n0')?.bounds.minV,
+          undoneN1: engine.getPresentedTarget(undone, 'n1')?.bounds.minV,
+          restoredTop: beforeTop.every((b, i) => b === pixels(1.5)[i]),
+          restoredBot: beforeBot.every((b, i) => b === pixels(19.5)[i]),
+        };
+      },
+      slot(1, 19),
+    );
+    expect(result).toEqual({
+      stale: [null, null, null],
+      afterN0: 19,
+      afterN1: 1,
+      rows: [['n1'], ['n0']],
+      n0Moved: true,
+      n1KeptOnTop: true,
+      n1Moved: true,
+      n0KeptOnBot: true,
+      undoneN0: 1,
+      undoneN1: 19,
+      restoredTop: true,
+      restoredBot: true,
+    });
+  });
+
   test(`requires a visible source for pointing but allows offscreen commands, adaptive=${adaptive}`, async ({
     page,
   }) => {
