@@ -1728,7 +1728,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           shadowCaptures!.delete(ptr.pointerId);
         }
       }
-      if (deferEventRef?.deref() === ptr) {
+      if (idleEventRef?.deref() === ptr) {
+        pointer.trackEvent(ptr, idleSample, 0);
+      } else if (deferEventRef?.deref() === ptr) {
         pointer.trackEvent(ptr, deferSample, 0);
       } else {
         const armed = armedMoves?.get(ptr);

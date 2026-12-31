@@ -23683,8 +23683,8 @@ it('classifies non-captured slotted children and open-to-closed shadow captures 
       },
       createSurfaceKeys(() => true),
     );
-    const step = () => {
-      const hit = adapter.prepareHover(camera, 'full', false);
+    const step = (visibilityChanged = false) => {
+      const hit = adapter.prepareHover(camera, 'full', visibilityChanged);
       if (hit !== undefined) {
         presentation.prepare(undefined, hit);
         presentation.commit();
@@ -24299,8 +24299,8 @@ it('classifies non-captured slotted children and open-to-closed shadow captures 
       },
       createSurfaceKeys(() => true),
     );
-    const step = () => {
-      const hit = adapter.prepareHover(camera, 'full', false);
+    const step = (visibilityChanged = false) => {
+      const hit = adapter.prepareHover(camera, 'full', visibilityChanged);
       if (hit !== undefined) {
         presentation.prepare(undefined, hit);
         presentation.commit();
@@ -24832,5 +24832,364 @@ it('vetoes non-editable pointerdown when window-capture captureTap throws', () =
     expect(controller.selection).toEqual(['n0']);
   } finally {
     adapter.dispose();
+  }
+});
+
+it('unwinds placement on flush resync, armed pointerup hover, and choice press throws, and re-tracks closed-shadow idleEventRef', () => {
+  // 1. Stationary resync inside flush() unwinds gesture and abandons pointer when sample/propose throws.
+  {
+    const { host, press, editor, input, frame, events, abandon } = exchangeInput();
+    const p = press(210, 210)!;
+    p.move(260, 210, true);
+    host.visible = false;
+    p.move(330, 210, true);
+    expect(input.active).toBe(true);
+    events.length = 0;
+    abandon.mockClear();
+    host.visible = true;
+    host.onSample = () => {
+      throw new Error('flush resync sample');
+    };
+    expect(() => frame()).toThrow('flush resync sample');
+    host.onSample = undefined;
+    expect(input.active).toBe(false);
+    expect(abandon).toHaveBeenCalledWith(7);
+    expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
+    expect(events.at(-1)).toBeNull();
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    expect(editor.cancel()).toBe(true);
+  }
+
+  // 2. Armed-to-choice press() unwinds gesture and abandons pointer when sample/locate throws.
+  {
+    const { host, press, editor, input, events, abandon } = exchangeInput();
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    events.length = 0;
+    abandon.mockClear();
+    host.onSample = () => {
+      throw new Error('choice press sample');
+    };
+    expect(() => press(330, 210)).toThrow('choice press sample');
+    host.onSample = undefined;
+    expect(input.active).toBe(false);
+    expect(abandon).toHaveBeenCalledWith(7);
+    expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
+    expect(events.at(-1)).toBeNull();
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    expect(editor.cancel()).toBe(true);
+  }
+
+  // 3. Armed non-contact mouse pointerup -> settleCaptureHover -> placement.hover unwinds on throw,
+  //    and closed-shadow handleShadowPointer re-tracks idleEventRef after nested defer sibling event.
+  {
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [
+          { id: 'n0', containerId: 'root' },
+          { id: 'n1', containerId: 'root' },
+        ],
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 1 },
+    );
+    let throwResolve = false;
+    const scene = prepareScene(packScene(graph), world, 'armed-up-shadow-idle', {
+      placement: {
+        baseKey: 'armed-up-shadow-idle',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU: 2,
+      centerV: 2,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const rect = { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 } as DOMRect;
+    class PhaseTarget extends EventTarget {
+      private cap = new Map<string, Set<EventListenerOrEventListenerObject>>();
+      private bub = new Map<string, Set<EventListenerOrEventListenerObject>>();
+      override addEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ): void {
+        if (!listener) {
+          return;
+        }
+        const isCap = typeof options === 'boolean' ? options : !!options?.capture;
+        const map = isCap ? this.cap : this.bub;
+        let set = map.get(type);
+        if (!set) {
+          set = new Set();
+          map.set(type, set);
+        }
+        set.add(listener);
+        if (typeof options === 'object' && options?.signal) {
+          options.signal.addEventListener('abort', () => set.delete(listener), { once: true });
+        }
+      }
+      override removeEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ): void {
+        if (!listener) {
+          return;
+        }
+        const isCap = typeof options === 'boolean' ? options : !!options?.capture;
+        (isCap ? this.cap : this.bub).get(type)?.delete(listener);
+      }
+      dispatchPhase(ev: Event, capture: boolean): void {
+        for (const listener of [...((capture ? this.cap : this.bub).get(ev.type) ?? [])]) {
+          if (typeof listener === 'function') {
+            listener.call(this, ev);
+          } else {
+            listener.handleEvent(ev);
+          }
+        }
+      }
+    }
+    class MockEl extends PhaseTarget {
+      ownerDocument: unknown = null;
+      parentNode: PhaseTarget | null = null;
+      root: PhaseTarget | null = null;
+      isConnected = true;
+      tabIndex = 0;
+      style: Record<string, string> = {};
+      getBoundingClientRect = () => rect;
+      getRootNode = () => this.root ?? this.ownerDocument;
+      contains = (node: unknown) => node === this;
+      matches = (query: string) =>
+        query === ':focus' && (this.ownerDocument as MockDoc | null)?.activeElement === this;
+      focus = () => {
+        if (this.ownerDocument) {
+          (this.ownerDocument as MockDoc).activeElement = this;
+        }
+      };
+      setPointerCapture = () => {};
+      releasePointerCapture = () => {};
+      hasPointerCapture = () => false;
+    }
+    class MockClosedShadow extends PhaseTarget {
+      readonly mode = 'closed';
+      readonly host: MockEl;
+      activeElement: unknown = null;
+      hit: unknown = null;
+      constructor(host: MockEl) {
+        super();
+        this.host = host;
+      }
+      elementFromPoint = () => this.hit;
+      contains = (node: unknown) => node === this.hit;
+    }
+    class MockDoc extends PhaseTarget {
+      defaultView: unknown = null;
+      activeElement: unknown = null;
+      visibilityState = 'visible';
+      hit: unknown = null;
+      elementFromPoint = () => this.hit;
+      contains = () => true;
+    }
+    const win = Object.assign(new PhaseTarget(), {
+      Document: MockDoc,
+      DocumentFragment: class {},
+      ShadowRoot: MockClosedShadow,
+      HTMLElement: MockEl,
+      Element: MockEl,
+      Node: PhaseTarget,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      devicePixelRatio: 1,
+      getComputedStyle: () => ({
+        touchAction: 'none',
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '600px',
+        height: '600px',
+      }),
+    });
+    const doc = new MockDoc();
+    doc.defaultView = win;
+    const hostEl = new MockEl();
+    hostEl.ownerDocument = doc;
+    hostEl.parentNode = doc;
+    hostEl.root = doc;
+    const shadow = new MockClosedShadow(hostEl);
+    const surface = new MockEl();
+    surface.ownerDocument = doc;
+    surface.parentNode = shadow;
+    surface.root = shadow;
+    const sibling = new MockEl();
+    sibling.ownerDocument = doc;
+    sibling.parentNode = shadow;
+    sibling.root = shadow;
+    doc.hit = hostEl;
+    shadow.hit = surface;
+
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      {
+        interaction: undefined,
+        snapshot: scene.snapshot,
+        validatedTargets: scene.targets,
+        invalidate() {},
+      },
+      () => true,
+      () => true,
+      (id, settle, hidden) => adapter.recordHover(id, settle, hidden),
+    );
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => adapter.placement.active,
+      begin: (id) => adapter.placement.begin(id),
+      cancel: () => adapter.placement.cancel(),
+      publish(_b, draft, accepted) {
+        draft.commit();
+        adapter.commitMove(accepted);
+      },
+    });
+    runtime.install();
+    const adapter = attachRuntimeInput(
+      surface as unknown as HTMLElement,
+      camera,
+      {
+        controller,
+        placement: {
+          scene: () => scene,
+          regions: () => undefined,
+          directDetail: () => 'full',
+          previewsReady: () => true,
+          checkMove: runtime.checkMove,
+          preview: { revision: 0 },
+          checkSwap: runtime.checkSwap,
+          swap: runtime.swap,
+          move: runtime.move,
+          invalidate() {},
+        },
+        size: () => ({ width: 600, height: 600 }),
+        scale: () => ({ x: 1, y: 1 }),
+        zoomAt() {},
+        view: () => camera,
+        presentedView: () => camera,
+        frameId: () => 1,
+        shapeRevision: () => 1,
+        canResolve: () => true,
+        canPick: () => true,
+        previews: {
+          contains: () => false,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_s, x, y, needsHit) {
+          if (throwResolve) {
+            throw new Error('armed pointerup sample');
+          }
+          return pickScene(scene, camera, x, y, 'full', needsHit);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    const step = (visibilityChanged = false) => {
+      const hit = adapter.prepareHover(camera, 'full', visibilityChanged);
+      if (hit !== undefined) {
+        presentation.prepare(undefined, hit);
+        presentation.commit();
+      }
+      adapter.commitHover();
+    };
+    const b0 = controller.getTarget('n0')!.bounds;
+    const b1 = controller.getTarget('n1')!.bounds;
+    const p0 = camera.project((b0.minU + b0.maxU) / 2, (b0.minV + b0.maxV) / 2, 0, { x: 0, y: 0 });
+    const p1 = camera.project((b1.minU + b1.maxU) / 2, (b1.minV + b1.maxV) / 2, 0, { x: 0, y: 0 });
+    const makeEv = (
+      type: string,
+      x: number,
+      y: number,
+      target: PhaseTarget,
+      path: EventTarget[],
+    ) => {
+      const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+        pointerId: 9,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: 0,
+        clientX: x,
+        clientY: y,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        composedPath: () => path,
+        getCoalescedEvents: () => [],
+      });
+      Object.defineProperty(ev, 'target', { value: target, configurable: true });
+      return ev;
+    };
+    try {
+      // 3a. Non-contact mouse pointerup over swap target while armed unwinds when sample throws.
+      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+      throwResolve = true;
+      const upEv = makeEv('pointerup', p1.x, p1.y, hostEl, [hostEl, doc, win]);
+      win.dispatchPhase(upEv, true);
+      Object.defineProperty(upEv, 'target', { value: surface, configurable: true });
+      upEv.composedPath = () => [surface, shadow, hostEl, doc, win];
+      shadow.dispatchPhase(upEv, true);
+      expect(() => surface.dispatchPhase(upEv, false)).toThrow('armed pointerup sample');
+      expect(adapter.placement.active).toBe(false);
+      throwResolve = false;
+      expect(runtime.editor!.begin('n0')).toEqual({ ok: true });
+      expect(runtime.editor!.cancel()).toBe(true);
+
+      // 3b. Closed-shadow idleEventRef re-tracking preserves defaultPrevented hover veto after
+      //     a nested deferred sibling event clears sampleEventRef.
+      const initEv = makeEv('pointermove', p0.x, p0.y, hostEl, [hostEl, doc, win]);
+      win.dispatchPhase(initEv, true);
+      Object.defineProperty(initEv, 'target', { value: surface, configurable: true });
+      initEv.composedPath = () => [surface, shadow, hostEl, doc, win];
+      shadow.dispatchPhase(initEv, true);
+      surface.dispatchPhase(initEv, false);
+      expect(controller.hoveredId).toBe('n0');
+
+      const e1 = makeEv('pointermove', p0.x, p0.y, hostEl, [hostEl, doc, win]);
+      const onDoc = (ev: Event) => {
+        // Synchronously dispatch a sibling event classified 'defer' (elementFromPoint -> sibling).
+        shadow.hit = sibling;
+        const e2 = makeEv('pointermove', p0.x, p0.y, hostEl, [hostEl, doc, win]);
+        win.dispatchPhase(e2, true);
+        Object.defineProperty(e2, 'target', { value: sibling, configurable: true });
+        e2.composedPath = () => [sibling, shadow, hostEl, doc, win];
+        shadow.dispatchPhase(e2, true);
+        shadow.hit = surface;
+        ev.preventDefault();
+      };
+      doc.addEventListener('pointermove', onDoc, { capture: true });
+      win.dispatchPhase(e1, true);
+      doc.dispatchPhase(e1, true);
+      doc.removeEventListener('pointermove', onDoc, { capture: true });
+      Object.defineProperty(e1, 'target', { value: surface, configurable: true });
+      e1.composedPath = () => [surface, shadow, hostEl, doc, win];
+      shadow.dispatchPhase(e1, true);
+      controller.setHover(null);
+      step(true);
+      expect(controller.hoveredId).toBeNull();
+    } finally {
+      adapter.dispose();
+    }
   }
 });
