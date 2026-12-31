@@ -983,6 +983,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     );
   }
 
+  function checkRelease(s: Gesture, eventActive?: () => boolean): boolean {
+    try {
+      return releaseValid(s, eventActive) && current(s);
+    } catch (error) {
+      fail(s, error);
+    }
+  }
+
+  function isReleased(s: Gesture): boolean {
+    return s.phase === 'released';
+  }
+
   function accept(
     s: Gesture,
     fresh?: SurfaceSample | null,
@@ -993,7 +1005,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (s.phase !== 'released' || !target) {
       return;
     }
-    if (!releaseValid(s, eventActive)) {
+    if (!checkRelease(s, eventActive)) {
       finish(s, 'cancelled');
       return;
     }
@@ -1031,7 +1043,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             return false;
           }
           if (!postPolicy) {
-            return host.previewsReady() && stillShown() && releaseValid(s, eventActive);
+            return host.previewsReady() && releaseValid(s, eventActive) && stillShown();
           }
           const visible = intent.swap
             ? sameDestination(intent, locate(s, sample(s, s.x!, s.y!, liveRect), stillShown))
@@ -1047,7 +1059,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 s.pressPoint,
                 liveRect,
               ) && targetVisible(s, target, stillShown, false, liveRect);
-          return visible && host.previewsReady() && stillShown() && releaseValid(s, eventActive);
+          return visible && host.previewsReady() && releaseValid(s, eventActive) && stillShown();
         },
         accepted: () => detach(),
       };
@@ -1133,8 +1145,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     initial?: Destination,
     eventActive?: () => boolean,
   ): void {
-    if (!releaseValid(s, eventActive)) {
+    if (!checkRelease(s, eventActive)) {
       finish(s, 'cancelled');
+      return;
+    }
+    if (isReleased(s)) {
       return;
     }
     if (s.releaseFailed) {
@@ -1166,8 +1181,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (!sampled || !currentStep(s, sampled.step)) {
       return;
     }
-    if (!releaseValid(s, eventActive)) {
+    if (!checkRelease(s, eventActive)) {
       finish(s, 'cancelled');
+      return;
+    }
+    if (!currentStep(s, sampled.step) || isReleased(s)) {
       return;
     }
     if (s.intent!.reason) {
@@ -1236,8 +1254,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             return;
           }
         }
-        if (eventActive && !eventActive()) {
+        const validBeforeAuth = releasing
+          ? releaseValid(s, eventActive)
+          : !eventActive || eventActive();
+        if (!validBeforeAuth || !current(s)) {
           finish(s, 'cancelled');
+          return;
+        }
+        if (!stillStep()) {
           return;
         }
         const previousAuthorizing = authorizing;
@@ -1253,10 +1277,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             pendingRelease = undefined;
           }
         }
-        if (eventActive && !eventActive()) {
-          if (current(s)) {
-            finish(s, 'cancelled');
-          }
+        const validAfterAuth = releasing
+          ? releaseValid(s, eventActive)
+          : !eventActive || eventActive();
+        if (!validAfterAuth || !current(s)) {
+          finish(s, 'cancelled');
           return;
         }
         if (blocked) {
@@ -1298,8 +1323,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         if (!stillStep()) {
           return;
         }
-        if (eventActive && !eventActive()) {
+        const valid = releasing ? releaseValid(s, eventActive) : !eventActive || eventActive();
+        if (!valid || !current(s)) {
           finish(s, 'cancelled');
+          return;
+        }
+        if (!stillStep()) {
           return;
         }
         if (
@@ -1348,6 +1377,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return { over, notified: false, step };
         }
         proposed = propose(s, x, y, next, over, stillStep, eventActive);
+        if (!stillStep()) {
+          return;
+        }
+        if (releasing && (!releaseValid(s, eventActive) || !current(s))) {
+          finish(s, 'cancelled');
+          return;
+        }
         if (!stillStep()) {
           return;
         }
@@ -1810,8 +1846,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 return remembered;
               }
             }
-            if (!releaseValid(s, eventActive)) {
+            if (!checkRelease(s, eventActive)) {
               finish(s, 'cancelled');
+              return remembered;
+            }
+            if (isReleased(s) || pendingRelease?.gesture === s) {
               return remembered;
             }
             pendingRelease = {
@@ -2269,9 +2308,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       if (
         !current(s) ||
-        (s.phase === 'released' &&
-          resolving !== s &&
-          (!releaseValid(s, s.releaseEventActive) || !current(s)))
+        (s.phase === 'released' && resolving !== s && !checkRelease(s, s.releaseEventActive))
       ) {
         finish(s, 'cancelled');
       } else if (s.revoked && resolving !== s) {

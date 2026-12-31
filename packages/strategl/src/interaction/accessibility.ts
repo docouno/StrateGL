@@ -1205,7 +1205,7 @@ function createAccessibility(
       if (node.mode === 'closed' && path[0] === node.host) {
         const ancestors: EventTarget[] = [];
         let current: Node | null = surface;
-        while (current) {
+        while (current && current !== node.host) {
           ancestors.push(current);
           if (current instanceof view.Element && current.assignedSlot) {
             current = current.assignedSlot;
@@ -1213,11 +1213,8 @@ function createAccessibility(
             current = current instanceof view.ShadowRoot ? current.host : current.parentNode;
           }
         }
-        return (
-          !pathHasControl(ancestors, view) &&
-          !pathHasControl(path, view) &&
-          (keys?.accepts(event) ?? true)
-        );
+        ancestors.push(...path);
+        return !pathHasControl(ancestors, view) && (keys?.accepts(event) ?? true);
       }
       node = node.host.getRootNode();
     }

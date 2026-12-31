@@ -24381,6 +24381,10 @@ it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, d
     'drag-release-sample-prevented',
     'deferred-choice-scale-invalidated',
     'deferred-choice-late-scale-flush',
+    'choice-release-sample-scale-invalidated',
+    'choice-release-within-radius-invalidates',
+    'choice-release-accept-within-radius-invalidates',
+    'choice-release-within-radius-throws',
   ] as const) {
     const { host, press, captureRelease, editor, input, frame, events, renderer, camera } =
       exchangeInput();
@@ -24395,9 +24399,17 @@ it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, d
 
     if (
       mode === 'deferred-choice-scale-invalidated' ||
-      mode === 'deferred-choice-late-scale-flush'
+      mode === 'deferred-choice-late-scale-flush' ||
+      mode === 'choice-release-sample-scale-invalidated' ||
+      mode === 'choice-release-within-radius-invalidates' ||
+      mode === 'choice-release-accept-within-radius-invalidates' ||
+      mode === 'choice-release-within-radius-throws'
     ) {
-      if (mode === 'deferred-choice-late-scale-flush') {
+      const choiceRadius = { dx: 3, dy: 0, width: 600, height: 600, scaleX: 1, scaleY: 1 };
+      if (
+        mode === 'deferred-choice-late-scale-flush' ||
+        mode === 'choice-release-sample-scale-invalidated'
+      ) {
         frame(0);
       }
       expect(editor.begin('n0')).toEqual({ ok: true });
@@ -24405,24 +24417,88 @@ it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, d
       expect(input.active).toBe(true);
       let scaled = false;
       host.withinRadius = () => !scaled;
-      c.release(333, 330, false, captureRelease(c, 333, 330), 'remember', false, undefined, {
-        dx: 3,
-        dy: 0,
-        width: 600,
-        height: 600,
-        scaleX: 1,
-        scaleY: 1,
-      });
-      expect(input.active).toBe(true);
-      events.length = 0;
-      if (mode === 'deferred-choice-scale-invalidated') {
-        scaled = true;
-        expect(frame()).toBe(0);
-      } else {
+      if (mode === 'choice-release-sample-scale-invalidated') {
         input.prepare(renderer, camera, undefined, Infinity, 'full');
         input.commit();
-        scaled = true;
-        input.flush();
+        events.length = 0;
+        host.onSample = () => {
+          scaled = true;
+        };
+        c.release(
+          333,
+          330,
+          false,
+          captureRelease(c, 333, 330),
+          'remember',
+          false,
+          undefined,
+          choiceRadius,
+        );
+      } else if (mode === 'choice-release-within-radius-throws') {
+        events.length = 0;
+        host.withinRadius = () => {
+          throw new Error('scale read failed');
+        };
+        expect(() =>
+          c.release(
+            333,
+            330,
+            false,
+            captureRelease(c, 333, 330),
+            'remember',
+            false,
+            undefined,
+            choiceRadius,
+          ),
+        ).toThrow('scale read failed');
+        expect(editor.revision).toBe(0);
+        expect(input.active).toBe(false);
+        expect(editor.begin('n0')).toEqual({ ok: true });
+        expect(editor.cancel()).toBe(true);
+        continue;
+      } else {
+        c.release(
+          333,
+          330,
+          false,
+          captureRelease(c, 333, 330),
+          'remember',
+          false,
+          undefined,
+          choiceRadius,
+        );
+        expect(input.active).toBe(true);
+        events.length = 0;
+        if (mode === 'deferred-choice-scale-invalidated') {
+          scaled = true;
+          expect(frame()).toBe(0);
+        } else {
+          input.prepare(renderer, camera, undefined, Infinity, 'full');
+          input.commit();
+          if (mode === 'choice-release-within-radius-invalidates') {
+            host.withinRadius = () => {
+              host.shapeRevision++;
+              return true;
+            };
+          } else if (mode === 'choice-release-accept-within-radius-invalidates') {
+            let calls = 0;
+            host.withinRadius = () => {
+              if (++calls === 2) {
+                host.shapeRevision++;
+              }
+              return true;
+            };
+          } else {
+            scaled = true;
+          }
+          input.flush();
+          if (
+            mode === 'choice-release-within-radius-invalidates' ||
+            mode === 'choice-release-accept-within-radius-invalidates'
+          ) {
+            expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
+          }
+        }
       }
       expect(editor.revision).toBe(0);
       expect(input.active).toBe(false);
