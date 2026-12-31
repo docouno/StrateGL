@@ -947,6 +947,81 @@ test('tracks passive target highlights across a cross-chunk swap and undo', () =
   expect(restoredN0).toHaveLength(1);
   expect(restoredN0[0]![0]).toBe(snapshot.chunks[chunk0]!.origin[0]);
   expect(restoredN0[0]![1]).toBe(snapshot.chunks[chunk0]!.origin[1]);
+
+  // Passive target highlights and cross-chunk moves must preserve the reserve Set
+  // so subsequent cross-chunk hover transitions allocate zero Sets.
+  const n0Hover = (() => {
+    controller.setHover('n0');
+    return controller.getHighlights()[0]!;
+  })();
+  const n1Hover = (() => {
+    controller.setHover('n1');
+    return controller.getHighlights()[0]!;
+  })();
+  const rootHover = (() => {
+    controller.setHover('root');
+    return controller.getHighlights()[0]!;
+  })();
+  controller.setHover(null);
+  rec.highlights.sync(controller.getHighlights());
+
+  const OriginalSet = globalThis.Set;
+  let sets = 0;
+  class CountingSet<T> extends OriginalSet<T> {
+    constructor(values?: readonly T[] | Iterable<T> | null) {
+      super(values);
+      sets++;
+    }
+  }
+  const measureSets = (fn: () => void) => {
+    sets = 0;
+    globalThis.Set = CountingSet;
+    try {
+      fn();
+    } finally {
+      globalThis.Set = OriginalSet;
+    }
+    return sets;
+  };
+
+  // Scenario 1: passive target in chunk0, then hover moves into empty chunk1.
+  rec.highlights.syncTargetHighlights(['n0']);
+  expect(
+    measureSets(() => {
+      rec.highlights.apply([n1Hover]);
+      rec.highlights.apply(['n1']);
+    }),
+  ).toBe(0);
+
+  // Scenario 2: promote a currently hovered node to a passive target, then hover another chunk.
+  rec.highlights.syncTargetHighlights([]);
+  rec.highlights.apply([n0Hover]);
+  rec.highlights.syncTargetHighlights(['n0']);
+  expect(
+    measureSets(() => {
+      rec.highlights.apply(['n0', n1Hover]);
+      rec.highlights.apply(['n1']);
+    }),
+  ).toBe(0);
+
+  // Scenario 3: cross-chunk moveTarget when another passive target keeps the source chunk occupied,
+  // then hover enters an unoccupied bucket (FIELD via 'root').
+  const sameChunkPeer = snapshot.nodes.find((node) => {
+    if (node.id === 'n0' || node.id === 'n1') {
+      return false;
+    }
+    return targets.entityChunks[targets.slots.get(node.id)! - targets.containerCount] === chunk0;
+  })!.id;
+  rec.highlights.syncTargetHighlights(['n0', sameChunkPeer]);
+  const splitSwap = accept(placement.swap('n0', 'n1', placement.revision));
+  expect(
+    measureSets(() => {
+      rec.highlights.apply([rootHover]);
+      rec.highlights.apply(['root']);
+    }),
+  ).toBe(0);
+  accept(placement.undo(splitSwap));
+
   rec.highlights.dispose();
   expect(rec.chunks.size).toBe(0);
 });

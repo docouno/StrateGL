@@ -1336,7 +1336,7 @@ export function createHighlights(
     revision++;
     const prior = priorEntries;
     priorEntries = undefined;
-    const restored = preRestored ?? [];
+    let restored = preRestored;
     // Drop removed targets first so emptied hover Sets are immediately reusable
     // by additions in the same batch before a geometry getter can mutate selection.
     if (!isHighlightMap(changes)) {
@@ -1348,14 +1348,14 @@ export function createHighlights(
           drop(change);
           if (!lod && !editable) {
             if (targetIds.has(change)) {
-              restored.push(change);
+              (restored ??= []).push(change);
             }
             const group = docked?.get(change);
             if (group) {
               for (let i = 0; i < group.length; i++) {
                 const member = group[i]!;
                 if (member !== change && targetIds.has(member)) {
-                  restored.push(member);
+                  (restored ??= []).push(member);
                 }
               }
             }
@@ -1405,7 +1405,7 @@ export function createHighlights(
           build(entry, target);
         }
       }
-      if (index && restored.length) {
+      if (index && restored?.length) {
         const toRestore: { id: string; entry: Entry; target: InteractionTarget }[] = [];
         for (let i = 0; i < restored.length; i++) {
           if (disposed) {
@@ -1455,15 +1455,23 @@ export function createHighlights(
     const prevIds = targetIds;
     const nextIds: ReadonlySet<string> = ids.length ? new Set<string>(ids) : EMPTY_TARGET_IDS;
     if (byChunk) {
-      for (const id of nextIds) {
-        if (!prevIds.has(id) && !targets?.has(id)) {
-          changeChunk(id, undefined, targetChunk(id));
-        }
-      }
       for (const id of prevIds) {
         if (!nextIds.has(id) && !targets?.has(id)) {
           changeChunk(id, targetChunk(id), undefined);
         }
+      }
+      let hasPersistentTarget = false;
+      for (const id of nextIds) {
+        const chunk = targetChunk(id);
+        if (chunk !== undefined) {
+          hasPersistentTarget = true;
+          if (!prevIds.has(id) && !targets?.has(id)) {
+            changeChunk(id, undefined, chunk);
+          }
+        }
+      }
+      if (hasPersistentTarget && !spareChunkSet) {
+        spareChunkSet = new Set();
       }
     }
     targetIds = nextIds;
@@ -2085,7 +2093,7 @@ export function createHighlights(
       if (disposed) {
         return;
       }
-      const restored: string[] = [];
+      let restored: string[] | undefined;
       const active = targets ?? entries;
       if (active.size) {
         const next = isHighlightMap(incoming)
@@ -2096,14 +2104,14 @@ export function createHighlights(
             drop(id);
             if (!lod && !editable) {
               if (targetIds.has(id)) {
-                restored.push(id);
+                (restored ??= []).push(id);
               }
               const group = docked?.get(id);
               if (group) {
                 for (let i = 0; i < group.length; i++) {
                   const member = group[i]!;
                   if (member !== id && targetIds.has(member)) {
-                    restored.push(member);
+                    (restored ??= []).push(member);
                   }
                 }
               }
@@ -2122,7 +2130,11 @@ export function createHighlights(
       }
       revision++;
       if (byChunk) {
-        changeChunk(id, previousChunk, targetChunk(id));
+        const to = targetChunk(id);
+        changeChunk(id, previousChunk, to);
+        if (to !== undefined && to !== previousChunk && !spareChunkSet) {
+          spareChunkSet = new Set();
+        }
       }
       const entry = targetEntries.get(id);
       if (entry) {
