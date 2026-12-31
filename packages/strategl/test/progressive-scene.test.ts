@@ -3596,7 +3596,8 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       engine.panBy(4000, 0);
       tick();
       expect(hasHoverChunk()).toBe(false);
-      // Sync while suppressed clears proposed -> undefined with !pointerKnown and hoverPending === false.
+      // Transition hover while n1 is off-screen so recordHover('n1', 'sync', true) sets proposed = undefined.
+      engine.interaction.sync({ hover: null });
       engine.interaction.sync({ hover: 'n1' });
       // Pan n1 back on-screen; displayedHover remains null.
       engine.panBy(-4000, 0);
@@ -3618,11 +3619,20 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       surfaceEl.dispatchEvent(downSilent);
       expect(syncedOnFocus).toBe(true);
       expect(hasHoverChunk()).toBe(false);
-      // Releasing on visible n1 probes needsHover('n1') and must restore displayedHover without spurious onHoverChange.
+      // Cancel tap eligibility via a non-primary touch pointerdown without touching pointerKnown or proposed.
+      const cancelTap = Object.assign(makePtr('pointerdown', 10, 10, 1), {
+        pointerId: 10,
+        pointerType: 'touch',
+        isPrimary: false,
+      });
+      a11yDoc.defaultView.dispatchEvent(cancelTap);
+      // Releasing on visible n1 (no tap selection/focus) probes needsHover('n1') and restores displayedHover without spurious onHoverChange.
       const framesBefore = requestFrame.mock.calls.length;
       const upLive = makePtr('pointerup', p1.x, p1.y, 0);
       a11yDoc.defaultView.dispatchEvent(upLive);
       surfaceEl.dispatchEvent(upLive);
+      expect(engine.interaction.selection).toEqual([]);
+      expect(engine.interaction.focusedId).toBeNull();
       expect(requestFrame.mock.calls.length).toBeGreaterThan(framesBefore);
       tick();
       expect(hasHoverChunk()).toBe(true);

@@ -30881,45 +30881,67 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
         }
       }
 
-      // captureMove !event.defaultPrevented guard for armed moves (rectHook prevents before remember).
+      // captureMove !event.defaultPrevented guard for armed moves (nested while proposingSwap === s so runMotion invokes armed remember callback).
       const hArmCapPrev = makeHarness(false, true);
       try {
         hArmCapPrev.dispatchSurface('pointermove', hArmCapPrev.p1.x, hArmCapPrev.p1.y, 0, 194);
         expect(hArmCapPrev.runtime.editor!.begin('n0')).toEqual({ ok: true });
-        hArmCapPrev.dispatchSurface('pointermove', hArmCapPrev.p1.x, hArmCapPrev.p1.y, 0, 194);
-        hArmCapPrev.step();
-        // Revoke pointerKnown while keeping the active swap intact, then set an explicit settled host hover.
-        const mArmRev = hArmCapPrev.makeEv(
+        let displayedProbes = 0;
+        let nestedRan = false;
+        let preventedInRect = false;
+        const mOuterArm = hArmCapPrev.makeEv(
           'pointermove',
-          hArmCapPrev.p1.x + 1,
+          hArmCapPrev.p1.x,
           hArmCapPrev.p1.y,
           hArmCapPrev.surface,
           [hArmCapPrev.surface, hArmCapPrev.doc, hArmCapPrev.win],
           0,
           194,
         );
-        mArmRev.preventDefault();
-        hArmCapPrev.win.dispatchPhase(mArmRev, true);
-        hArmCapPrev.controller.setHover('n1', 'keyboard');
-        expect(hArmCapPrev.adapter.hoverPending).toBe(false);
-        const mCapPrev = hArmCapPrev.makeEv(
-          'pointermove',
-          hArmCapPrev.p0.x,
-          hArmCapPrev.p0.y,
-          hArmCapPrev.surface,
-          [hArmCapPrev.surface, hArmCapPrev.doc, hArmCapPrev.win],
-          0,
-          194,
-        );
-        let preventedInRect = false;
-        hArmCapPrev.setRectHook(() => {
-          if (!preventedInRect) {
-            preventedInRect = true;
-            mCapPrev.preventDefault();
+        hArmCapPrev.setResolveHook((source) => {
+          // The 2nd 'displayed' probe runs inside checkSwap with proposingSwap === s (nested === true).
+          if (source === 'displayed' && ++displayedProbes === 2 && !nestedRan) {
+            nestedRan = true;
+            // Revoke pointerKnown via a pre-prevented pen move (ignored by mouse captureMove) while keeping proposingSwap === s.
+            const mPenRev = hArmCapPrev.makeEv(
+              'pointermove',
+              hArmCapPrev.p1.x + 1,
+              hArmCapPrev.p1.y,
+              hArmCapPrev.surface,
+              [hArmCapPrev.surface, hArmCapPrev.doc, hArmCapPrev.win],
+              0,
+              195,
+            );
+            Object.assign(mPenRev, { pointerType: 'pen' });
+            mPenRev.preventDefault();
+            hArmCapPrev.win.dispatchPhase(mPenRev, true);
+            hArmCapPrev.controller.setHover('n1', 'keyboard');
+            expect(hArmCapPrev.adapter.hoverPending).toBe(false);
+            const mCapPrev = hArmCapPrev.makeEv(
+              'pointermove',
+              hArmCapPrev.p0.x,
+              hArmCapPrev.p0.y,
+              hArmCapPrev.surface,
+              [hArmCapPrev.surface, hArmCapPrev.doc, hArmCapPrev.win],
+              0,
+              194,
+            );
+            hArmCapPrev.setRectHook(() => {
+              if (!preventedInRect) {
+                preventedInRect = true;
+                mCapPrev.preventDefault();
+              }
+            });
+            hArmCapPrev.win.dispatchPhase(mCapPrev, true);
+            hArmCapPrev.setRectHook(undefined);
+            expect(preventedInRect).toBe(true);
+            expect(hArmCapPrev.adapter.hoverPending).toBe(false);
           }
         });
-        hArmCapPrev.win.dispatchPhase(mCapPrev, true);
-        hArmCapPrev.setRectHook(undefined);
+        hArmCapPrev.win.dispatchPhase(mOuterArm, true);
+        hArmCapPrev.surface.dispatchPhase(mOuterArm, false);
+        hArmCapPrev.setResolveHook(undefined);
+        expect(nestedRan).toBe(true);
         expect(preventedInRect).toBe(true);
         expect(hArmCapPrev.adapter.hoverPending).toBe(false);
         hArmCapPrev.step(false);
@@ -31433,6 +31455,39 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       expect(kind0Wakes).toBe(1);
       hKind0.step(false);
 
+      // Unconditional syncActiveEvent() + hoisted tentativeBlocked exit in commitHover() stay quiet on a closed-shadow mode-1 unbubbled preventDefault + revision bump while unsettled.
+      const hShKind0 = makeHarness(true, false, () => {});
+      let shKind0Wakes = 0;
+      hShKind0.setInvalidateHook(() => {
+        shKind0Wakes++;
+      });
+      try {
+        hShKind0.dispatchSurface('pointermove', hShKind0.p1.x, hShKind0.p1.y, 0, 211);
+        hShKind0.presentation.flush();
+        hShKind0.controller.sync({ hover: 'n1' });
+        hShKind0.setCanPickHook(() => false);
+        hShKind0.dispatchSurface('pointermove', hShKind0.p1.x + 1, hShKind0.p1.y, 0, 211);
+        hShKind0.setCanPickHook(undefined);
+        const mShTent = hShKind0.makeEv(
+          'pointermove',
+          hShKind0.p1.x + 1,
+          hShKind0.p1.y,
+          hShKind0.hostEl,
+          [hShKind0.hostEl, hShKind0.doc, hShKind0.win],
+          0,
+          211,
+        );
+        hShKind0.win.dispatchPhase(mShTent, true);
+        expect(hShKind0.adapter.prepareHover(hShKind0.camera, 'full', false)).toBeUndefined();
+        hShKind0.controller.sync({ hover: 'n1' });
+        mShTent.preventDefault();
+        shKind0Wakes = 0;
+        hShKind0.adapter.commitHover();
+        expect(shKind0Wakes).toBe(0);
+      } finally {
+        hShKind0.adapter.dispose();
+      }
+
       // Branch 3 wakeup when prepareHover() aborts on revision bump and sync settled sample with proposed === undefined.
       hKind0.dispatchSurface('pointermove', hKind0.p1.x, hKind0.p1.y, 0, 211);
       hKind0.presentation.flush();
@@ -31486,41 +31541,211 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       hStaleSame.step(false);
       expect(hStaleSame.controller.hoveredId).toBe('n1');
 
-      // Owning revocation after a same-revision sample advance (captureMove) sets preparedHoverRevoked on staged kind >= 4.
-      const hOwnAdv = makeHarness(false, true, () => {});
-      try {
-        hOwnAdv.dispatchSurface('pointermove', hOwnAdv.p1.x, hOwnAdv.p1.y, 0, 213);
-        hOwnAdv.presentation.flush();
-        hOwnAdv.controller.sync({ hover: 'n1' });
-        hOwnAdv.dispatchSurface('pointerdown', hOwnAdv.p0.x, hOwnAdv.p0.y, 1, 213);
-        hOwnAdv.dispatchSurface('pointermove', hOwnAdv.p1.x, hOwnAdv.p1.y, 1, 213);
-        hOwnAdv.step();
-        // Record declined exit (proposed = null) while keeping active swap (tracksMove = true) on p1.
-        hOwnAdv.adapter.recordHover(null, 'ack', false);
-        const hitOwnAdv = hOwnAdv.adapter.prepareHover(hOwnAdv.camera, 'full', false);
-        expect(hitOwnAdv && hitOwnAdv.kind !== 'background' ? hitOwnAdv.id : null).toBe('n1');
-        // Capture-phase drag move advances hoverSample without changing hover.revision.
-        const mCapAdv = hOwnAdv.makeEv(
-          'pointermove',
-          hOwnAdv.p1.x + 1,
-          hOwnAdv.p1.y,
-          hOwnAdv.surface,
-          [hOwnAdv.surface, hOwnAdv.doc, hOwnAdv.win],
-          1,
-          213,
-        );
-        hOwnAdv.win.dispatchPhase(mCapAdv, true);
-        mCapAdv.preventDefault();
-        hOwnAdv.adapter.flush(true);
-        // armBlockedExit() set preparedHoverRevoked = true across the sample advance, so recordHover('frame') keeps hoverPending armed.
-        hOwnAdv.adapter.recordHover('n1', 'frame', false);
-        expect(hOwnAdv.adapter.hoverPending).toBe(true);
-        hOwnAdv.adapter.discardHover();
-      } finally {
-        hOwnAdv.adapter.dispose();
+      // Owning revocation after a same-revision sample advance (captureMove) sets preparedHoverRevoked on staged kind >= 4 both when needsHover(null) is false and when needsHover(null) is true.
+      for (const declineBefore of [true, false]) {
+        const hOwnAdv = makeHarness(false, true, () => {});
+        let ownAdvWakes = 0;
+        hOwnAdv.setInvalidateHook(() => {
+          ownAdvWakes++;
+        });
+        try {
+          const pid = declineBefore ? 213 : 214;
+          hOwnAdv.dispatchSurface('pointermove', hOwnAdv.p1.x, hOwnAdv.p1.y, 0, pid);
+          hOwnAdv.presentation.flush();
+          hOwnAdv.controller.sync({ hover: 'n1' });
+          hOwnAdv.dispatchSurface('pointerdown', hOwnAdv.p0.x, hOwnAdv.p0.y, 1, pid);
+          hOwnAdv.dispatchSurface('pointermove', hOwnAdv.p1.x, hOwnAdv.p1.y, 1, pid);
+          hOwnAdv.step();
+          if (declineBefore) {
+            // Record declined exit (proposed = null) while keeping active swap (tracksMove = true) on p1.
+            hOwnAdv.adapter.recordHover(null, 'ack', false);
+          }
+          const hitOwnAdv = hOwnAdv.adapter.prepareHover(hOwnAdv.camera, 'full', !declineBefore);
+          expect(hitOwnAdv && hitOwnAdv.kind !== 'background' ? hitOwnAdv.id : null).toBe('n1');
+          // Capture-phase drag move advances hoverSample without changing hover.revision.
+          const mCapAdv = hOwnAdv.makeEv(
+            'pointermove',
+            hOwnAdv.p1.x + 1,
+            hOwnAdv.p1.y,
+            hOwnAdv.surface,
+            [hOwnAdv.surface, hOwnAdv.doc, hOwnAdv.win],
+            1,
+            pid,
+          );
+          hOwnAdv.win.dispatchPhase(mCapAdv, true);
+          mCapAdv.preventDefault();
+          hOwnAdv.adapter.flush(true);
+          hOwnAdv.presentation.flush();
+          // armBlockedExit() set preparedHoverRevoked = true across the sample advance, so recordHover('frame') keeps hoverPending armed and commitHover() wakes.
+          hOwnAdv.adapter.recordHover('n1', 'frame', false);
+          expect(hOwnAdv.adapter.hoverPending).toBe(true);
+          ownAdvWakes = 0;
+          hOwnAdv.adapter.commitHover();
+          expect(ownAdvWakes).toBe(1);
+        } finally {
+          hOwnAdv.adapter.dispose();
+        }
       }
     } finally {
       hStaleSame.adapter.dispose();
+    }
+
+    // 36f. Closed-shadow !pointerKnown never latches tentativeBlocked (commitHover settles revoked exits without looping), and tentativeBlocked unblock/foreign-surface parity handles proposed === undefined.
+    {
+      // 36f-1. Pending revoked exit settles cleanly even if a prevented closed-shadow mode-1 or non-owning mode-2 event shares hoverSample.
+      for (const mode2 of [false, true]) {
+        const exitProposals: (string | null)[] = [];
+        const hRevTent = makeHarness(true, false, (id) => {
+          exitProposals.push(id);
+        });
+        try {
+          const pid = mode2 ? 216 : 215;
+          hRevTent.dispatchSurface('pointermove', hRevTent.p1.x, hRevTent.p1.y, 0, pid);
+          hRevTent.presentation.flush();
+          hRevTent.controller.sync({ hover: 'n1' });
+          // Revoke pointerKnown via owning prevented move with canPick=false so hoverPending stays armed for the exit frame.
+          hRevTent.setCanPickHook(() => false);
+          hRevTent.dispatchSurface('pointermove', hRevTent.p1.x + 1, hRevTent.p1.y, 0, pid);
+          hRevTent.setCanPickHook(undefined);
+          const mOwnRev = hRevTent.makeEv(
+            'pointermove',
+            hRevTent.p1.x + 1,
+            hRevTent.p1.y,
+            hRevTent.hostEl,
+            [hRevTent.hostEl, hRevTent.doc, hRevTent.win],
+            0,
+            pid,
+          );
+          hRevTent.win.dispatchPhase(mOwnRev, true);
+          Object.defineProperty(mOwnRev, 'target', { value: hRevTent.surface, configurable: true });
+          mOwnRev.composedPath = () => [
+            hRevTent.surface,
+            hRevTent.shadow!,
+            hRevTent.hostEl,
+            hRevTent.doc,
+            hRevTent.win,
+          ];
+          mOwnRev.preventDefault();
+          hRevTent.shadow!.dispatchPhase(mOwnRev, true);
+          expect(hRevTent.adapter.hoverPending).toBe(true);
+          // Track a prevented closed-shadow host move on the same hoverSample while !pointerKnown.
+          const shSibRev = new hRevTent.MockEl();
+          shSibRev.ownerDocument = hRevTent.doc;
+          shSibRev.parentNode = hRevTent.shadow;
+          shSibRev.root = hRevTent.shadow;
+          const mOverlay = hRevTent.makeEv(
+            'pointermove',
+            hRevTent.p1.x + 1,
+            hRevTent.p1.y,
+            hRevTent.hostEl,
+            [hRevTent.hostEl, hRevTent.doc, hRevTent.win],
+            0,
+            pid,
+          );
+          if (mode2) {
+            hRevTent.shadow!.hit = shSibRev;
+          }
+          hRevTent.win.dispatchPhase(mOverlay, true);
+          hRevTent.shadow!.hit = hRevTent.surface;
+          if (mode2) {
+            // Bump revision so mode-2 defer becomes non-owning while keeping hover.pending armed via visibilityChanged.
+            hRevTent.controller.sync({ hover: 'n1' });
+          }
+          mOverlay.preventDefault();
+          exitProposals.length = 0;
+          const revExit = hRevTent.adapter.prepareHover(hRevTent.camera, 'full', false);
+          expect(revExit).toBeNull();
+          expect(hRevTent.adapter.hoverPreparedIntact).toBe(true);
+          hRevTent.presentation.prepare(undefined, revExit);
+          hRevTent.presentation.commit();
+          hRevTent.adapter.commitHover();
+          expect(hRevTent.adapter.hoverPending).toBe(false);
+          hRevTent.presentation.flush();
+          expect(exitProposals).toEqual([null]);
+          // Declining exit via sync({ hover: 'n1' }) must stay settled without looping or re-emitting on visibilityChanged.
+          hRevTent.controller.sync({ hover: 'n1' });
+          expect(hRevTent.adapter.hoverPending).toBe(false);
+          exitProposals.length = 0;
+          expect(hRevTent.adapter.prepareHover(hRevTent.camera, 'full', true)).toBeUndefined();
+          expect(exitProposals).toEqual([]);
+        } finally {
+          hRevTent.adapter.dispose();
+        }
+      }
+
+      // 36f-2. Unblocking tentativeBlocked via untrackEvent() or trackEvent() wakes when proposed === undefined, and foreign mounted surface unblocks hoverPending.
+      for (const pathKind of ['untrack', 'replace', 'foreign'] as const) {
+        const hTentUndef = makeHarness(true, false, () => {});
+        const hForOther = pathKind === 'foreign' ? makeHarness(false, false) : undefined;
+        let tentWakes = 0;
+        hTentUndef.setInvalidateHook(() => {
+          tentWakes++;
+        });
+        try {
+          const pid = pathKind === 'untrack' ? 217 : pathKind === 'replace' ? 218 : 219;
+          hTentUndef.dispatchSurface('pointermove', hTentUndef.p1.x, hTentUndef.p1.y, 0, pid);
+          hTentUndef.presentation.flush();
+          hTentUndef.controller.sync({ hover: 'n1' });
+          const evLatch = hTentUndef.makeEv(
+            'pointermove',
+            hTentUndef.p1.x,
+            hTentUndef.p1.y,
+            hTentUndef.hostEl,
+            [hTentUndef.hostEl, hTentUndef.doc, hTentUndef.win],
+            0,
+            pid,
+          );
+          hTentUndef.win.dispatchPhase(evLatch, true);
+          // Make evLatch non-owning and set proposed = undefined with settledHoverSample === hoverSample, hover.pending === false.
+          hTentUndef.controller.sync({ hover: 'n1' });
+          hTentUndef.adapter.recordHover('n1', 'sync', true);
+          evLatch.preventDefault();
+          // Latch tentativeBlocked = true via prepareHover() -> syncActiveEvent().
+          expect(hTentUndef.adapter.prepareHover(hTentUndef.camera, 'full', false)).toBeUndefined();
+          expect(hTentUndef.adapter.hoverPending).toBe(false);
+          if (pathKind === 'untrack') {
+            const sibU = new hTentUndef.MockEl();
+            sibU.ownerDocument = hTentUndef.doc;
+            sibU.parentNode = hTentUndef.shadow;
+            sibU.root = hTentUndef.shadow;
+            Object.defineProperty(evLatch, 'target', { value: sibU, configurable: true });
+            evLatch.composedPath = () => [
+              sibU,
+              hTentUndef.shadow!,
+              hTentUndef.hostEl,
+              hTentUndef.doc,
+              hTentUndef.win,
+            ];
+            tentWakes = 0;
+            hTentUndef.setCanPickHook(() => false);
+            hTentUndef.shadow!.dispatchPhase(evLatch, true);
+            hTentUndef.setCanPickHook(undefined);
+            expect(tentWakes).toBe(1);
+            expect(hTentUndef.adapter.hoverPending).toBe(true);
+          } else if (pathKind === 'replace') {
+            const evNext = hTentUndef.makeEv(
+              'pointermove',
+              hTentUndef.p1.x,
+              hTentUndef.p1.y,
+              hTentUndef.hostEl,
+              [hTentUndef.hostEl, hTentUndef.doc, hTentUndef.win],
+              0,
+              pid,
+            );
+            tentWakes = 0;
+            hTentUndef.win.dispatchPhase(evNext, true);
+            expect(tentWakes).toBe(1);
+            expect(hTentUndef.adapter.hoverPending).toBe(true);
+          } else {
+            hForOther!.dispatchSurface('pointerdown', 10, 10, 1, pid);
+            hForOther!.win.dispatchPhase(evLatch, true);
+            expect(hTentUndef.adapter.hoverPending).toBe(true);
+          }
+        } finally {
+          hForOther?.adapter.dispose();
+          hTentUndef.adapter.dispose();
+        }
+      }
     }
   }
 });
