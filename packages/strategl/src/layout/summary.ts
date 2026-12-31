@@ -1,6 +1,6 @@
 import { check, typedArrayLength } from '../guards.js';
 import type { RowAddress } from './handle.js';
-import type { LayoutLeaf } from './model.js';
+import type { LayoutLeaf, Point } from './model.js';
 import type { PackedColumnsResult } from './pack.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
@@ -99,15 +99,13 @@ export interface SummaryModel extends SummaryTree {
   /** Highest port above the packed envelope, or zero in its absence. */
   raisedPortZ?(this: void, rank: number): number;
   prepareMove?(
-    rank: number,
-    u: number,
-    v: number,
+    positions: ReadonlyMap<number, Point>,
     addresses: ReadonlyMap<number, RowAddress>,
   ): SummaryMove;
 }
 
 export interface SummaryMove {
-  readonly region: number;
+  readonly terminals: ReadonlyMap<number, number>;
   readonly regions: ReadonlyMap<number, SummaryRegion>;
   readonly visited: number;
   commit(): void;
@@ -557,20 +555,25 @@ function prepareMoves(
   grids: SummaryGrid[],
 ): NonNullable<SummaryModel['prepareMove']> {
   const { regions, regionByRank } = tree;
-  return (rank, u, v, addresses) => {
-    const leaf = leaves[rank]!;
-    const from = regionByRank[rank]!;
-    const to = placementRegion(tree, leaf.peak.fragmentIndex, u, v);
-    const address = addresses.get(rank);
-    check(to >= 0 && address !== undefined, 'Missing placement summary address');
-    const moved: Leaf = { ...leaf, order: to, peak: { ...leaf.peak, u, v, address } };
-    const member = (row: number) => (row === rank ? moved : leaves[row]!);
+  return (positions, addresses) => {
+    const moved = new Map<number, Leaf>();
+    const terminals = new Map<number, number>();
     const changed = new Set<number>();
-    for (const terminal of [from, to]) {
-      for (let i = terminal; i >= 0 && !changed.has(i); i = regions[i]!.parent) {
-        changed.add(i);
+    for (const [rank, { u, v }] of positions) {
+      const leaf = leaves[rank]!;
+      const from = regionByRank[rank]!;
+      const to = placementRegion(tree, leaf.peak.fragmentIndex, u, v);
+      const address = addresses.get(rank);
+      check(to >= 0 && address !== undefined, 'Missing placement summary address');
+      moved.set(rank, { ...leaf, order: to, peak: { ...leaf.peak, u, v, address } });
+      terminals.set(rank, to);
+      for (const terminal of [from, to]) {
+        for (let i = terminal; i >= 0 && !changed.has(i); i = regions[i]!.parent) {
+          changed.add(i);
+        }
       }
     }
+    const member = (row: number) => moved.get(row) ?? leaves[row]!;
 
     // Descending preorder puts both edits before their common ancestor.
     // Do not reparent any live reduction node until publication succeeds.
@@ -583,14 +586,25 @@ function prepareMoves(
     for (const i of [...changed].sort((a, b) => b - a)) {
       const current = regions[i]!;
       const { children, end, fragment } = current;
-      const removed = i <= from && from < end ? leaf : undefined;
-      const added = i <= to && to < end ? moved : undefined;
+      const removed: Leaf[] = [];
+      const added: Leaf[] = [];
+      for (const [rank, to] of terminals) {
+        const from = regionByRank[rank]!;
+        if (i <= from && from < end) {
+          removed.push(leaves[rank]!);
+        }
+        if (i <= to && to < end) {
+          added.push(moved.get(rank)!);
+        }
+      }
       const part = parts[i]!;
       let rows = current.rows;
       if (!children.length) {
-        const sorted = rows.filter((entry) => entry !== rank);
-        if (added) {
-          sorted.push(rank);
+        const sorted = rows.filter((entry) => !moved.has(entry));
+        if (added.length) {
+          for (const leaf of added) {
+            sorted.push(leaf.peak.rank);
+          }
           sorted.sort((a, b) => {
             const x = member(a).peak;
             const y = member(b).peak;
@@ -670,7 +684,7 @@ function prepareMoves(
       });
     }
     return {
-      region: to,
+      terminals,
       regions: next,
       visited: visited + links.length,
       commit() {
@@ -685,9 +699,11 @@ function prepareMoves(
           parts[index]!.branch = branches.get(index)!;
           grids[index] = nextGrids.get(index)!;
         }
-        leaves[rank] = moved;
-        byId.set(moved.peak.id, moved);
-        regionByRank[rank] = to;
+        for (const [rank, leaf] of moved) {
+          leaves[rank] = leaf;
+          byId.set(leaf.peak.id, leaf);
+          regionByRank[rank] = leaf.order;
+        }
         // Other ranks can shift within a repacked chunk. Their geometry and
         // election are unchanged, so update the shared leaf address in place.
         for (const [row, location] of addresses) {

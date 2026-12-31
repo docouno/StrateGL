@@ -1,4 +1,7 @@
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { expect, it, vi } from 'vitest';
+import * as a11y from '../src/interaction/accessibility.js';
 import { pickScene } from '../src/interaction/pick.js';
 import {
   buildHighlights,
@@ -15,7 +18,12 @@ import { drain } from '../src/layout/steps.js';
 import type { GraphDelivery } from '../src/progressive/produce.js';
 import type { GraphState } from '../src/progressive/source.js';
 import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
-import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
+import type {
+  RenderBackendState,
+  RenderChunk,
+  RenderFrame,
+  RenderOverlay,
+} from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
 import { WebGLRenderer } from '../src/render/webgl-renderer.js';
 import * as webgl from '../src/render/webgl2.js';
@@ -25,15 +33,19 @@ import * as hosts from '../src/runtime/graph-host.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import * as ground from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
+import * as runtimeInput from '../src/runtime/input.js';
 import * as lines from '../src/runtime/lines.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
+import * as runtimeScene from '../src/runtime/scene.js';
 import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import { summaryTemplates } from '../src/runtime/summary-blocks.js';
 import * as surface from '../src/runtime/surface-size.js';
 import * as transport from '../src/transport.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
+import { attachViewportNavigation } from '../src/viewport/navigation.js';
 import * as assemblies from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
+import { Element as A11yElement } from './accessibility-fixture.js';
 import { produceGraph } from './produce-graph.js';
 import { summaryGraph } from './summary-fixture.js';
 
@@ -71,20 +83,24 @@ vi.mock('../src/runtime/input.js', () => ({
       revision: 0,
       cancel: () => false,
       prepare() {},
+      commit() {},
       release() {},
     },
     detach() {},
     reset() {},
+    hoverPreparedIntact: true,
     prepareHover() {},
     commitHover() {},
     discardHover() {},
     recordHover() {},
+    commitMove() {},
     commit() {},
     flush() {},
     dispose() {},
   }),
 }));
-vi.mock(import('../src/interaction/accessibility.js'), () => ({
+vi.mock(import('../src/interaction/accessibility.js'), async (importOriginal) => ({
+  ...(await importOriginal()),
   attachRuntimeAccessibility(_surface, _options, _keys, _receiver, onAttach) {
     const handle = { detach: () => undefined, dispose() {} };
     onAttach?.(handle);
@@ -926,8 +942,8 @@ function renderer() {
   };
 }
 
-function graphSurface() {
-  const host = container();
+function graphSurface(customHost?: HTMLElement) {
+  const host = customHost ?? container();
   const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
   Object.assign(host.ownerDocument.defaultView!, {
     requestAnimationFrame: requestFrame,
@@ -956,7 +972,14 @@ function graphSurface() {
   const count = (ids: readonly string[]) =>
     ids.reduce((sum, id) => sum + base.instanceCount(id), 0);
   let rows = 0;
-  const draw = vi.fn(({ chunks }: RenderFrame, blend?: webgl.DetailBlend) => {
+  const draw = vi.fn<
+    (
+      frame: RenderFrame,
+      blend?: webgl.DetailBlend,
+      text?: unknown,
+      canSubmit?: () => boolean,
+    ) => boolean
+  >(({ chunks }, blend) => {
     rows = count(chunks);
     if (blend) {
       const highlights = count(blend.highlights);
@@ -2427,6 +2450,2313 @@ it('invokes PlacementOptions.onInstall unbound with frozen policy and guards set
     ).toThrow('Engine is disposed');
   } finally {
     if (engine.getStats().state !== 'disposed') {
+      engine.dispose();
+    }
+  }
+});
+
+it('releases detached surface and canvas references after dispose even if engine and editor stay retained', async () => {
+  v8.setFlagsFromString('--expose_gc');
+  const runGc = vm.runInNewContext('gc') as () => void;
+  const snap = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  let retainedEditor: unknown;
+  let surfaceRef!: WeakRef<object>;
+  let canvasRef!: WeakRef<object>;
+  let removed = 0;
+  let retainedEngine!: ReturnType<typeof mount>;
+  (() => {
+    const host = container();
+    const doc = host.ownerDocument as unknown as {
+      createElement: (tag: string) => { remove: () => void };
+    };
+    const origCreate = doc.createElement.bind(doc);
+    doc.createElement = (tag: string) => {
+      const el = origCreate(tag);
+      const origRemove = el.remove.bind(el);
+      el.remove = () => {
+        removed++;
+        origRemove();
+      };
+      if (tag === 'canvas') {
+        canvasRef = new WeakRef(el);
+      } else if (tag === 'div') {
+        surfaceRef = new WeakRef(el);
+      }
+      return el;
+    };
+    retainedEngine = mount(host, {
+      scene: snap,
+      worldPack: Prisms,
+      placement: {
+        baseKey: 'dispose-gc',
+        canMove: () => true,
+        onInstall(editor) {
+          retainedEditor = editor;
+        },
+      },
+    });
+    retainedEngine.dispose();
+    expect(removed).toBeGreaterThanOrEqual(1);
+  })();
+  expect(retainedEditor).toBeDefined();
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    runGc();
+  }
+  expect(surfaceRef.deref()).toBeUndefined();
+  expect(canvasRef.deref()).toBeUndefined();
+  expect(retainedEditor).toBeDefined();
+  expect(retainedEngine.getStats().state).toBe('disposed');
+});
+
+it('releases detached closed shadow root and surface after standalone navigation dispose', async () => {
+  v8.setFlagsFromString('--expose_gc');
+  const runGc = vm.runInNewContext('gc') as () => void;
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 0,
+    centerV: 0,
+    widthCss: 200,
+    heightCss: 200,
+    zoom: 16,
+  });
+  let shadowRef!: WeakRef<object>;
+  let surfaceRef!: WeakRef<object>;
+  let retainedHandle!: ReturnType<typeof attachViewportNavigation>;
+  (() => {
+    class MockShadowRoot extends EventTarget {
+      readonly mode = 'closed';
+      activeElement: object | null = null;
+      host: MockEl;
+      constructor(host: MockEl) {
+        super();
+        this.host = host;
+      }
+    }
+    class MockEl extends EventTarget {
+      readonly style = {};
+      offsetWidth = 200;
+      offsetHeight = 200;
+      parentNode: MockEl | MockShadowRoot | MockDoc | null = null;
+      assignedSlot = null;
+      isConnected = true;
+      ownerDocument: MockDoc;
+      root: MockShadowRoot | MockDoc;
+      constructor(doc: MockDoc, root: MockShadowRoot | MockDoc) {
+        super();
+        this.ownerDocument = doc;
+        this.root = root;
+      }
+      getRootNode() {
+        return this.root;
+      }
+      getBoundingClientRect() {
+        return { left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 } as DOMRect;
+      }
+      hasPointerCapture() {
+        return false;
+      }
+      matches() {
+        return false;
+      }
+      setPointerCapture() {}
+      releasePointerCapture() {}
+      focus() {}
+    }
+    class MockDoc extends EventTarget {
+      activeElement: object | null = null;
+      defaultView!: {
+        HTMLElement: typeof MockEl;
+        Element: typeof MockEl;
+        ShadowRoot: typeof MockShadowRoot;
+        Document: typeof MockDoc;
+        AbortController: typeof AbortController;
+        AbortSignal: typeof AbortSignal;
+        ResizeObserver: new (cb: () => void) => {
+          observe(): void;
+          unobserve(): void;
+          disconnect(): void;
+        };
+        MutationObserver: new (cb: () => void) => { observe(): void; disconnect(): void };
+        setTimeout: typeof setTimeout;
+        clearTimeout: typeof clearTimeout;
+        matchMedia: () => EventTarget & { matches: boolean };
+        getComputedStyle: () => {
+          direction: string;
+          writingMode: string;
+          display: string;
+          transform: string;
+          scale: string;
+          width: string;
+          height: string;
+        };
+        addEventListener: EventTarget['addEventListener'];
+        removeEventListener: EventTarget['removeEventListener'];
+      };
+    }
+    const winTarget = new EventTarget();
+    const doc = new MockDoc();
+    doc.defaultView = {
+      HTMLElement: MockEl,
+      Element: MockEl,
+      ShadowRoot: MockShadowRoot,
+      Document: MockDoc,
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '200px',
+        height: '200px',
+      }),
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+    };
+    const surf = new MockEl(doc, doc);
+    surf.parentNode = doc;
+    surfaceRef = new WeakRef(surf);
+    (() => {
+      const hostEl = new MockEl(doc, doc);
+      const shadow = new MockShadowRoot(hostEl);
+      surf.root = shadow;
+      surf.parentNode = shadow;
+      shadowRef = new WeakRef(shadow);
+      retainedHandle = attachViewportNavigation(surf as unknown as HTMLElement, camera);
+      // Reparent surface to document without refreshSize(), blur, or dispose().
+      surf.root = doc;
+      surf.parentNode = doc;
+    })();
+  })();
+  // The detached closed ShadowRoot must be collectable before refreshSize() or dispose().
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    runGc();
+  }
+  expect(shadowRef.deref()).toBeUndefined();
+  retainedHandle.dispose();
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    runGc();
+  }
+  expect(surfaceRef.deref()).toBeUndefined();
+  // Retained disposed handle remains safe to call.
+  expect(() => retainedHandle.refreshSize()).not.toThrow();
+  expect(() => retainedHandle.dispose()).not.toThrow();
+});
+
+it('defers onFrame until accessibility finishes publishing after a reentrant swap and draw inside interaction.subscribe', async () => {
+  const realA11y = await vi.importActual<typeof a11y>('../src/interaction/accessibility.js');
+  const realInput = await vi.importActual<typeof runtimeInput>('../src/runtime/input.js');
+
+  class MountA11yDoc extends EventTarget {
+    activeElement: MountA11yElement | null = null;
+    defaultView!: EventTarget & {
+      performance: { now: () => number };
+      Document: typeof MountA11yDoc;
+      DocumentFragment: new () => unknown;
+      ShadowRoot: new () => unknown;
+      HTMLElement: typeof MountA11yElement;
+      Element: typeof MountA11yElement;
+      Node: typeof MountA11yElement;
+      HTMLDetailsElement: new () => unknown;
+      HTMLLabelElement: new () => unknown;
+      AbortController: typeof AbortController;
+      AbortSignal: typeof AbortSignal;
+      ResizeObserver: new (cb: () => void) => {
+        observe(): void;
+        unobserve(): void;
+        disconnect(): void;
+      };
+      MutationObserver: new (cb: () => void) => { observe(): void; disconnect(): void };
+      setTimeout: typeof setTimeout;
+      clearTimeout: typeof clearTimeout;
+      matchMedia: () => EventTarget & { matches: boolean };
+      getComputedStyle: () => {
+        direction: string;
+        writingMode: string;
+        display: string;
+        transform: string;
+        scale: string;
+        width: string;
+        height: string;
+      };
+    };
+    createElement(tag = 'div'): MountA11yElement {
+      return new MountA11yElement(this, tag);
+    }
+    elementFromPoint(): MountA11yElement | null {
+      return this.hitTarget;
+    }
+    getElementById(): MountA11yElement | null {
+      return null;
+    }
+    hitTarget: MountA11yElement | null = null;
+  }
+
+  class MountA11yElement extends A11yElement {
+    readonly tagName: string;
+    isConnected = true;
+    parentNode: MountA11yElement | null = null;
+    offsetWidth = 800;
+    offsetHeight = 600;
+    private readonly captured = new Set<number>();
+    constructor(doc: MountA11yDoc, tag = 'div') {
+      super();
+      this.tagName = tag.toUpperCase();
+      Object.defineProperty(this, 'ownerDocument', { value: doc, configurable: true });
+    }
+    override append(child: A11yElement) {
+      if (child instanceof MountA11yElement) {
+        child.parentNode = this;
+      }
+      super.append(child);
+    }
+    prepend(child: A11yElement) {
+      if (child instanceof MountA11yElement) {
+        child.parentNode = this;
+      }
+      this.children.unshift(child);
+    }
+    contains(other: unknown): boolean {
+      let cur = other as MountA11yElement | null;
+      while (cur) {
+        if (cur === this) {
+          return true;
+        }
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    override getRootNode(): this {
+      return (this as unknown as { ownerDocument: MountA11yDoc }).ownerDocument as unknown as this;
+    }
+    getBoundingClientRect(): DOMRect {
+      return {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+        width: 800,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON() {
+          return this;
+        },
+      };
+    }
+    setPointerCapture(id: number) {
+      this.captured.add(id);
+    }
+    releasePointerCapture(id: number) {
+      this.captured.delete(id);
+    }
+    hasPointerCapture(id: number) {
+      return this.captured.has(id);
+    }
+    override matches(query: string): query is ':focus' {
+      return (
+        query === ':focus' &&
+        (this as unknown as { ownerDocument: MountA11yDoc }).ownerDocument.activeElement === this
+      );
+    }
+    focus() {
+      (this as unknown as { ownerDocument: MountA11yDoc }).ownerDocument.activeElement = this;
+    }
+    getContext() {
+      return { isContextLost: () => true };
+    }
+  }
+
+  const makeHarness = () => {
+    let nowMs = 100;
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      Document: MountA11yDoc,
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      Node: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const { host, requestFrame, draw } = graphSurface(hostEl as unknown as HTMLElement);
+    const readActivePosInSet = () => {
+      let activeId: string | null = null;
+      const findQueue: A11yElement[] = [hostEl];
+      while (findQueue.length > 0) {
+        const el = findQueue.shift()!;
+        const descendant = el.getAttribute('aria-activedescendant');
+        if (descendant) {
+          activeId = descendant;
+          break;
+        }
+        for (const child of el.children) {
+          findQueue.push(child);
+        }
+      }
+      if (!activeId) {
+        return null;
+      }
+      const queue: A11yElement[] = [hostEl];
+      while (queue.length > 0) {
+        const el = queue.shift()!;
+        if (el.id === activeId || el.getAttribute('id') === activeId) {
+          return el.getAttribute('aria-posinset');
+        }
+        for (const child of el.children) {
+          queue.push(child);
+        }
+      }
+      return null;
+    };
+    const tick = (deltaMs = 16) => {
+      nowMs += deltaMs;
+      requestFrame.mock.calls.at(-1)![0]();
+    };
+    const setHitTarget = (el: MountA11yElement | null) => {
+      a11yDoc.hitTarget = el;
+    };
+    return { a11yDoc, hostEl, host, requestFrame, draw, readActivePosInSet, tick, setHitTarget };
+  };
+
+  const makeSnapshot = (minFreeSlots = 1) =>
+    packScene(
+      layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots },
+      ),
+    );
+
+  // 1. Standard deferred onFrame sees updated ARIA, permits undo, reports idle === false,
+  //    and preserves frameTimeMs continuity into frame 3.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, readActivePosInSet, tick } = makeHarness();
+    let swappedTx:
+      ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
+    let inSubscriber = false;
+    const frameObservations: Array<{
+      frameId: number;
+      inSubscriber: boolean;
+      posInSet: string | null;
+      idle: boolean;
+      frameTimeMs: number | null;
+      undoOk?: boolean;
+    }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-sub-onframe',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        const stats = engine.getStats();
+        const posInSet = readActivePosInSet();
+        const entry: {
+          frameId: number;
+          inSubscriber: boolean;
+          posInSet: string | null;
+          idle: boolean;
+          frameTimeMs: number | null;
+          undoOk?: boolean;
+        } = {
+          frameId,
+          inSubscriber,
+          posInSet,
+          idle: stats.idle,
+          frameTimeMs: stats.frameTimeMs,
+        };
+        if (frameId === 2 && swappedTx?.ok) {
+          const undo = engine.placement!.undo(swappedTx.transaction);
+          entry.undoOk = undo.ok;
+        }
+        frameObservations.push(entry);
+      },
+    });
+    try {
+      tick();
+      expect(engine.getStats().frameId).toBe(1);
+      engine.interaction.setFocus('n0');
+      expect(readActivePosInSet()).toBe('1');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        inSubscriber = true;
+        try {
+          swappedTx = engine.placement!.swap('n0', 'n1', 0);
+          expect(swappedTx).toMatchObject({ ok: true });
+          tick();
+        } finally {
+          inSubscriber = false;
+        }
+      });
+      engine.interaction.select('n0');
+      expect(frameObservations).toHaveLength(2);
+      expect(frameObservations[0]!.idle).toBe(false);
+      expect(frameObservations[1]).toEqual({
+        frameId: 2,
+        inSubscriber: false,
+        posInSet: '2',
+        idle: false,
+        frameTimeMs: null,
+        undoOk: true,
+      });
+      tick();
+      expect(frameObservations).toHaveLength(3);
+      expect(frameObservations[2]!.idle).toBe(false);
+      expect(frameObservations[2]!.frameTimeMs).toBe(16);
+      expect(engine.getStats().idle).toBe(true);
+      expect(readActivePosInSet()).toBe('1');
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 2. Throwing from deferred onFrame after mutating focus/selection flushes ARIA, secondary
+  //    subscribers, and invalidation (and preserves an earlier subscriber error).
+  for (const primarySubThrows of [false, true]) {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, requestFrame, readActivePosInSet, tick } = makeHarness();
+    let secondSubNotified = 0;
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: `deferred-throw-${primarySubThrows}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        if (frameId === 2) {
+          engine.interaction.setFocus('n2');
+          engine.interaction.select('n2');
+          throw new Error('deferred-frame-boom');
+        }
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(readActivePosInSet()).toBe('1');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+        tick();
+        if (primarySubThrows) {
+          throw new Error('primary-sub-boom');
+        }
+      });
+      engine.interaction.subscribe(() => {
+        if (engine.interaction.focusedId === 'n2') {
+          secondSubNotified++;
+        }
+      });
+      const rafBefore = requestFrame.mock.calls.length;
+      expect(() => engine.interaction.select('n0')).toThrow(
+        primarySubThrows ? 'primary-sub-boom' : 'deferred-frame-boom',
+      );
+      expect(engine.interaction.focusedId).toBe('n2');
+      expect(engine.interaction.selection).toEqual(['n2']);
+      expect(readActivePosInSet()).toBe('3');
+      expect(secondSubNotified).toBeGreaterThan(0);
+      expect(requestFrame.mock.calls.length).toBeGreaterThan(rafBefore);
+      tick();
+      expect(engine.getStats().frameId).toBe(3);
+      expect(engine.getStats().frameTimeMs).toBe(16);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 3. Adaptive LOD: throwing from onChange after undo() inside deferred onFrame(2) still flushes
+  //    highlightChanges so subsequent frames render without mandatory-instance mismatch.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { host, readActivePosInSet, tick } = makeHarness();
+    let swappedTx:
+      ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      lod: { maxInstances: 500 },
+      placement: {
+        baseKey: 'deferred-adaptive-undo-throw',
+        canMove: () => true,
+        canSwap: () => true,
+        onChange(change) {
+          if (change.kind === 'undo') {
+            engine.interaction.select('n2', 'add');
+            throw new Error('adaptive-undo-boom');
+          }
+        },
+      },
+      onFrame(frameId) {
+        if (frameId === 2 && swappedTx?.ok) {
+          engine.placement!.undo(swappedTx.transaction);
+        }
+      },
+    });
+    try {
+      tick();
+      expect(engine.getStats().frameId).toBe(1);
+      engine.interaction.setFocus('n0');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        swappedTx = engine.placement!.swap('n0', 'n1', 0);
+        expect(swappedTx).toMatchObject({ ok: true });
+        tick();
+      });
+      expect(() => engine.interaction.select('n0')).toThrow('adaptive-undo-boom');
+      expect(engine.placement!.revision).toBe(2);
+      expect(engine.interaction.selection).toContain('n2');
+      tick();
+      expect(engine.getStats().frameId).toBe(3);
+      engine.panBy(1, 0);
+      tick();
+      expect(engine.getStats().frameId).toBe(4);
+      expect(readActivePosInSet()).toBe('1');
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 4. Nested swap + draw inside interaction.subscribe during outer frame 2 flush delivers
+  //    onFrame(3) exactly once (never duplicating frame 3 after outer flush returns).
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, tick } = makeHarness();
+    let secondTx:
+      ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
+    const seen: Array<{
+      frameId: number;
+      revision: number;
+      presentedCamera: boolean;
+      undoOk?: boolean;
+    }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'nested-swap-single-onframe',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        const entry: {
+          frameId: number;
+          revision: number;
+          presentedCamera: boolean;
+          undoOk?: boolean;
+        } = {
+          frameId,
+          revision: engine.placement!.revision,
+          presentedCamera: engine.getPresentedCamera() !== null,
+        };
+        if (frameId === 3 && secondTx?.ok) {
+          entry.undoOk = engine.placement!.undo(secondTx.transaction).ok;
+        }
+        seen.push(entry);
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        secondTx = engine.placement!.swap('n0', 'n2', 1);
+        expect(secondTx).toMatchObject({ ok: true });
+        tick();
+      });
+      tick();
+      expect(seen.map((e) => e.frameId)).toEqual([1, 3]);
+      expect(seen[1]).toEqual({
+        frameId: 3,
+        revision: 2,
+        presentedCamera: true,
+        undoOk: true,
+      });
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 5. Free move released before its preview frame still commits once the confirming frame
+  //    renders while accessibility is publishing (describeTarget triggering a nested draw).
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, tick, setHitTarget } = makeHarness();
+    const changes: string[] = [];
+    let nestedTickPending = false;
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          if (nestedTickPending) {
+            nestedTickPending = false;
+            tick();
+          }
+          return target.id;
+        },
+      },
+      placement: {
+        baseKey: 'free-move-release-during-publish',
+        canMove: () => true,
+        onChange(change) {
+          changes.push(change.kind);
+          onChangeIdle.push(engine.getStats().idle);
+        },
+      },
+    });
+    const onChangeIdle: boolean[] = [];
+    try {
+      tick();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const probePlacement = prepareScene(snap, world, 'free-slot-probe', {
+        placement: { baseKey: 'free-slot-probe', canMove: () => true },
+      }).placement!;
+      const originSlot = probePlacement.slotFor('n0')!;
+      let freeWorld: { u: number; v: number } | undefined;
+      for (let localU = 0; localU < 10 && !freeWorld; localU++) {
+        for (let localV = 0; localV < 10 && !freeWorld; localV++) {
+          const slot = { ...originSlot, localU, localV };
+          if (probePlacement.check('n0', slot) === null) {
+            freeWorld = probePlacement.world(slot);
+          }
+        }
+      }
+      expect(freeWorld).toBeDefined();
+      const pt = {
+        x: cam.widthCss / 2 + (freeWorld!.u + 0.5 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + (freeWorld!.v + 0.5 - cam.centerV) * cam.zoom,
+      };
+      const dispatchPtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        a11yDoc.defaultView.dispatchEvent(ev);
+        surfaceEl.dispatchEvent(ev);
+      };
+      surfaceEl.focus();
+      expect(engine.placement!.begin('n0')).toMatchObject({ ok: true });
+      dispatchPtr('pointermove', pt.x, pt.y, 0);
+      dispatchPtr('pointerdown', pt.x, pt.y, 1);
+      // Release before the preview frame has rendered so the free move enters pending release.
+      dispatchPtr('pointerup', pt.x, pt.y, 0);
+      expect(engine.placement!.revision).toBe(0);
+      expect(changes).toEqual([]);
+      nestedTickPending = true;
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.revision).toBe(1);
+      expect(changes).toEqual(['move']);
+      expect(onChangeIdle).toEqual([false]);
+      expect(engine.placement!.cancel()).toBe(false);
+      // Consecutive frame scheduled by the deferred input flush preserves frameTimeMs continuity.
+      tick();
+      expect(engine.getStats().frameTimeMs).toBe(16);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 5b. Pre-draw hover revocation aborts submission via hoverPreparedIntact without flashing a
+  //     staged entity hover or emitting a spurious controlled onHoverChange(target).
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, draw, tick, setHitTarget } = makeHarness();
+    const baseDraw = draw.getMockImplementation()!;
+    const hoverProposals: Array<string | null> = [];
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      interaction: {
+        hover: null,
+        onHoverChange(event) {
+          hoverProposals.push(event.next?.id ?? null);
+        },
+      },
+    });
+    try {
+      tick();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const b1 = engine.interaction.getTarget('n1')!.bounds;
+      const p1 = {
+        x: cam.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam.centerV) * cam.zoom,
+      };
+      const makePtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 7,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        return ev;
+      };
+      // Start on background, then pan n1 under the pointer so Frame 2 stages n1 via prepareHover().
+      const down = makePtr('pointerdown', 10, 10, 1);
+      a11yDoc.defaultView.dispatchEvent(down);
+      surfaceEl.dispatchEvent(down);
+      expect(hoverProposals).toEqual([]);
+      engine.panBy(10 - p1.x, 10 - p1.y);
+      let abortedPreDraw = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        const upRevoke = makePtr('pointerup', 10, 10, 2);
+        upRevoke.preventDefault();
+        a11yDoc.defaultView.dispatchEvent(upRevoke);
+        abortedPreDraw = canSubmit?.() === false;
+        return abortedPreDraw ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedPreDraw).toBe(true);
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBeNull();
+      tick();
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBeNull();
+      expect(engine.getStats().idle).toBe(true);
+
+      // Complete prevented pointerup (buttons=0) mid-frame also aborts staged hover without sticking at idle.
+      const down2 = makePtr('pointerdown', 10, 10, 1);
+      a11yDoc.defaultView.dispatchEvent(down2);
+      surfaceEl.dispatchEvent(down2);
+      engine.panBy(0, 0);
+      const cam2 = engine.getPresentedCamera()!;
+      const p1Now = {
+        x: cam2.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam2.centerU) * cam2.zoom,
+        y: cam2.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam2.centerV) * cam2.zoom,
+      };
+      engine.panBy(10 - p1Now.x + 1, 10 - p1Now.y);
+      let abortedFullUp = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        const upFull = makePtr('pointerup', 10, 10, 0);
+        upFull.preventDefault();
+        a11yDoc.defaultView.dispatchEvent(upFull);
+        surfaceEl.dispatchEvent(upFull);
+        abortedFullUp = canSubmit?.() === false;
+        return abortedFullUp ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedFullUp).toBe(true);
+      expect(hoverProposals).toEqual([]);
+      tick();
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBeNull();
+      expect(engine.getStats().idle).toBe(true);
+
+      // Pre-draw non-owning revocation of a staged live background exit preserves explicit host hover.
+      const downBg = makePtr('pointerdown', 780, 580, 1);
+      a11yDoc.defaultView.dispatchEvent(downBg);
+      surfaceEl.dispatchEvent(downBg);
+      const upBg = makePtr('pointerup', 780, 580, 2);
+      a11yDoc.defaultView.dispatchEvent(upBg);
+      engine.interaction.sync({ hover: 'n1' });
+      tick();
+      expect(engine.interaction.hoveredId).toBe('n1');
+      hoverProposals.length = 0;
+      const downLiveExit = makePtr('pointerdown', 780, 580, 1);
+      a11yDoc.defaultView.dispatchEvent(downLiveExit);
+      surfaceEl.dispatchEvent(downLiveExit);
+      const upNonOwn = makePtr('pointerup', 780, 580, 2);
+      a11yDoc.defaultView.dispatchEvent(upNonOwn);
+      engine.interaction.sync({ hover: 'n1' });
+      engine.panBy(1, 0);
+      let abortedLiveExit = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        upNonOwn.preventDefault();
+        abortedLiveExit = canSubmit?.() === false;
+        return abortedLiveExit ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedLiveExit).toBe(true);
+      expect(hoverProposals).toEqual([]);
+      tick();
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBe('n1');
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 5c. Controlled explicit-LOD suppressed hover (displayedHover === null): non-owning pre-draw
+  //     revocation aborts a speculative pointer restoration without unsuppressing the highlight.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, draw, tick, setHitTarget } = makeHarness();
+    const baseDraw = draw.getMockImplementation()!;
+    const restoreProposals: Array<string | null> = [];
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      lod: { maxInstances: 500 },
+      interaction: {
+        hover: 'n1',
+        onHoverChange(event) {
+          restoreProposals.push(event.next?.id ?? null);
+        },
+      },
+    });
+    try {
+      tick();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const b1 = engine.interaction.getTarget('n1')!.bounds;
+      const p1 = {
+        x: cam.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam.centerV) * cam.zoom,
+      };
+      const makePtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 8,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        return ev;
+      };
+      // Pan n1 off-screen so controlled hover becomes suppressed (displayedHover === null).
+      engine.panBy(4000, 0);
+      tick();
+      const downOff = makePtr('pointerdown', p1.x, p1.y, 1);
+      a11yDoc.defaultView.dispatchEvent(downOff);
+      surfaceEl.dispatchEvent(downOff);
+      const upRestore = makePtr('pointerup', p1.x, p1.y, 2);
+      a11yDoc.defaultView.dispatchEvent(upRestore);
+      // Sync keeps displayedHover === null on explicit LOD while making upRestore non-owning.
+      engine.interaction.sync({ hover: 'n1' });
+      restoreProposals.length = 0;
+      engine.panBy(-4000, 0);
+      let abortedRestore = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        upRestore.preventDefault();
+        abortedRestore = canSubmit?.() === false;
+        return abortedRestore ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedRestore).toBe(true);
+      expect(restoreProposals).toEqual([]);
+      tick();
+      expect(restoreProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBe('n1');
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 5d. Controlled explicit-LOD suppressed hover (displayedHover === null): a silent coordinate
+  //     update while !pointerKnown does not strand displayedHover === null when a live pointermove
+  //     later lands on the visible hovered node.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, requestFrame, draw, tick, setHitTarget } = makeHarness();
+    const restoreProposals: Array<string | null> = [];
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      lod: { maxInstances: 500 },
+      interaction: {
+        hover: 'n1',
+        onHoverChange(event) {
+          restoreProposals.push(event.next?.id ?? null);
+        },
+      },
+    });
+    const hasHoverChunk = () =>
+      (draw.mock.calls.at(-1)?.[0]?.chunks ?? []).some((id) => id.startsWith('highlight:'));
+    try {
+      tick();
+      expect(hasHoverChunk()).toBe(true);
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const b1 = engine.interaction.getTarget('n1')!.bounds;
+      const p1 = {
+        x: cam.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam.centerV) * cam.zoom,
+      };
+      const makePtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 9,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        return ev;
+      };
+      // Pan n1 off-screen so controlled hover becomes suppressed (displayedHover === null).
+      engine.panBy(4000, 0);
+      tick();
+      expect(hasHoverChunk()).toBe(false);
+      // Transition hover while n1 is off-screen so recordHover('n1', 'sync', true) sets proposed = undefined.
+      engine.interaction.sync({ hover: null });
+      engine.interaction.sync({ hover: 'n1' });
+      // Pan n1 back on-screen; displayedHover remains null.
+      engine.panBy(-4000, 0);
+      tick();
+      expect(hasHoverChunk()).toBe(false);
+      restoreProposals.length = 0;
+      // Silent coordinate update on n1 while !pointerKnown via pointerdown focus listener calling sync({ hover: 'n1' }).
+      let syncedOnFocus = false;
+      const origFocus = surfaceEl.focus.bind(surfaceEl);
+      surfaceEl.focus = () => {
+        origFocus();
+        if (!syncedOnFocus) {
+          syncedOnFocus = true;
+          engine.interaction.sync({ hover: 'n1' });
+        }
+      };
+      const downSilent = makePtr('pointerdown', p1.x, p1.y, 1);
+      a11yDoc.defaultView.dispatchEvent(downSilent);
+      surfaceEl.dispatchEvent(downSilent);
+      expect(syncedOnFocus).toBe(true);
+      expect(hasHoverChunk()).toBe(false);
+      // Cancel tap eligibility via a non-primary touch pointerdown without touching pointerKnown or proposed.
+      const cancelTap = Object.assign(makePtr('pointerdown', 10, 10, 1), {
+        pointerId: 10,
+        pointerType: 'touch',
+        isPrimary: false,
+      });
+      a11yDoc.defaultView.dispatchEvent(cancelTap);
+      // Releasing on visible n1 (no tap selection/focus) probes needsHover('n1') and restores displayedHover without spurious onHoverChange.
+      const framesBefore = requestFrame.mock.calls.length;
+      const upLive = makePtr('pointerup', p1.x, p1.y, 0);
+      a11yDoc.defaultView.dispatchEvent(upLive);
+      surfaceEl.dispatchEvent(upLive);
+      expect(engine.interaction.selection).toEqual([]);
+      expect(engine.interaction.focusedId).toBeNull();
+      expect(requestFrame.mock.calls.length).toBeGreaterThan(framesBefore);
+      tick();
+      expect(hasHoverChunk()).toBe(true);
+      expect(restoreProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBe('n1');
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 6. Deferred onFrame preserves frameTimeMs continuity for dirtyInvalidate-only adaptive focus
+  //    refocus and controlled selection callbacks, reports idle === false throughout drain while
+  //    deferred continuity is active, and resets continuity once truly idle.
+  for (const mode of ['adaptive-refocus', 'controlled-select'] as const) {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, tick } = makeHarness();
+    let controlledSelection: readonly string[] = [];
+    const frameTimes: Array<number | null> = [];
+    const selectionCallbackIdle: Array<{ beforeSync: boolean; afterSync: boolean }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      ...(mode === 'adaptive-refocus' ? { lod: { maxInstances: 500 } } : {}),
+      ...(mode === 'controlled-select'
+        ? {
+            interaction: {
+              selection: controlledSelection,
+              onSelectionChange(event) {
+                const beforeSync = engine.getStats().idle;
+                controlledSelection = event.next;
+                engine.interaction.sync({ selection: event.next });
+                selectionCallbackIdle.push({
+                  beforeSync,
+                  afterSync: engine.getStats().idle,
+                });
+              },
+            },
+          }
+        : {}),
+      placement: {
+        baseKey: `deferred-continuity-${mode}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push(engine.getStats().frameTimeMs);
+        if (frameId === 2) {
+          if (mode === 'adaptive-refocus') {
+            engine.interaction.setFocus('n0');
+          } else {
+            engine.interaction.select('n2', 'add');
+          }
+        }
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+        tick();
+      });
+      if (mode === 'controlled-select') {
+        engine.interaction.setFocus('n1');
+      } else {
+        engine.interaction.select('n0');
+      }
+      if (mode === 'controlled-select') {
+        expect(selectionCallbackIdle).toEqual([{ beforeSync: false, afterSync: false }]);
+      }
+      tick();
+      expect(frameTimes).toEqual([null, null, 16]);
+      expect(engine.getStats().idle).toBe(true);
+      // Resuming from idle must report null frameTimeMs again.
+      engine.panBy(1, 0);
+      tick();
+      expect(frameTimes[3]).toBeNull();
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 7. Reentrant renderFrame isolation: (a) an aborted offscreen nested frame does not blank an
+  //    already-committed outer frame, and (b) a flight completed on a nested frame does not get
+  //    re-invalidated by the outer frame's stale animated flag.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { hostEl, host, draw, tick } = makeHarness();
+    let abortNextDraw = false;
+    const baseDraw = draw.getMockImplementation()!;
+    draw.mockImplementation((frame, blend) => {
+      if (abortNextDraw) {
+        abortNextDraw = false;
+        return false;
+      }
+      return baseDraw(frame, blend);
+    });
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-aborted-nested-frame',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    try {
+      tick();
+      expect(engine.getStats().frameId).toBe(1);
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        abortNextDraw = true;
+        tick();
+      });
+      tick();
+      expect(engine.getStats().frameId).toBe(2);
+      expect(engine.getPresentedCamera()).not.toBeNull();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      );
+      expect((canvasEl?.style as { visibility?: string } | undefined)?.visibility).not.toBe(
+        'hidden',
+      );
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, requestFrame, tick } = makeHarness();
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-flight-complete-no-extra-raf',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      engine.flyTo({ centerU: 4, centerV: 4, zoom: 60 }, 50);
+      let ran = false;
+      let rafAfterNested = 0;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        // Complete the flight on the nested frame 3 so outer frame 2's animated flag is stale.
+        tick(100);
+        rafAfterNested = requestFrame.mock.calls.length;
+      });
+      tick(16);
+      expect(engine.getStats().frameId).toBe(3);
+      expect(requestFrame.mock.calls.length).toBe(rafAfterNested);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 8. Reentrant renderFrame continuity: (a) a nested frame committed during a committed outer
+  //    frame preserves frameTimeMs continuity for both the nested frame and a follow-up frame
+  //    scheduled before the outer frame exits, and (b) an aborted nested frame does not clobber
+  //    continuity for the outer frame's follow-up frame.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, tick } = makeHarness();
+    const frameTimes: Array<{ frameId: number; frameTimeMs: number | null }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-frame-continuity',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push({ frameId, frameTimeMs: engine.getStats().frameTimeMs });
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        engine.panBy(1, 0);
+        tick(16);
+        // Schedule frame 4 after nested frame 3 has already exited its inner finally.
+        engine.panBy(1, 0);
+      });
+      // Outer frame 2 resumes from idle, then nested frame 3 runs inside committedPresentation.flush().
+      tick(16);
+      // Frame 4 scheduled before outer frame 2 exits must stay continuous from frame 3.
+      tick(16);
+      expect(engine.getStats().idle).toBe(true);
+      // Resuming from idle again must report null.
+      engine.panBy(1, 0);
+      tick(16);
+      expect(frameTimes).toEqual([
+        { frameId: 1, frameTimeMs: null },
+        { frameId: 3, frameTimeMs: 16 },
+        { frameId: 4, frameTimeMs: 16 },
+        { frameId: 5, frameTimeMs: null },
+      ]);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, draw, tick } = makeHarness();
+    let abortNextDraw = false;
+    const baseDraw = draw.getMockImplementation()!;
+    draw.mockImplementation((frame, blend) => {
+      if (abortNextDraw) {
+        abortNextDraw = false;
+        return false;
+      }
+      return baseDraw(frame, blend);
+    });
+    const frameTimes: Array<{ frameId: number; frameTimeMs: number | null }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-aborted-frame-continuity',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push({ frameId, frameTimeMs: engine.getStats().frameTimeMs });
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        abortNextDraw = true;
+        tick(16);
+        engine.panBy(1, 0);
+      });
+      tick(16);
+      tick(16);
+      expect(frameTimes).toEqual([
+        { frameId: 1, frameTimeMs: null },
+        { frameId: 2, frameTimeMs: null },
+        { frameId: 3, frameTimeMs: 32 },
+      ]);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 9. Deferred post-frame closures release scene bindings and reset idle across webglcontextlost
+  //    followed by offline setScene inside drain().
+  {
+    v8.setFlagsFromString('--expose_gc');
+    const runGc = vm.runInNewContext('gc') as () => void;
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    let nowMs = 0;
+    const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      requestAnimationFrame: requestFrame,
+      cancelAnimationFrame() {},
+      Document: MountA11yDoc,
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      Node: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const size = { width: 800, height: 600 };
+    vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+      resize(size.width, size.height);
+      return {
+        readSize: () => size,
+        readInputScale: () => null,
+        sizeIsCurrent: () => true,
+        writeBackingSize: (_, out) => Object.assign(out, size),
+      };
+    });
+    const base = renderer();
+    let backendState: RenderBackendState = 'ready';
+    let contextLost = false;
+    let notifyBackendState: ((state: RenderBackendState) => void) | undefined;
+    const batch = (
+      apply: () => void,
+      _onlyIfMutated?: boolean,
+      publish?: (online: boolean) => void,
+    ) => {
+      const before = base.pages.size;
+      apply();
+      publish?.(backendState === 'ready' && !contextLost);
+      return before - base.pages.size;
+    };
+    vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce((_canvas, opts) => {
+      notifyBackendState = opts?.onStateChange;
+      return {
+        ...base,
+        get state() {
+          return backendState;
+        },
+        get contextLost() {
+          return contextLost;
+        },
+        batchSceneChunks: batch,
+        commitSceneChunks: batch,
+        visitPages() {
+          throw new Error('Progressive graphs have no ground labels');
+        },
+        error: null,
+        gpuRenderer: null,
+        chunkUploads: 0,
+        previewChunkUploads: 0,
+        attributeUploadBytes: 0,
+        setTemplate() {},
+        setMaterialAtlas() {},
+        patchInstances() {},
+        resizeDrawingBuffer() {
+          return false;
+        },
+        hasBindings: () => false,
+        didEnterResolve: () => false,
+        interruptDraw() {},
+        dispose() {
+          backendState = 'disposed';
+        },
+        draw: () => true,
+        submittedInstances: 0,
+      };
+    });
+    const makeSnap = (nodes: readonly string[]) =>
+      packScene(
+        layoutGraph(
+          {
+            containers: [{ id: 'root', parentId: null }],
+            nodes: nodes.map((id) => ({ id, containerId: 'root' })),
+            landmarks: [],
+            edges: [],
+          },
+          { minFreeSlots: 1 },
+        ),
+      );
+    const tick = (deltaMs = 16) => {
+      nowMs += deltaMs;
+      requestFrame.mock.calls.at(-1)![0]();
+    };
+    let snap1Ref!: WeakRef<object>;
+    const snap2 = makeSnap(['a0', 'b0']);
+    let describeTickArmed = false;
+    let triggerOfflineReplace = false;
+    let restored = false;
+    const restoredDescribeIdle: boolean[] = [];
+    const onFrameIds: number[] = [];
+
+    const mountWithSnap1 = () => {
+      const snap1 = makeSnap(['a0', 'a1']);
+      snap1Ref = new WeakRef(snap1);
+      return mount(hostEl as unknown as HTMLElement, {
+        scene: snap1,
+        accessibility: {
+          describeTarget(target) {
+            if (restored) {
+              restoredDescribeIdle.push(engine.getStats().idle);
+            }
+            if (describeTickArmed) {
+              describeTickArmed = false;
+              tick(16);
+            }
+            if (triggerOfflineReplace) {
+              triggerOfflineReplace = false;
+              contextLost = true;
+              backendState = 'lost';
+              notifyBackendState?.('lost');
+              engine.setScene(snap2);
+            }
+            return target.id;
+          },
+        },
+        onFrame(frameId) {
+          onFrameIds.push(frameId);
+        },
+      });
+    };
+
+    const engine = mountWithSnap1();
+    try {
+      tick(16);
+      expect(onFrameIds).toEqual([1]);
+      engine.panBy(1, 0);
+      describeTickArmed = true;
+      triggerOfflineReplace = true;
+      engine.interaction.setFocus('a0');
+      expect(engine.getStats().state).toBe('lost');
+      expect(onFrameIds).toEqual([1]);
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        runGc();
+      }
+      expect(snap1Ref.deref()).toBeUndefined();
+
+      restored = true;
+      contextLost = false;
+      backendState = 'ready';
+      notifyBackendState?.('ready');
+      expect(restoredDescribeIdle.length).toBeGreaterThan(0);
+      expect(restoredDescribeIdle.every((idle) => idle === true)).toBe(true);
+      expect(onFrameIds).toEqual([1]);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 10. Nested renderFrame hitting !confirmSurfaceSize() (deferredSurfaceFrame) preserves
+  //     frameTimeMs continuity across ResizeObserver delivery for both direct and deferred onFrame,
+  //     while resize(0, 0) / setScene(null) keep getStats().idle === false throughout the callback
+  //     and reset frameTimeMs continuity to null on recovery.
+  for (const scenario of [
+    'direct-deferred-surface',
+    'deferred-surface-without-invalidate',
+    'direct-zero-resize',
+    'deferred-zero-resize',
+    'deferred-zero-settles-idle',
+    'deferred-clear-scene',
+  ] as const) {
+    const deferredMode =
+      scenario !== 'direct-deferred-surface' && scenario !== 'direct-zero-resize';
+    const zeroResize =
+      scenario === 'direct-zero-resize' ||
+      scenario === 'deferred-zero-resize' ||
+      scenario === 'deferred-zero-settles-idle';
+    const clearScene = scenario === 'deferred-clear-scene';
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    let nowMs = 0;
+    const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      requestAnimationFrame: requestFrame,
+      cancelAnimationFrame() {},
+      Document: MountA11yDoc,
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      Node: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const size = { width: 800, height: 600 };
+    let currentSize = true;
+    let triggerResize!: (width: number, height: number) => void;
+    vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+      triggerResize = resize;
+      resize(size.width, size.height);
+      return {
+        readSize: () => size,
+        readInputScale: () => null,
+        sizeIsCurrent: () => currentSize,
+        writeBackingSize: (_, out) => Object.assign(out, size),
+      };
+    });
+    const base = renderer();
+    const batch = (
+      apply: () => void,
+      _onlyIfMutated?: boolean,
+      publish?: (online: boolean) => void,
+    ) => {
+      const before = base.pages.size;
+      apply();
+      publish?.(true);
+      return before - base.pages.size;
+    };
+    vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce(() => ({
+      ...base,
+      batchSceneChunks: batch,
+      commitSceneChunks: batch,
+      visitPages() {
+        throw new Error('Progressive graphs have no ground labels');
+      },
+      error: null,
+      gpuRenderer: null,
+      chunkUploads: 0,
+      previewChunkUploads: 0,
+      attributeUploadBytes: 0,
+      setTemplate() {},
+      setMaterialAtlas() {},
+      patchInstances() {},
+      resizeDrawingBuffer() {
+        return false;
+      },
+      hasBindings: () => false,
+      didEnterResolve: () => false,
+      interruptDraw() {},
+      dispose() {},
+      draw: () => true,
+      submittedInstances: 0,
+    }));
+    const tick = (deltaMs = 16) => {
+      nowMs += deltaMs;
+      requestFrame.mock.calls.at(-1)![0]();
+    };
+    const frameTimes: Array<{ frameId: number; frameTimeMs: number | null }> = [];
+    let idleInsideCallback: boolean | undefined;
+    const engine = mount(hostEl as unknown as HTMLElement, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: `deferred-surface-frame-${scenario}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push({ frameId, frameTimeMs: engine.getStats().frameTimeMs });
+        if (frameId === 2) {
+          if (zeroResize) {
+            size.width = 0;
+            size.height = 0;
+            triggerResize(0, 0);
+            idleInsideCallback = engine.getStats().idle;
+            if (scenario !== 'deferred-zero-settles-idle') {
+              size.width = 800;
+              size.height = 600;
+              triggerResize(800, 600);
+            }
+          } else if (clearScene) {
+            engine.setScene(null);
+            idleInsideCallback = engine.getStats().idle;
+          } else {
+            if (!deferredMode) {
+              engine.panBy(1, 0);
+            }
+            // In deferredMode, skip panBy so continuous === false && deferredContinueFrameId === 2
+            // when nested tick sets deferredSurfaceFrame = true, directly exercising preserveDeferredContinuity.
+            currentSize = false;
+            tick(8);
+          }
+        }
+      },
+    });
+    try {
+      tick(16);
+      if (deferredMode) {
+        engine.interaction.setFocus('n0');
+        let ran = false;
+        const unsub = engine.interaction.subscribe(() => {
+          if (ran) {
+            return;
+          }
+          ran = true;
+          unsub();
+          expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+          tick(16);
+        });
+        engine.interaction.select('n0');
+      } else {
+        engine.panBy(1, 0);
+        tick(16);
+      }
+      if (scenario === 'deferred-zero-settles-idle' || clearScene) {
+        expect(idleInsideCallback).toBe(false);
+        expect(engine.getStats().idle).toBe(true);
+      } else if (zeroResize) {
+        expect(idleInsideCallback).toBe(false);
+        expect(engine.getStats().idle).toBe(false);
+        tick(16);
+        expect(frameTimes).toEqual([
+          { frameId: 1, frameTimeMs: null },
+          { frameId: 2, frameTimeMs: null },
+          { frameId: 3, frameTimeMs: null },
+        ]);
+        expect(engine.getStats().idle).toBe(true);
+      } else {
+        expect(engine.getStats().idle).toBe(false);
+        // Deliver confirmed size via ResizeObserver; frame 3 runs immediately and keeps continuity.
+        currentSize = true;
+        nowMs += 8;
+        triggerResize(800, 600);
+        expect(frameTimes).toEqual([
+          { frameId: 1, frameTimeMs: null },
+          { frameId: 2, frameTimeMs: null },
+          { frameId: 3, frameTimeMs: 16 },
+        ]);
+        expect(engine.getStats().idle).toBe(true);
+      }
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 11. DeferredPostFrame does not retain replaced WorldPack / scene bindings across post-draw
+  //     setWorldPack (Part A: beginDeferredPostFrame without storing binding) or same-snapshot
+  //     style setScene without placement (Part B: !changingPack && !resetInput).
+  {
+    v8.setFlagsFromString('--expose_gc');
+    const runGc = vm.runInNewContext('gc') as () => void;
+    const makeA11yHost = (
+      requestFrame: ReturnType<typeof vi.fn<(callback: () => void) => number>>,
+      now: () => number,
+    ) => {
+      const a11yDoc = new MountA11yDoc();
+      a11yDoc.defaultView = Object.assign(new EventTarget(), {
+        requestAnimationFrame: requestFrame,
+        cancelAnimationFrame() {},
+        Document: MountA11yDoc,
+        DocumentFragment: class {},
+        ShadowRoot: class {},
+        HTMLElement: MountA11yElement,
+        Element: MountA11yElement,
+        Node: MountA11yElement,
+        HTMLDetailsElement: class {},
+        HTMLLabelElement: class {},
+        AbortController,
+        AbortSignal,
+        ResizeObserver: class {
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        },
+        MutationObserver: class {
+          observe() {}
+          disconnect() {}
+        },
+        setTimeout,
+        clearTimeout,
+        performance: { now },
+        matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+        getComputedStyle: () => ({
+          direction: 'ltr',
+          writingMode: 'horizontal-tb',
+          display: 'block',
+          transform: 'none',
+          scale: 'none',
+          width: '800px',
+          height: '600px',
+        }),
+      });
+      return new MountA11yElement(a11yDoc);
+    };
+
+    // Part A: post-draw setWorldPack(pack2) queues only runDeferredInputFlush without retaining
+    // binding1 / pack1's compiled specimens before any subsequent setWorldPack or drain.
+    {
+      const attachSpy = vi
+        .spyOn(a11y, 'attachRuntimeAccessibility')
+        .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+      let nowMs = 0;
+      const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+      const hostEl = makeA11yHost(requestFrame, () => nowMs);
+      const size = { width: 800, height: 600 };
+      vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+        resize(size.width, size.height);
+        return {
+          readSize: () => size,
+          readInputScale: () => null,
+          sizeIsCurrent: () => true,
+          writeBackingSize: (_, out) => Object.assign(out, size),
+        };
+      });
+      const base = renderer();
+      let armSwitchAfterNextDraw = false;
+      let switchPackOnContextCheck = false;
+      const engineRef: { current?: ReturnType<typeof mount> } = {};
+      const batch = (
+        apply: () => void,
+        _onlyIfMutated?: boolean,
+        publish?: (online: boolean) => void,
+      ) => {
+        const before = base.pages.size;
+        apply();
+        publish?.(true);
+        return before - base.pages.size;
+      };
+      const pack2 = structuredClone(Prisms);
+      vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce(() => ({
+        ...base,
+        get contextLost() {
+          if (switchPackOnContextCheck) {
+            switchPackOnContextCheck = false;
+            engineRef.current!.setWorldPack(pack2);
+          }
+          return false;
+        },
+        batchSceneChunks: batch,
+        commitSceneChunks: batch,
+        visitPages() {
+          throw new Error('Progressive graphs have no ground labels');
+        },
+        error: null,
+        gpuRenderer: null,
+        chunkUploads: 0,
+        previewChunkUploads: 0,
+        attributeUploadBytes: 0,
+        setTemplate() {},
+        setMaterialAtlas() {},
+        patchInstances() {},
+        resizeDrawingBuffer() {
+          return false;
+        },
+        hasBindings: () => false,
+        didEnterResolve: () => false,
+        interruptDraw() {},
+        dispose() {},
+        draw: () => {
+          if (armSwitchAfterNextDraw) {
+            armSwitchAfterNextDraw = false;
+            switchPackOnContextCheck = true;
+          }
+          return true;
+        },
+        submittedInstances: 0,
+      }));
+      const tick = (deltaMs = 16) => {
+        nowMs += deltaMs;
+        requestFrame.mock.calls.at(-1)![0]();
+      };
+      const engine = mount(hostEl as unknown as HTMLElement, {
+        scene: makeSnapshot(),
+        worldPack: structuredClone(Prisms),
+        placement: {
+          baseKey: 'deferred-binding-gc',
+          canMove: () => true,
+          canSwap: () => true,
+        },
+      });
+      attachSpy.mockRestore();
+      engineRef.current = engine;
+      try {
+        const specimens1Ref = (() => new WeakRef(engine.specimens))();
+        expect(specimens1Ref.deref()).toBeDefined();
+        tick(16);
+        expect(engine.getStats().frameId).toBe(1);
+
+        // Swap sets previousPlacement so Frame 2's committedPresentation.commit() sets publishing=true.
+        // Arm post-draw setWorldPack(pack2) inside draw() so beginDeferredPostFrame queues only
+        // runDeferredInputFlush without storing binding1/pack1. Check GC immediately without any
+        // extra setWorldPack call.
+        expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+        armSwitchAfterNextDraw = true;
+        tick(16);
+        expect(engine.getStats().frameId).toBe(2);
+        expect(engine.getStats().idle).toBe(false);
+        for (let i = 0; i < 6; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          runGc();
+        }
+        expect(specimens1Ref.deref()).toBeUndefined();
+      } finally {
+        attachSpy.mockRestore();
+        engine.dispose();
+      }
+    }
+
+    // Part B: Same-snapshot style setScene (!changingPack && !resetInput, no placement) inside
+    // drain with held publish must clear deferredPostFrame.binding so binding1 itself is GC'd
+    // while pendingReleases is still waiting on heldPublish.
+    {
+      const attachSpy = vi
+        .spyOn(a11y, 'attachRuntimeAccessibility')
+        .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+      let binding1Ref: WeakRef<object> | undefined;
+      const prepareSpy = vi
+        .spyOn(runtimeScene, 'prepareScene')
+        .mockImplementationOnce((...args) => {
+          const binding = prepareScene(...args);
+          binding1Ref = new WeakRef(binding);
+          return binding;
+        });
+      let nowMs = 0;
+      const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+      const hostEl = makeA11yHost(requestFrame, () => nowMs);
+      const size = { width: 800, height: 600 };
+      vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+        resize(size.width, size.height);
+        return {
+          readSize: () => size,
+          readInputScale: () => null,
+          sizeIsCurrent: () => true,
+          writeBackingSize: (_, out) => Object.assign(out, size),
+        };
+      });
+      const base = renderer();
+      let holdNextPublish = false;
+      let heldPublish: (() => void) | undefined;
+      const batch = (
+        apply: () => void,
+        _onlyIfMutated?: boolean,
+        publish?: (online: boolean) => void,
+      ) => {
+        const before = base.pages.size;
+        apply();
+        if (holdNextPublish && publish) {
+          holdNextPublish = false;
+          heldPublish = () => publish(true);
+        } else {
+          publish?.(true);
+        }
+        return before - base.pages.size;
+      };
+      vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce(() => ({
+        ...base,
+        batchSceneChunks: batch,
+        commitSceneChunks: batch,
+        visitPages() {
+          throw new Error('Progressive graphs have no ground labels');
+        },
+        error: null,
+        gpuRenderer: null,
+        chunkUploads: 0,
+        previewChunkUploads: 0,
+        attributeUploadBytes: 0,
+        setTemplate() {},
+        setMaterialAtlas() {},
+        patchInstances() {},
+        resizeDrawingBuffer() {
+          return false;
+        },
+        hasBindings: () => false,
+        didEnterResolve: () => false,
+        interruptDraw() {},
+        dispose() {},
+        draw: () => true,
+        submittedInstances: 0,
+      }));
+      const tick = (deltaMs = 16) => {
+        nowMs += deltaMs;
+        requestFrame.mock.calls.at(-1)![0]();
+      };
+      const snap = makeSnapshot();
+      let describeArmed = false;
+      const onFrameIds: number[] = [];
+      const engineRef: { current?: ReturnType<typeof mount> } = {};
+      const engine = mount(hostEl as unknown as HTMLElement, {
+        scene: snap,
+        accessibility: {
+          describeTarget(target) {
+            if (describeArmed) {
+              describeArmed = false;
+              tick(16);
+              // Same-snapshot style setScene without placement (!changingPack && !resetInput)
+              // must clear deferredPostFrame.binding before pendingReleases drains.
+              holdNextPublish = true;
+              engineRef.current!.setScene(snap, {
+                containerAccents: new Map([['root', '#22aa66']]),
+              });
+            }
+            return target.id;
+          },
+        },
+        onFrame(frameId) {
+          onFrameIds.push(frameId);
+        },
+      });
+      // Restore spies immediately so mock.results cannot hold binding1 strongly.
+      prepareSpy.mockRestore();
+      attachSpy.mockRestore();
+      engineRef.current = engine;
+      try {
+        expect(binding1Ref?.deref()).toBeDefined();
+        tick(16);
+        const beforeStyle = onFrameIds.length;
+        engine.panBy(1, 0);
+        describeArmed = true;
+        engine.interaction.setFocus('n0');
+        expect(heldPublish).toBeDefined();
+        expect(engine.getStats().idle).toBe(false);
+        for (let i = 0; i < 6; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          runGc();
+        }
+        expect(binding1Ref?.deref()).toBeUndefined();
+        heldPublish!();
+        expect(onFrameIds.length).toBe(beforeStyle);
+      } finally {
+        prepareSpy.mockRestore();
+        attachSpy.mockRestore();
+        engine.dispose();
+      }
+    }
+  }
+
+  // 12. Throwing mid-commitSceneChunks during publishScene (both before apply() and after apply()
+  //     when bound = true) clears pendingInstall in finally so replaced snapshot snap1 is GC'd
+  //     before ready handoff and failed onInstall never fires on subsequent restore.
+  for (const throwTiming of ['before-apply', 'after-apply'] as const) {
+    v8.setFlagsFromString('--expose_gc');
+    const runGc = vm.runInNewContext('gc') as () => void;
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const nowMs = 0;
+    const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      requestAnimationFrame: requestFrame,
+      cancelAnimationFrame() {},
+      Document: MountA11yDoc,
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      Node: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const size = { width: 800, height: 600 };
+    vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+      resize(size.width, size.height);
+      return {
+        readSize: () => size,
+        readInputScale: () => null,
+        sizeIsCurrent: () => true,
+        writeBackingSize: (_, out) => Object.assign(out, size),
+      };
+    });
+    const base = renderer();
+    let throwInCommit = false;
+    let notifyBackendState: ((state: RenderBackendState) => void) | undefined;
+    const batch = (
+      apply: () => void,
+      _onlyIfMutated?: boolean,
+      publish?: (online: boolean) => void,
+    ) => {
+      const before = base.pages.size;
+      if (throwInCommit && throwTiming === 'before-apply') {
+        throwInCommit = false;
+        throw new Error('commit failed');
+      }
+      apply();
+      if (throwInCommit && throwTiming === 'after-apply') {
+        throwInCommit = false;
+        throw new Error('commit failed');
+      }
+      publish?.(true);
+      return before - base.pages.size;
+    };
+    vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce((_canvas, opts) => {
+      notifyBackendState = opts?.onStateChange;
+      return {
+        ...base,
+        batchSceneChunks: batch,
+        commitSceneChunks: batch,
+        visitPages() {
+          throw new Error('Progressive graphs have no ground labels');
+        },
+        error: null,
+        gpuRenderer: null,
+        chunkUploads: 0,
+        previewChunkUploads: 0,
+        attributeUploadBytes: 0,
+        setTemplate() {},
+        setMaterialAtlas() {},
+        patchInstances() {},
+        resizeDrawingBuffer() {
+          return false;
+        },
+        hasBindings: () => false,
+        didEnterResolve: () => false,
+        interruptDraw() {},
+        dispose() {},
+        draw: () => true,
+        submittedInstances: 0,
+      };
+    });
+    let snap1Ref!: WeakRef<object>;
+    const mountInitial = () => {
+      const s1 = makeSnapshot();
+      snap1Ref = new WeakRef(s1);
+      return mount(hostEl as unknown as HTMLElement, { scene: s1 });
+    };
+    const engine = mountInitial();
+    attachSpy.mockRestore();
+    const failedOnInstall = vi.fn();
+    try {
+      expect(snap1Ref.deref()).toBeDefined();
+      throwInCommit = true;
+      expect(() =>
+        engine.setScene(makeSnapshot(), {
+          placement: {
+            baseKey: `throw-pending-install-${throwTiming}`,
+            canMove: () => true,
+            onInstall: failedOnInstall,
+          },
+        }),
+      ).toThrow('commit failed');
+      // Verify snap1 is already GC'd before ready handoff (proves finally cleared pendingInstall).
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        runGc();
+      }
+      expect(snap1Ref.deref()).toBeUndefined();
+      // Subsequent ready handoff must not invoke failedOnInstall even when apply() set bound=true.
+      notifyBackendState?.('ready');
+      expect(failedOnInstall).not.toHaveBeenCalled();
+    } finally {
+      attachSpy.mockRestore();
       engine.dispose();
     }
   }

@@ -813,7 +813,7 @@ export function prepareExplicit(
     verifySnapshotBuffers(validated.targets!);
     working = createPlacementGeometry(validated, placement);
     if (routing) {
-      placement.forEachPin((id, point) => moveRouteEnd(routing, id, point));
+      placement.forEachPosition((id, point) => moveRouteEnd(routing, id, point));
     }
   }
   return preparePages(
@@ -840,7 +840,7 @@ export function prepareExplicit(
 }
 
 interface Repack {
-  readonly moved: number;
+  readonly moved: PlacementGeometryEdit['moved'];
   readonly objects: readonly ObjectEntry[];
   readonly previous: DrawChunk;
   readonly removed: Set<string>;
@@ -859,7 +859,7 @@ function reusablePages({ previous, moved, objects }: Repack, rows: ReturnType<ty
     for (let i = first; i < end; i++) {
       const { rank } = rows[i]!;
       const address = objects[rank]!.addresses[1];
-      if (rank === moved || address.page.id !== page.coarse || address.offset !== i - first) {
+      if (moved.has(rank) || address.page.id !== page.coarse || address.offset !== i - first) {
         return;
       }
     }
@@ -1148,11 +1148,10 @@ export function preparePages(
     bounds,
     accents,
     ...resources,
-    prepareMove({ transaction, point }) {
+    prepareMove({ transaction, positions }) {
       check(!!working, 'Placement requires an editable snapshot');
-      const rank = targets.slots.get(transaction.forward.nodeId)! - targets.containerCount;
-      const geometry = working.prepare(rank, point.u, point.v);
-      const move = model?.prepareMove!(rank, point.u, point.v, geometry.addresses);
+      const geometry = working.prepare(positions);
+      const move = model?.prepareMove!(geometry.moved, geometry.addresses);
       const staged = prepareResources(world, !!summary);
       const removed = new Set<string>();
       const nextObjects = new Map<number, ObjectEntry>();
@@ -1165,12 +1164,12 @@ export function preparePages(
         world,
         (object) => nextObjects.set(object.rank, object),
         stage,
-        move && ((row) => (row === rank ? move.region : regionFor!(row))),
+        move && ((row) => move.terminals.get(row) ?? regionFor!(row)),
         true,
       );
       for (const [ci, chunk] of geometry.chunks) {
         const old = draw[ci]!;
-        const edit = { moved: rank, objects, previous: old, removed };
+        const edit = { moved: geometry.moved, objects, previous: old, removed };
         nextDraw.set(
           ci,
           prepare(chunk, namespace + ':' + ci, old.ground, resolveRows(chunk), undefined, edit),

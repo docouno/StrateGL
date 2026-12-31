@@ -64,7 +64,7 @@ export type FocusOrderKey = '[' | ']' | 'Home' | 'End';
 
 export interface FocusTraversal {
   /** Apply one accepted unit move to the installed direct traversal. */
-  move?(rank: number): void;
+  move?(ranks: readonly number[]): void;
   info(id: string, selected: boolean): FocusTargetInfo | null;
   byOrder(current: string | null, key: FocusOrderKey): string | null;
   byDirection(current: string | null, key: FocusDirection, camera: FocusCamera): string | null;
@@ -183,9 +183,9 @@ function presentedInfo(
   const parent = view.parent(slot);
   const container = target.kind === 'container';
   // Host lookups already use accepted rows. Until the frame commits, rank
-  // the moved node at its displayed corner, as either target or sibling.
+  // each moved node at its displayed corner, as either target or sibling.
   const previous = index.storage === 'snapshot' ? index.previousPlacement : undefined;
-  const { minU, minV } = previous?.rank === slot - containerCount ? previous.bounds : target.bounds;
+  const { minU, minV } = previous?.get(slot - containerCount) ?? target.bounds;
   let childCount = 0;
   let posInSet = 1;
   let setSize = 0;
@@ -218,9 +218,10 @@ function presentedInfo(
       const rank = sibling - containerCount;
       let u: number;
       let v: number;
-      if (rank === previous?.rank) {
-        u = previous.bounds.minU;
-        v = previous.bounds.minV;
+      const prior = previous?.get(rank);
+      if (prior) {
+        u = prior.minU;
+        v = prior.minV;
       } else {
         const chunkIndex = index.entityChunks[rank]!;
         if (chunkIndex !== lastChunk) {
@@ -349,10 +350,8 @@ export function focusTargetInfo(
   const targetOrigin = targetChunk.origin;
   const recordIndex = targetColumns.entityIndex[targetRow]!;
   const previous = index.previousPlacement;
-  const targetU =
-    previous?.rank === rank ? previous.bounds.minU : targetOrigin[0]! + targetColumns.u[targetRow]!;
-  const targetV =
-    previous?.rank === rank ? previous.bounds.minV : targetOrigin[1]! + targetColumns.v[targetRow]!;
+  const targetU = previous?.get(rank)?.minU ?? targetOrigin[0]! + targetColumns.u[targetRow]!;
+  const targetV = previous?.get(rank)?.minV ?? targetOrigin[1]! + targetColumns.v[targetRow]!;
   const targetFragIndex = target.fragmentIndex;
 
   const minChunk = index.fragmentMinChunk[targetFragIndex]!;
@@ -413,10 +412,7 @@ export function focusTargetInfo(
         continue;
       }
       directEntities++;
-      const prevBounds =
-        table === 'nodes' && previous !== undefined && previous.rank === columns.entityIndex[row]
-          ? previous.bounds
-          : undefined;
+      const prevBounds = table === 'nodes' ? previous?.get(columns.entityIndex[row]!) : undefined;
       const v = prevBounds ? prevBounds.minV : ov + vs[row]!;
       if (v < targetV) {
         beforeEntities++;
@@ -738,9 +734,10 @@ function sortBranchMembers(index: TargetIndex, slots: FocusSlots): SortedBranchM
       assertChunkAttached(index, ci);
       lastChunk = ci;
     }
-    if (previous !== undefined && rank === previous.rank) {
-      const u = previous.bounds.minU;
-      const v = previous.bounds.minV;
+    const prior = previous?.get(rank);
+    if (prior) {
+      const u = prior.minU;
+      const v = prior.minV;
       eU[i] = u === 0 ? 0 : u;
       eV[i] = v === 0 ? 0 : v;
       continue;
@@ -888,8 +885,9 @@ function buildFocusPreorder(
         continue;
       }
       const rank = slots.resident(containerCount + slot) - index.containerCount;
-      if (previous !== undefined && rank === previous.rank) {
-        const { minU, maxU, minV, maxV, minZ, maxHeightZ } = previous.bounds;
+      const prior = previous?.get(rank);
+      if (prior) {
+        const { minU, maxU, minV, maxV, minZ, maxHeightZ } = prior;
         writeEntry(
           containerCount + slot,
           minU + (maxU - minU) * 0.5,
@@ -998,14 +996,17 @@ function createFocusTraversal(
   const { containerCount, count } = slots;
   return { info, byOrder, byDirection, ...(positions && { move }) };
 
-  function move(rank: number): void {
-    const ci = index.entityChunks[rank]!;
-    assertChunkAttached(index, ci);
-    const { nodes, origin } = snapshot.chunks[ci]!;
-    const row = index.entityRows[rank]!;
-    const entry = orderBySlot[containerCount + rank]!;
-    positions!.move(entry, origin[0]! + nodes.u[row]! + 0.5, origin[1]! + nodes.v[row]! + 0.5);
-    entityTree.move?.(entry);
+  function move(ranks: readonly number[]): void {
+    const changes = ranks.map((rank) => {
+      const ci = index.entityChunks[rank]!;
+      assertChunkAttached(index, ci);
+      const { nodes, origin } = snapshot.chunks[ci]!;
+      const row = index.entityRows[rank]!;
+      const entry = orderBySlot[containerCount + rank]!;
+      return { entry, u: origin[0]! + nodes.u[row]! + 0.5, v: origin[1]! + nodes.v[row]! + 0.5 };
+    });
+    positions!.move(changes);
+    entityTree.move?.(changes);
   }
 
   function idAt(order: number): string {

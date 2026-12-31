@@ -26,6 +26,76 @@ const automatic = { slot: slot(1, 1), pinned: false };
 const original = { place: automatic, revision: 0, changes: [], proposals: 0 };
 const moved = { slot: slot(1, 19), pinned: true };
 
+for (const enabled of [false, true]) {
+  test(`never taps during unclassified pointer travel, placement=${enabled}`, async ({ page }) => {
+    await placementPage(page, { count: 4, enabled, swap: true });
+    const from = await point(page, 1.5, 1.5);
+    const to = await point(page, 3.5, 1.5);
+    for (const phase of ['rect', 'samples', 'return', 'nestedMove'] as const) {
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      const ran = await page.evaluate(
+        ({ from, to, phase, enabled }) => {
+          const surface = window.runtimeLab.canvas.parentElement!;
+          const event = (p: typeof to, up = false) =>
+            new PointerEvent(up ? 'pointerup' : 'pointermove', {
+              bubbles: true,
+              composed: true,
+              cancelable: true,
+              pointerType: 'mouse',
+              pointerId: 1,
+              isPrimary: true,
+              clientX: p.x,
+              clientY: p.y,
+              buttons: up ? 0 : 1,
+            });
+          let released = false;
+          const release = () => {
+            if (!released) {
+              released = true;
+              surface.dispatchEvent(event(from, phase !== 'nestedMove'));
+            }
+          };
+          const inside = { x: from.x + 2, y: from.y };
+          const move = event(phase === 'return' ? from : phase === 'rect' || enabled ? to : inside);
+          if (phase === 'rect') {
+            const rect = surface.getBoundingClientRect.bind(surface);
+            surface.getBoundingClientRect = () => {
+              release();
+              return rect();
+            };
+          } else {
+            Object.defineProperty(move, 'getCoalescedEvents', {
+              value: () => {
+                release();
+                return phase === 'nestedMove' && enabled ? [] : [event(to), move];
+              },
+            });
+          }
+          try {
+            surface.dispatchEvent(move);
+            return released;
+          } finally {
+            if (phase === 'rect') {
+              Reflect.deleteProperty(surface, 'getBoundingClientRect');
+            }
+          }
+        },
+        { from, to, phase, enabled },
+      );
+      expect(ran, phase).toBe(true);
+      await page.mouse.up();
+      await step(page);
+      expect(await state(page), phase).toMatchObject({ proposals: 0, changes: [] });
+    }
+    // A fully classified trip at the inclusive radius is still a tap.
+    await drag(page, from, { ...from, x: from.x + 4 });
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject({ selection: ['n0'], proposals: 1, changes: [] });
+  });
+}
+
 for (const mode of ['plan', 'isometric'] as const) {
   for (const adaptive of [false, true]) {
     test(`moves directly and by pointing in ${mode} with adaptive=${adaptive}`, async ({
@@ -83,6 +153,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         from: moved,
         target: slot(3, 19),
         reason: null,
+        swap: null,
       });
       await page.mouse.click(next.x, next.y);
       await step(page);
@@ -495,7 +566,7 @@ test('waits for the last visible destination and consumes Escape on both sides o
   expect(await point(page, 1.5, 1.5)).toEqual(start);
 });
 
-test('rejects occupied, unchanged and uncovered lane destinations without click or pan', async ({
+test('rejects unapproved, unchanged and uncovered lane destinations without click or pan', async ({
   page,
 }) => {
   await placementPage(page);
@@ -514,7 +585,7 @@ test('rejects occupied, unchanged and uncovered lane destinations without click 
   const clear = await marks();
   await drag(page, start, end);
   for (const [u, v, reason, target] of [
-    [3.5, 1.5, 'occupied', slot(3, 1)],
+    [3.5, 1.5, 'denied', slot(3, 1)],
     [2.5, 19.5, 'outside', null],
     [1.5, 1.5, 'same', slot(1, 1)],
   ] as const) {
@@ -522,7 +593,7 @@ test('rejects occupied, unchanged and uncovered lane destinations without click 
     await page.mouse.move(cursor.x, cursor.y);
     await step(page);
     expect((await state(page)).preview).toMatchObject({ reason, target });
-    if (reason === 'occupied') {
+    if (reason === 'denied') {
       // The origin gets an outline. A cross reaches inside the blocked target.
       const blocked = await marks();
       expect(blocked.edge).not.toEqual(clear.edge);
@@ -891,13 +962,12 @@ test('cancels an armed click if canMove translates the surface without resizing'
   await placementPage(page, { count: 4 });
   await page.evaluate(() => {
     const { host, engine, step } = window.runtimeLab;
-    const { scene, options } = window.placementLab;
-    let calls = 0;
+    const { scene, options, previews } = window.placementLab;
     engine.setScene(scene, {
       placement: {
         ...options,
         canMove() {
-          if (++calls === 2) {
+          if (previews.at(-1)?.reason === 'denied') {
             host.style.transform = 'translateY(-96px)';
           }
           return true;
@@ -913,7 +983,7 @@ test('cancels an armed click if canMove translates the surface without resizing'
   const occupied = await point(page, 1.5, 1.5);
   await page.mouse.move(occupied.x, occupied.y);
   await step(page);
-  expect((await state(page)).preview).toMatchObject({ target: slot(1, 1), reason: 'occupied' });
+  expect((await state(page)).preview).toMatchObject({ target: slot(1, 1), reason: 'denied' });
   await page.mouse.click(occupied.x, occupied.y);
   await step(page);
   expect(await state(page)).toMatchObject({
@@ -5687,9 +5757,8 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       local.placement!.cancel();
       step();
 
-      // 7t. Coalesced pointermove cancelling an armed 'choice' gesture within TAP_RADIUS_CSS
-      // (4 px) across n3's boundary inside c1 enters navigation.ts's coalesced-cancel branch
-      // and updates hover to the final event target ('n3') instead of sticking on 'c1'.
+      // 7t. Leaving n3 within the tap radius cancels the choice on an
+      // intermediate sample. Hover still belongs to the final point in c1.
       local.interaction.sync({ hover: null });
       step();
       step();
@@ -5718,7 +5787,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         pointerId: 116,
         pointerType: 'mouse',
         isPrimary: true,
-        clientX: edgeClient.x + 2,
+        clientX: edgeClient.x - 2,
         clientY: edgeClient.y,
       });
       Object.defineProperty(coalesced, 'getCoalescedEvents', {
@@ -6405,7 +6474,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     },
     coalescedChoiceCancel: {
       cancelledAfter: true,
-      hover: 'n3',
+      hover: 'c1',
       idle: true,
     },
     publishingSampleEdge: {

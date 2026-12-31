@@ -332,7 +332,7 @@ main:has(> .placement-panel) {
   max-height: calc(100% - var(--hud-gap) - 70px);
   overflow: auto;
   width: min(300px, calc(100vw - 32px));
-  padding: 12px;
+  padding: 6px 12px;
   font-size: 13px;
   background: var(--panel);
   border: 1px solid var(--stroke);
@@ -355,14 +355,21 @@ main:has(> .placement-panel) {
 .placement-panel .placement-actions,
 .controls .placement-actions {
   display: grid;
-  gap: 10px;
+  gap: 4px;
   padding: 0;
   margin: 0;
   min-width: 0;
   border: 0;
 }
 .controls .placement-actions {
+  gap: 10px;
   margin: 12px 0 16px;
+}
+/* Keep the panel and Assets list clear of layout shifts as a one-line hint
+   becomes a pair of destinations under a stationary pointer. */
+.placement-panel .placement-feedback [role='status'] span,
+.panel > .placement-feedback [role='status'] span {
+  min-height: 2lh;
 }
 /* Keep the focus ring and the surrounding row clear of the scroll edge. */
 .placement-actions :focus-visible {
@@ -405,6 +412,9 @@ main:has(> .placement-panel) {
   gap: 4px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+.placement-feedback [role='status'] span {
+  white-space: pre-line;
 }
 .placement-actions strong {
   color: var(--text);
@@ -517,13 +527,12 @@ main > .workbench-error {
   }
   /* Keep a focused command, its result and a two-line warning together. */
   .placement-panel {
-    padding-block: 6px;
     font-size: 12px;
-    line-height: 1.25;
+    line-height: 1.1;
   }
   .placement-panel .placement-actions,
   .placement-panel .placement-feedback [role='status'] {
-    gap: 2px;
+    gap: 1px;
   }
   .placement-panel ~ .perf-hud .perf-hud-metrics {
     padding-block: 4px;
@@ -579,10 +588,10 @@ main > .workbench-error {
     z-index: 4;
   }
   .controls .placement-actions,
-  .placement-actions .placement-feedback [role='status'] {
+  .controls .placement-feedback [role='status'] {
     gap: 2px;
     font-size: 12px;
-    line-height: 1.25;
+    line-height: 1.1;
   }
 }
 @media (max-width: 560px) {

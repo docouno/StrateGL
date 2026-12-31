@@ -1,6 +1,11 @@
 import { check } from '../guards.js';
 import type { CameraView } from '../viewport/camera.js';
-import { acceptsSurfaceKey, type Surface, type SurfaceKeys } from '../viewport/surface-events.js';
+import {
+  acceptsSurfaceKey,
+  pathHasControl,
+  type Surface,
+  type SurfaceKeys,
+} from '../viewport/surface-events.js';
 import {
   acceptsKeyboardInput,
   awaitingFocus,
@@ -505,6 +510,7 @@ function createAccessibility(
   let unsubscribe: () => void = noop;
   const abort = new view.AbortController();
   const listenerOptions = { signal: abort.signal };
+  const escapeShadowRoots: WeakRef<ShadowRoot>[] = [];
   const borrowed: Array<readonly [string, string | null]> = [];
 
   let index = getControllerTargetIndex(controller);
@@ -519,6 +525,7 @@ function createAccessibility(
   let placement = placementVersion(index);
   let traversal = installedTraversal(index);
   let cancelledWithEscape = false;
+  let handledEscape: WeakSet<KeyboardEvent> | undefined;
   let fallbackIndex: TargetIndex | undefined;
   let fallbackScanWork = 0;
   let refreshing = false;
@@ -547,6 +554,12 @@ function createAccessibility(
     unsubscribe = unsub;
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
     surface.addEventListener('keydown', keydown, listenerOptions);
+    if (cancelPlacement) {
+      view.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
+      doc.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
+      surface.addEventListener('focus', syncEscapeShadowRoots, listenerOptions);
+      syncEscapeShadowRoots();
+    }
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
     // Finish attaching input before the first description. A nested scene
@@ -753,7 +766,56 @@ function createAccessibility(
 
   // Revocation can happen inside a description or formatter, before refresh
   // is allowed to recurse. Remove both the DOM and its source immediately.
+  function hasEscapeShadowRoot(root: ShadowRoot): boolean {
+    for (const ref of escapeShadowRoots) {
+      if (ref.deref() === root) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function syncEscapeShadowRoots(): void {
+    if (disposed || !cancelPlacement) {
+      return;
+    }
+    let rootNode = surface.getRootNode();
+    if (!(rootNode instanceof view.ShadowRoot)) {
+      if (escapeShadowRoots.length > 0) {
+        for (const ref of escapeShadowRoots) {
+          const root = ref.deref();
+          if (root) {
+            root.removeEventListener('keydown', captureEscape, true);
+          }
+        }
+        escapeShadowRoots.length = 0;
+      }
+      return;
+    }
+    const next: ShadowRoot[] = [];
+    while (rootNode instanceof view.ShadowRoot) {
+      next.push(rootNode);
+      rootNode = rootNode.host.getRootNode();
+    }
+    for (let i = escapeShadowRoots.length - 1; i >= 0; i--) {
+      const root = escapeShadowRoots[i]!.deref();
+      if (!root) {
+        escapeShadowRoots.splice(i, 1);
+      } else if (!next.includes(root)) {
+        root.removeEventListener('keydown', captureEscape, true);
+        escapeShadowRoots.splice(i, 1);
+      }
+    }
+    for (const root of next) {
+      if (!hasEscapeShadowRoot(root)) {
+        root.addEventListener('keydown', captureEscape, true);
+        escapeShadowRoots.push(new WeakRef(root));
+      }
+    }
+  }
+
   function resetGraph(): void {
+    syncEscapeShadowRoots();
     revision++;
     announcementRevision++;
     index = getControllerTargetIndex(controller);
@@ -858,6 +920,7 @@ function createAccessibility(
   }
 
   function syncDom(notify: boolean, fallback: boolean): void {
+    syncEscapeShadowRoots();
     const owner = revision;
     const nextIndex = getControllerTargetIndex(controller);
     const nextSnapshot = nextIndex?.snapshot ?? controller.snapshot;
@@ -883,7 +946,7 @@ function createAccessibility(
       // The visible IDs and owners can stay unchanged even when their
       // traversal order, directional neighbors and descriptions change.
       if (traversal?.move) {
-        traversal.move(nextIndex.movedRank!);
+        traversal.move(nextIndex.movedRanks!);
       } else {
         traversal = undefined;
       }
@@ -1115,6 +1178,7 @@ function createAccessibility(
   }
 
   function resetIntent(): void {
+    syncEscapeShadowRoots();
     pending = null;
     cancelledWithEscape = false;
   }
@@ -1122,7 +1186,69 @@ function createAccessibility(
   function resetKeyIntent(event: KeyboardEvent): void {
     if (!event.repeat) {
       pending = null;
-      cancelledWithEscape = false;
+      if (!handledEscape?.has(event)) {
+        cancelledWithEscape = false;
+      }
+    }
+  }
+
+  function acceptsEscapeTarget(event: KeyboardEvent): boolean {
+    if (event.defaultPrevented || event.isComposing || !surface.matches(':focus')) {
+      return false;
+    }
+    const path = event.composedPath();
+    if (path[0] === surface) {
+      return !pathHasControl(path, view) && (keys?.accepts(event) ?? true);
+    }
+    let node = surface.getRootNode();
+    while (node instanceof view.ShadowRoot) {
+      if (node.mode === 'closed' && path[0] === node.host) {
+        const ancestors: EventTarget[] = [];
+        let current: Node | null = surface;
+        while (current && current !== node.host) {
+          ancestors.push(current);
+          if (current instanceof view.Element && current.assignedSlot) {
+            current = current.assignedSlot;
+          } else {
+            current = current instanceof view.ShadowRoot ? current.host : current.parentNode;
+          }
+        }
+        ancestors.push(...path);
+        return !pathHasControl(ancestors, view) && (keys?.accepts(event) ?? true);
+      }
+      node = node.host.getRootNode();
+    }
+    return false;
+  }
+
+  function captureEscape(raw: Event): void {
+    const event = raw as KeyboardEvent;
+    if (!cancelPlacement || handledEscape?.has(event)) {
+      return;
+    }
+    const unmodified = !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
+    if (event.key !== 'Escape' || !unmodified) {
+      if (!event.repeat && surface.matches(':focus')) {
+        cancelledWithEscape = false;
+      }
+      return;
+    }
+    const owner = getControllerTargetIndex(controller);
+    if (!acceptsEscapeTarget(event) || !acceptsKeyboardInput(controller) || owner?.view === null) {
+      return;
+    }
+    (handledEscape ??= new WeakSet()).add(event);
+    if (!event.repeat) {
+      try {
+        cancelledWithEscape = cancelPlacement();
+      } catch (error) {
+        cancelledWithEscape = true;
+        event.preventDefault();
+        throw error;
+      }
+    }
+    if (cancelledWithEscape) {
+      event.preventDefault();
     }
   }
 
@@ -1240,7 +1366,7 @@ function createAccessibility(
         break;
       case 'Escape': {
         if (unmodified && cancelPlacement) {
-          if (!repeat) {
+          if (!repeat && !handledEscape?.has(event)) {
             try {
               cancelledWithEscape = cancelPlacement();
             } catch (error) {
@@ -1272,6 +1398,13 @@ function createAccessibility(
 
   function clear(): void {
     disposed = true;
+    for (const ref of escapeShadowRoots) {
+      const root = ref.deref();
+      if (root) {
+        root.removeEventListener('keydown', captureEscape, true);
+      }
+    }
+    escapeShadowRoots.length = 0;
     const unsub = unsubscribe;
     unsubscribe = noop;
     try {

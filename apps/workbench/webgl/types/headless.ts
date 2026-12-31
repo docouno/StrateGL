@@ -117,13 +117,15 @@ import {
   type LayoutPatch,
   type LayoutTransaction,
   type LocalLayoutOptions,
-  type NodePin,
+  type NodePosition,
   type NodePlace,
   type NodeSlot,
   type PlacementErrorCode as LayoutPlacementErrorCode,
   type PlacementMode,
   type PlacementState,
   type PlacementStep,
+  type PlacementSteps,
+  type PriorPlace,
   type SceneSnapshot,
   type WorldPack as LayoutWorldPack,
 } from 'strategl/layout';
@@ -262,6 +264,8 @@ const destination: NodeSlot = { explicitContainerId: 'root', localU: 1, localV: 
 const placement: PlacementOptions = {
   baseKey: 'fixed-grid',
   canMove: (id) => id !== 'locked',
+  canSwap: (steps, action) =>
+    steps[0].nodeId !== steps[1].nodeId && (action === 'undo' || steps[0].to.pinned),
   onInstall: (active: PlacementEditor) => void active.revision,
   onPreview: (value: PlacementPreview | null) => void value?.target,
   onChange: (value: PlacementChange, active: PlacementEditor) =>
@@ -279,13 +283,21 @@ if (editor) {
   const place: NodePlace | null = getUnbound('node');
   const started: PlacementBeginResult = beginUnbound('node');
   const cancelled: boolean = editor.cancel();
+  const swap: PlacementResult = editor.swap('a', 'b', editor.revision);
+  // @ts-expect-error Exchanges require the expected revision.
+  editor.swap('a', 'b');
+  void swap;
   const result: PlacementResult = editor.move('node', destination);
   if (result.ok) {
     const tx: LayoutTransaction = result.transaction;
-    const inverse: PlacementStep = tx.inverse;
+    const steps: PlacementSteps = tx.inverse;
+    const inverse: PlacementStep = steps[0];
     const initial: PlacementState = editor.save();
     const patch: LayoutPatch = initial.patch;
-    const pins: readonly NodePin[] = patch.nodePins;
+    const displaced: readonly NodePosition[] = initial.automaticSlots;
+    const prior: PriorPlace | undefined = initial.undoOf?.[0];
+    void [displaced, prior];
+    const pins: readonly NodePosition[] = patch.nodePins;
     // @ts-expect-error Saved changes and transaction slots are immutable.
     inverse.to.slot.localV = 0;
     // @ts-expect-error The saved list is readonly.

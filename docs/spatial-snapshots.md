@@ -28,22 +28,25 @@ World coordinates use binary64 numbers. The global plan axes `u` and `v` have eq
 
 ## Save an arrangement
 
-For [editable grid scenes](engine.md#move-and-restore-a-node), keep the complete input snapshot as the base. Assign a nonempty `baseKey` to that exact layout, including ordering, geometry and layout settings. Use a new key if the base changes. The engine relies on this identity and performs no reconciliation across different inputs.
+For [editable grid scenes](engine.md#move-swap-and-restore-nodes), keep the complete input snapshot as the base. Assign a nonempty `baseKey` to that exact layout, including ordering, geometry and layout settings. Use a new key if the base changes. The engine relies on this identity and performs no reconciliation across different inputs.
 
-Import `NodeSlot`, `NodePlace`, `NodePin`, `LayoutPatch`, `PlacementState`, `PlacementStep` and `LayoutTransaction` as types from `strategl/layout` or directly alongside `PlacementEditor` from `strategl`. A slot records the lower corner in integer world units relative to the primary fragment of `explicitContainerId`. For an owner with child containers this offset includes the position of its direct field. Projection, screen size, chunk addresses and row order play no part in the slot.
+Import `NodeSlot`, `NodePlace`, `NodePosition`, `LayoutPatch`, `PlacementState`, `PriorPlace`, `PlacementStep`, `PlacementSteps` and `LayoutTransaction` as types from `strategl/layout` or directly alongside `PlacementEditor` from `strategl`. A slot records the lower corner in integer world units relative to the primary fragment of `explicitContainerId`. For an owner with child containers this offset includes the position of its direct field. Projection, screen size, chunk addresses and row order play no part in the slot.
 
-The host saves one JSON record containing the state from `engine.placement.save()` and the last accepted move transaction, or `null` after undo. Keep them together in one write.
+Save the state from `engine.placement.save()` and the last accepted move or swap transaction together in one JSON record. Store `null` in place of the transaction after undo.
 
 | State field | Meaning |
 | --- | --- |
 | `baseKey` | Host identity of the input layout |
-| `revision` | Safe integer starting at zero, increasing once per move or undo |
-| `patch.nodePins` | One slot with a `nodeId` per pinned node, sorted by ID in code unit order |
-| `undoOf` | The last moved ID and its previous place, or `null` when no move can be undone |
+| `revision` | Safe integer starting at zero, increasing once per move, swap or undo |
+| `patch.nodePins` | One `NodePosition` per pinned node, including pins at the original slot |
+| `automaticSlots` | One `NodePosition` per unpinned node away from its original slot |
+| `undoOf` | One or two prior places in participant order, or `null` when there is no undo |
 
-A node moved back to its original position by hand stays pinned. `save()` visits the pins and sorts them in O(p log p) time for p pins. To store edits incrementally, apply the accepted transaction's `forward` step to your records. Each step contains `nodeId`, `from` and `to`. Each place includes a `slot` and an independent `pinned` flag. The inverse swaps the two places. Store the new revision and undo binding in the same write.
+Both position arrays are required, even when empty. Each row adds `nodeId` to a slot. The editor sorts each array by ID in code unit order. Saving costs O(k log k) for k stored positions. An automatic node drops out of `automaticSlots` when it returns home. Moving it by hand pins it, even at its original position.
 
-To reopen, pass the saved state as `placement.initial`. Installation vacates all pinned nodes' original positions before checking the destinations together. A key mismatch, duplicate, conflict, invalid record or inconsistent undo binding throws a `PlacementError` (`code: 'invalid-initial'`, subclass of `RangeError`) before the new installation takes effect. The host owns the authenticity of the pair. The engine verifies the separate transaction when you call `undo`.
+A transaction records the `baseKey` and resulting `revision`. Its `forward` and `inverse` arrays each hold one step for a move or two for a swap, with the initiator first in both directions. Each step contains `nodeId`, `from` and `to`. Each place includes a `slot` and an independent `pinned` flag. The inverse exchanges `from` and `to` for each participant. Each `undoOf` row retains the ID and `from` of the corresponding forward step. When storing edits incrementally, apply all steps together and update the revision and undo binding in the same write.
+
+To reopen, pass the saved state as `placement.initial`. Installation vacates the original slots for the union of both arrays before checking their destinations together. A key mismatch, duplicate, conflict, invalid record or inconsistent undo binding throws a `PlacementError` (`code: 'invalid-initial'`, subclass of `RangeError`) before the new installation takes effect. The host owns the authenticity of the record. The editor verifies the separate transaction when you call `undo`. It reserves one safe revision for undo before accepting a new move or swap.
 
 The mounted editor owns its working positions. Base geometry, its revision, and separate spatial and routing indices built from that snapshot keep describing the input. Public snapshot addresses in interaction events, `getTarget`, `pickPresented` and `AttributePatch` identify the original record and chunk, even when a node crosses a chunk boundary. Read current positions from the editor and current world bounds from `getTarget`. Patches still advance the original chunk's attribute revision. Undo changes only placement and preserves later attribute edits.
 

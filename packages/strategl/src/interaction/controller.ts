@@ -229,6 +229,7 @@ interface ControllerObservers {
   readonly hover: HoverInput;
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<AccessibilityListener>;
+  displayedHover(): string | null;
   highlightTargets(): readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget>;
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
@@ -243,7 +244,9 @@ export function getHighlightTargets(
   return observers.get(controller)!.highlightTargets();
 }
 
-export function getNativeInput(controller: BaseController): Pick<ControllerObservers, 'hover'> {
+export function getNativeInput(
+  controller: BaseController,
+): Pick<ControllerObservers, 'hover' | 'displayedHover'> {
   return observers.get(controller)!;
 }
 
@@ -532,6 +535,7 @@ export interface InteractionPresentation {
   isPrepared(): boolean;
   commit(): void;
   readonly publishing: boolean;
+  readonly draining: boolean;
   /** Run even on teardown or a failed observer, after publishing any pending ARIA changes. */
   afterAccessibility(release: () => void): void;
   releasePublished(this: void): void;
@@ -622,6 +626,7 @@ export function createInteractionControllerWithLifetime(
   isHitCurrent = () => true,
   recordHover?: (id: string | null | undefined, settle?: HoverSettle, hidden?: boolean) => void,
   hasPresentation = () => true,
+  onDrainEnd?: () => void,
 ): {
   controller: ActiveController;
   presentation: InteractionPresentation;
@@ -872,8 +877,27 @@ export function createInteractionControllerWithLifetime(
   function releasePublished(): void {
     // Aborting a request can itself move focus. Publish that move before
     // another abort listener or subscriber is allowed to see the new state.
-    while (pendingReleases.length && (!dirtySubscribe || !isLive())) {
-      pendingReleases.shift()!();
+    while (
+      pendingReleases.length &&
+      ((!dirtySubscribe &&
+        !dirtyInvalidate &&
+        highlightChanges === undefined &&
+        !pendingScene?.waiting) ||
+        !isLive())
+    ) {
+      const release = pendingReleases.shift()!;
+      if (draining) {
+        try {
+          release();
+        } catch (error) {
+          if (!drainFailed) {
+            drainFailed = true;
+            drainError = error;
+          }
+        }
+      } else {
+        release();
+      }
     }
   }
 
@@ -953,6 +977,7 @@ export function createInteractionControllerWithLifetime(
         if (wasDraining || pendingScene?.waiting || !isLive()) {
           if (!wasDraining) {
             skippedAccessibility = undefined;
+            onDrainEnd?.();
           }
           if (waitingFailed) {
             throw waitingError;
@@ -976,7 +1001,10 @@ export function createInteractionControllerWithLifetime(
         !pendingScene?.waiting &&
         isLive() &&
         ((!drainFailed && eventHead < eventQueue.length) ||
-          ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
+          ((dirtyInvalidate ||
+            dirtySubscribe ||
+            highlightChanges !== undefined ||
+            pendingReleases.length > 0) &&
             (!drainFailed || recoveryPasses++ < 8)))
       ) {
         if (highlightChanges !== undefined) {
@@ -1012,11 +1040,40 @@ export function createInteractionControllerWithLifetime(
           } finally {
             refreshingAccessibilityDepth--;
           }
-          releasePublished();
-          // A description or announcement can commit a newer state. Finish
-          // publishing its highlights and ARIA tree before notifying the host.
           if (dirtySubscribe || pendingScene?.waiting) {
             dirtySubscribe = true;
+            continue;
+          }
+          let restart = false;
+          while (
+            isLive() &&
+            (pendingReleases.length > 0 || highlightChanges !== undefined || dirtyInvalidate) &&
+            (!drainFailed || recoveryPasses++ < 8)
+          ) {
+            releasePublished();
+            // A description, announcement, or deferred release can commit a newer state.
+            // Finish publishing its highlights and ARIA tree before notifying the host.
+            if (dirtySubscribe || pendingScene?.waiting) {
+              dirtySubscribe = true;
+              restart = true;
+              break;
+            }
+            if (highlightChanges !== undefined) {
+              runDrained(flushHighlights);
+            }
+            if (dirtyInvalidate) {
+              dirtyInvalidate = false;
+              if (invalidate !== undefined) {
+                runDrained(invalidate);
+              }
+            }
+            if (dirtySubscribe || pendingScene?.waiting) {
+              dirtySubscribe = true;
+              restart = true;
+              break;
+            }
+          }
+          if (restart) {
             continue;
           }
           // Subscriber exceptions cannot undo an accepted installation.
@@ -1039,6 +1096,8 @@ export function createInteractionControllerWithLifetime(
               }
             }
           }
+        } else if (pendingReleases.length > 0) {
+          releasePublished();
         } else {
           pendingScene = undefined;
           runDrained(eventQueue[eventHead++]!);
@@ -1051,6 +1110,7 @@ export function createInteractionControllerWithLifetime(
         throw drainError;
       }
     } finally {
+      const hadFailure = drainFailed;
       // A subscriber can replace the scene inside a draw or upload. Resume
       // undelivered changes when the renderer releases those bindings.
       if (pendingScene?.waiting && !drainFailed) {
@@ -1070,7 +1130,21 @@ export function createInteractionControllerWithLifetime(
       drainFailed = false;
       drainError = undefined;
       draining = false;
-      releasePublished();
+      try {
+        if (hadFailure) {
+          while (pendingReleases.length && (!pendingScene?.waiting || !isLive())) {
+            try {
+              pendingReleases.shift()!();
+            } catch {
+              // Keep the original drain error.
+            }
+          }
+        } else {
+          releasePublished();
+        }
+      } finally {
+        onDrainEnd?.();
+      }
     }
   }
 
@@ -1672,21 +1746,18 @@ export function createInteractionControllerWithLifetime(
         index.storage === 'snapshot' && highlightState instanceof PlacementHighlights,
         'Expected editable interaction',
       );
-      const moving = index.snapshot.nodes[edit.rank]!.id;
       const current = highlightState;
       const update = current.prepareMove(edit);
       check(
         !update.changes.length || highlightRevision < Number.MAX_SAFE_INTEGER,
         'Interaction highlight revision exhausted',
       );
-      const nextHover =
-        hoveredTarget?.id === moving
-          ? Object.freeze({ ...hoveredTarget, bounds: update.bounds })
-          : hoveredTarget;
-      const nextFocus =
-        focusedTarget?.id === moving
-          ? Object.freeze({ ...focusedTarget, bounds: update.bounds })
-          : focusedTarget;
+      const relocate = (target: InteractionTarget | null) => {
+        const bounds = target && update.bounds.get(target.id);
+        return target && bounds ? Object.freeze({ ...target, bounds }) : target;
+      };
+      const nextHover = relocate(hoveredTarget);
+      const nextFocus = relocate(focusedTarget);
       return () => {
         update.commit();
         hoveredTarget = nextHover;
@@ -1870,7 +1941,7 @@ export function createInteractionControllerWithLifetime(
       staged = undefined;
       initial = undefined;
       if (next.storage === 'snapshot' && next.previousPlacement) {
-        next.movedRank = next.previousPlacement.rank;
+        next.movedRanks = [...next.previousPlacement.keys()];
         next.placementRevision = placementRevision;
         next.previousPlacement = undefined;
         dirtySubscribe = true;
@@ -1914,6 +1985,9 @@ export function createInteractionControllerWithLifetime(
     },
     get publishing() {
       return dirtySubscribe || refreshingAccessibilityDepth > 0;
+    },
+    get draining() {
+      return draining;
     },
     afterAccessibility(release) {
       if (presentation.publishing) {
@@ -2203,6 +2277,7 @@ export function createInteractionControllerWithLifetime(
     hover: hoverInput,
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
+    displayedHover: () => (staged ? staged.displayedHover : displayedHover),
     highlightTargets: () =>
       highlightState instanceof PlacementHighlights ? highlightState.map : highlightState.targets,
     hasPresentation: () => hasPresentation() && !awaitingPlacement(),

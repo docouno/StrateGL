@@ -7,13 +7,15 @@ import type {
   PlacementModel,
   PlacementReason,
   PlacementState,
+  PlacementStep,
+  PlacementSteps,
 } from '../layout/placement.js';
 import type { ExplicitSceneBinding } from './scene.js';
 
 export type { PlacementReason };
 
 export interface PlacementChange {
-  readonly kind: 'move' | 'undo';
+  readonly kind: 'move' | 'swap' | 'undo';
   readonly transaction: LayoutTransaction;
 }
 
@@ -29,19 +31,26 @@ export interface PlacementPreview {
   readonly from: NodePlace;
   readonly target: NodeSlot | null;
   readonly reason: PlacementReason | null;
+  /** Both resulting places when the host permits this exchange. */
+  readonly swap: readonly [PlacementStep, PlacementStep] | null;
 }
 
 export interface PlacementOptions {
   /** Identity of the complete, unchanged input layout, assigned by the host. */
   readonly baseKey: string;
   readonly initial?: PlacementState;
-  /** Called again immediately before accepting a move or an undo. */
+  /** Required for each participant, including on undo. */
   readonly canMove: (nodeId: string) => boolean;
+  /** Exchanges require explicit permission in addition to canMove for both nodes. */
+  readonly canSwap?: (
+    steps: readonly [PlacementStep, PlacementStep],
+    action: 'swap' | 'undo',
+  ) => boolean;
   /** Called once synchronously after this installation binds, before interaction subscribers run. */
   readonly onInstall?: (editor: PlacementEditor) => void;
   /** Receives the latest preview, or null when it clears. A preview never moves a node. */
   readonly onPreview?: (preview: PlacementPreview | null) => void;
-  /** Called once per accepted step, with the active editor available to save before preview cleanup. */
+  /** Called once per accepted transaction, with the active editor available to save before preview cleanup. */
   readonly onChange?: (change: PlacementChange, editor: PlacementEditor) => void;
 }
 
@@ -55,7 +64,9 @@ export interface PlacementEditor {
   cancel(this: void): boolean;
   /** A known destination can be offscreen. Wait for a draw between steps. */
   move(this: void, nodeId: string, destination: NodeSlot): PlacementResult;
-  /** Restore the previous place and pin status of the latest accepted move. */
+  /** Exchange two known nodes at this installation's expected revision. */
+  swap(this: void, nodeId: string, otherId: string, expectedRevision: number): PlacementResult;
+  /** Restore all prior places and pin states of the latest accepted move or swap. */
   undo(this: void, transaction: LayoutTransaction): PlacementResult;
   save(this: void): PlacementState;
 }
@@ -71,15 +82,17 @@ export function readPlacementOptions(value?: PlacementOptions): PlacementOptions
     return;
   }
   check(hasPlainObject(value), 'Invalid placement options');
-  const { baseKey, initial, canMove, onInstall, onPreview, onChange } = value;
+  const { baseKey, initial, canMove, canSwap, onInstall, onPreview, onChange } = value;
   check(typeof baseKey === 'string' && baseKey.length > 0, 'Invalid placement baseKey');
   check(typeof canMove === 'function', 'Placement requires canMove');
+  check(canSwap === undefined || typeof canSwap === 'function', 'Invalid placement canSwap');
   check(onInstall === undefined || typeof onInstall === 'function', 'Invalid placement onInstall');
   check(onPreview === undefined || typeof onPreview === 'function', 'Invalid placement onPreview');
   check(onChange === undefined || typeof onChange === 'function', 'Invalid placement onChange');
   return {
     baseKey,
     canMove,
+    ...(canSwap && { canSwap }),
     ...(initial === undefined ? {} : { initial }),
     ...(onInstall && { onInstall }),
     ...(onPreview && { onPreview }),
@@ -94,7 +107,19 @@ interface PendingDrop {
 }
 
 export interface PlacementCommands {
-  allow(this: void, nodeId: string): boolean;
+  checkMove(this: void, nodeId: string): PlacementReason | undefined;
+  checkSwap(
+    this: void,
+    steps: readonly [PlacementStep, PlacementStep],
+    current: () => boolean,
+  ): PlacementReason | undefined;
+  swap(
+    this: void,
+    nodeId: string,
+    otherId: string,
+    revision: number,
+    drop: PendingDrop,
+  ): PlacementResult;
   move(this: void, nodeId: string, target: NodeSlot, drop: PendingDrop): PlacementResult;
 }
 
@@ -112,11 +137,33 @@ interface PlacementRuntimeHost {
   publish(binding: ExplicitSceneBinding, draft: PlacementDraft, accepted: () => void): void;
 }
 
-function allowed(canMove: PlacementOptions['canMove'], nodeId: string): boolean {
+function allowed(policy: () => boolean): boolean {
   try {
-    return canMove(nodeId) === true;
+    return policy() === true;
   } catch {
     return false;
+  }
+}
+
+function authorize(
+  { canMove, canSwap }: PlacementOptions,
+  steps: PlacementSteps,
+  action: 'swap' | 'undo',
+  invalid: (final: boolean) => PlacementReason | undefined,
+): PlacementReason | undefined {
+  for (const { nodeId } of steps) {
+    const permitted = allowed(() => canMove(nodeId));
+    const reason = invalid(steps.length === 1);
+    if (reason || !permitted) {
+      return reason ?? 'denied';
+    }
+  }
+  if (steps.length === 2) {
+    const permitted = !!canSwap && allowed(() => canSwap(steps, action));
+    const reason = invalid(true);
+    if (reason || !permitted) {
+      return reason ?? 'denied';
+    }
   }
 }
 
@@ -127,14 +174,19 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
   let setRevision: ((revision: number) => void) | null = null;
   let checking = false;
 
-  function allow(nodeId: string): boolean {
+  function checkMove(nodeId: string): PlacementReason | undefined {
     const scene = host.scene();
     if (checking || !scene?.placementOptions) {
-      return false;
+      return 'unavailable';
     }
     checking = true;
     try {
-      return allowed(scene.placementOptions.canMove, nodeId) && scene === host.scene();
+      const { canMove } = scene.placementOptions;
+      const permitted = allowed(() => canMove(nodeId));
+      if (scene !== host.scene()) {
+        return 'unavailable';
+      }
+      return permitted ? undefined : 'denied';
     } finally {
       checking = false;
     }
@@ -154,7 +206,7 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
     if (checking || (!drop && host.active())) {
       return refuse('unavailable');
     }
-    const { canMove, onChange } = scene.placementOptions!;
+    const { onChange } = scene.placementOptions!;
     const revision = model.revision;
     const updateRevision = setRevision;
     const invalid = (final = false): PlacementReason | undefined => {
@@ -182,10 +234,14 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
         return refuse(draft);
       }
       const { transaction } = draft;
-      const permitted = allowed(canMove, transaction.forward.nodeId);
-      const reason = invalid(true);
-      if (reason || !permitted) {
-        return refuse(reason ?? 'denied');
+      const reason = authorize(
+        scene.placementOptions!,
+        transaction.forward,
+        kind === 'undo' ? 'undo' : 'swap',
+        invalid,
+      );
+      if (reason) {
+        return refuse(reason);
       }
       host.publish(host.scene()!, draft, () => {
         updateRevision?.(transaction.revision);
@@ -257,6 +313,9 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       move(nodeId, destination) {
         return run(owner, 'move', (model) => model.move(nodeId, destination));
       },
+      swap(nodeId, otherId, expectedRevision) {
+        return run(owner, 'swap', (model) => model.swap(nodeId, otherId, expectedRevision));
+      },
       undo(transaction) {
         return run(owner, 'undo', (model) => model.undo(transaction));
       },
@@ -288,7 +347,33 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       }
       return editor;
     },
-    allow,
+    checkMove,
+    checkSwap(steps, current) {
+      const scene = host.scene();
+      const model = scene?.placement;
+      if (checking || !model || !scene?.placementOptions) {
+        return 'unavailable';
+      }
+      const owner = editor;
+      const revision = model.revision;
+      const invalid = () =>
+        host.ready() &&
+        current() &&
+        owner === editor &&
+        scene === host.scene() &&
+        revision === model.revision
+          ? undefined
+          : 'unavailable';
+      checking = true;
+      try {
+        return invalid() ?? authorize(scene.placementOptions, steps, 'swap', invalid);
+      } finally {
+        checking = false;
+      }
+    },
+    swap(nodeId, otherId, revision, drop) {
+      return run(editor, 'swap', (model) => model.swap(nodeId, otherId, revision), drop);
+    },
     move(nodeId, target, drop) {
       return run(editor, 'move', (model) => model.move(nodeId, target), drop);
     },

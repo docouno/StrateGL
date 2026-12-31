@@ -31,6 +31,45 @@ export interface FitOptions {
   readonly durationMs?: number;
 }
 
+type PinchCameraOp = (
+  xCss: number,
+  yCss: number,
+  factor: number,
+  dxCss: number,
+  dyCss: number,
+  beforeInvalidate?: (zoom: number) => void,
+) => void;
+
+interface PinchCameraEntry {
+  readonly op: PinchCameraOp;
+  readonly zoomAt: unknown;
+  readonly panBy: unknown;
+}
+
+const PINCH_OP = Symbol('pinch');
+
+/** Atomically zoom around a point and pan with one camera invalidation. */
+export function pinchCamera(
+  camera: Pick<ViewportCamera, 'zoom' | 'panBy' | 'zoomAt'>,
+  xCss: number,
+  yCss: number,
+  factor: number,
+  dxCss: number,
+  dyCss: number,
+  beforeInvalidate?: (zoom: number) => void,
+): boolean {
+  const entry = (camera as { readonly [PINCH_OP]?: PinchCameraEntry })[PINCH_OP];
+  if (
+    !entry ||
+    Reflect.get(camera, 'zoomAt') !== entry.zoomAt ||
+    Reflect.get(camera, 'panBy') !== entry.panBy
+  ) {
+    return false;
+  }
+  entry.op(xCss, yCss, factor, dxCss, dyCss, beforeInvalidate);
+  return true;
+}
+
 export interface ViewportCamera extends CameraPose {
   readonly mode: ViewMode;
   readonly widthCss: number;
@@ -325,17 +364,41 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
   }
 
   // dx, dy are changes of focus in projected ground coordinates at unit plan scale.
-  function moveFocus(dx: number, dy: number, scale: number): void {
+  function moveFocus(
+    dx: number,
+    dy: number,
+    scale: number,
+    beforeInvalidate?: (zoom: number) => void,
+  ): void {
     const u = finite(pose.centerU + (mode === 'plan' ? dx : dy + dx / 2), 'centerU');
     const v = finite(pose.centerV + (mode === 'plan' ? dy : dy - dx / 2), 'centerV');
     flight = null;
+    const nextZoom = mode === 'plan' ? scale : 2 * scale;
     if (u === pose.centerU && v === pose.centerV && scale === pose.planZoom) {
+      beforeInvalidate?.(nextZoom);
       return;
     }
     pose.centerU = u;
     pose.centerV = v;
     pose.planZoom = scale;
+    beforeInvalidate?.(nextZoom);
     invalidate();
+  }
+
+  function panBy(dx: number, dy: number): void {
+    moveFocus(
+      -finite(dx, 'dxCss') / pose.planZoom,
+      -finite(dy, 'dyCss') / pose.planZoom,
+      pose.planZoom,
+    );
+  }
+
+  function zoomAt(x: number, y: number, factor: number): void {
+    finite(x, 'xCss');
+    finite(y, 'yCss');
+    const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
+    const delta = 1 / pose.planZoom - 1 / next;
+    moveFocus((x - width / 2) * delta, (y - height / 2) * delta, next);
   }
 
   const camera: ViewportCamera = {
@@ -400,20 +463,8 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       height = h;
       invalidate();
     },
-    panBy(dx, dy) {
-      moveFocus(
-        -finite(dx, 'dxCss') / pose.planZoom,
-        -finite(dy, 'dyCss') / pose.planZoom,
-        pose.planZoom,
-      );
-    },
-    zoomAt(x, y, factor) {
-      finite(x, 'xCss');
-      finite(y, 'yCss');
-      const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
-      const delta = 1 / pose.planZoom - 1 / next;
-      moveFocus((x - width / 2) * delta, (y - height / 2) * delta, next);
-    },
+    panBy,
+    zoomAt,
     flyTo(target, durationMs = 240) {
       transitionTo(target.centerU, target.centerV, toPlan(target.zoom, mode), durationMs);
     },
@@ -437,5 +488,32 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     },
     advance,
   };
+  Object.defineProperty(camera, PINCH_OP, {
+    value: {
+      zoomAt,
+      panBy,
+      op(
+        x: number,
+        y: number,
+        factor: number,
+        dxCss: number,
+        dyCss: number,
+        beforeInvalidate?: (zoom: number) => void,
+      ): void {
+        finite(x, 'xCss');
+        finite(y, 'yCss');
+        finite(dxCss, 'dxCss');
+        finite(dyCss, 'dyCss');
+        const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
+        const delta = 1 / pose.planZoom - 1 / next;
+        moveFocus(
+          (x - width / 2) * delta - dxCss / next,
+          (y - height / 2) * delta - dyCss / next,
+          next,
+          beforeInvalidate,
+        );
+      },
+    } satisfies PinchCameraEntry,
+  });
   return camera;
 }

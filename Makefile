@@ -4,7 +4,7 @@ include apps/workbench/benchmark/pyramid.mk
 TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
 LABELS_ARTIFACTS_DIR ?= .artifacts/31-render-multilingual-map-labels/benchmark
 DETAIL_ARTIFACTS_DIR ?= .artifacts/24-interruptible-detail-transitions/benchmark
-PLACEMENT_ARTIFACTS_DIR ?= .artifacts/44/proof
+PLACEMENT_ARTIFACTS_DIR ?= .artifacts/placement
 BENCHMARK_ARTIFACTS_DIR ?= .artifacts/8-visual-workbench-and-benchmarks/benchmark
 
 PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f

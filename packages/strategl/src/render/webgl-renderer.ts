@@ -22,11 +22,12 @@ import {
   INSTANCE_STRIDE,
   SEGMENT_STRIDE,
   VERTEX_STRIDE,
-  wallContours,
+  WALL_CONTOUR,
   type AtlasData,
   type ChunkData,
   type InstanceRange,
   type TemplateData,
+  type WallPolylineBatch,
 } from './descriptors.js';
 import {
   createBlendShaders,
@@ -794,7 +795,7 @@ export class WebGLRenderer {
     isCurrent?: () => boolean,
   ): LineMesh {
     const rows = source.segments;
-    const opacity = wallContours.has(rows) ? 0.4 : 1;
+    const opacity = (source as WallPolylineBatch)[WALL_CONTOUR] === true ? 0.4 : 1;
     const length = typedArrayLength(rows);
     let cutOffset = LINE_STRIDE;
     if (!dynamic) {

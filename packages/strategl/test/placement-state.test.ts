@@ -64,12 +64,104 @@ function reload<T>(data: T): T {
   return JSON.parse(JSON.stringify(data)) as T;
 }
 
+it('preserves earlier automatic displacements across reopen, swap undo and move undo', () => {
+  const model = open();
+  const a = model.get('0')!;
+  const b = model.get('1')!;
+  const c = model.get('2')!;
+  const firstSwap = accepted(model.swap('0', '1', 0));
+  const second = accepted(model.swap('0', '2', 1));
+  const saved = model.save();
+  expect(saved).toEqual({
+    baseKey,
+    revision: 2,
+    patch: { nodePins: [{ nodeId: '0', ...c.slot }] },
+    automaticSlots: [
+      { nodeId: '1', ...a.slot },
+      { nodeId: '2', ...b.slot },
+    ],
+    undoOf: [
+      { nodeId: '0', from: { slot: b.slot, pinned: true } },
+      { nodeId: '2', from: c },
+    ],
+  });
+  const restored = open(reload({ ...saved, automaticSlots: saved.automaticSlots.toReversed() }));
+  expect(restored.undo(firstSwap)).toBe('stale');
+  expect(restored.save()).toStrictEqual(saved);
+  const inverse = accepted(restored.undo(reload(second)));
+  expect(inverse.forward).toEqual(second.inverse);
+  expect(inverse.inverse).toEqual(second.forward);
+  expect(restored.undo(inverse)).toBe('stale');
+  expect(restored.get('0')).toEqual({ slot: b.slot, pinned: true });
+  expect(restored.get('1')).toEqual(a);
+  expect(restored.get('2')).toEqual(c);
+  expect(restored.save().automaticSlots).toEqual([{ nodeId: '1', ...a.slot }]);
+  const move = accepted(restored.move('1', x));
+  const next = open(reload(restored.save()));
+  accepted(next.undo(reload(move)));
+  expect(next.get('1')).toEqual(a);
+  expect(next.save().automaticSlots).toEqual([{ nodeId: '1', ...a.slot }]);
+  accepted(next.swap('0', '1', next.revision));
+  expect(next.save().patch.nodePins).toEqual([{ nodeId: '0', ...a.slot }]);
+  expect(next.save().automaticSlots).toEqual([]);
+  expect(next.get('1')).toEqual(b);
+});
+
+it('swaps on a full grid in either direction and restores all four combinations of modes', () => {
+  const layout = layoutGraph(
+    {
+      containers: [root],
+      nodes: [
+        { id: 'a', containerId: 'root' },
+        { id: 'b', containerId: 'root' },
+      ],
+      edges: [],
+      landmarks: [],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const field = layout.leaves[0]!.grid!;
+  expect(field.rows * field.columns).toBe(2);
+  const validated = validate(layout);
+  const base = createPlacement(validated, baseKey);
+  for (const [id, other] of [
+    ['a', 'b'],
+    ['b', 'a'],
+  ] as const) {
+    for (const pinned of [[], [id], [other], [id, other]]) {
+      const model = createPlacement(validated, baseKey, {
+        ...base.save(),
+        revision: 5,
+        patch: { nodePins: pinned.map((nodeId) => ({ nodeId, ...base.get(nodeId)!.slot })) },
+      });
+      const from = model.get(id)!;
+      const displaced = model.get(other)!;
+      const before = model.save();
+      const pending = model.swap(other, id, 5);
+      const step = model.swap(id, other, 5);
+      expect(model.save()).toEqual(before);
+      const tx = accepted(step);
+      expect(tx.forward).toEqual([
+        { nodeId: id, from, to: { slot: displaced.slot, pinned: true } },
+        { nodeId: other, from: displaced, to: { slot: from.slot, pinned: displaced.pinned } },
+      ]);
+      expect(() => accepted(pending)).toThrow(/Stale/);
+      expect(model.swap(id, other, 5)).toBe('stale');
+      const restored = createPlacement(validated, baseKey, reload(model.save()));
+      expect(restored.get(other)).toEqual(tx.forward[1]!.to);
+      expect(restored.get(id)).toEqual(tx.forward[0].to);
+      accepted(restored.undo(reload(tx)));
+      expect(restored.save()).toEqual({ ...before, revision: 7 });
+    }
+  }
+});
+
 it('stages exactly one change and restores a chain of pins in either order', () => {
   const model = open();
   const initial = model.save();
   const a = model.move('0', x);
   const pending = model.move('1', x);
-  expect(a).toMatchObject({ point: { u: 1, v: 3 } });
+  expect(a).toMatchObject({ positions: new Map([['0', { u: 1, v: 3 }]]) });
   expect(model.save()).toStrictEqual(initial);
   expect(model.check('1', x)).toBeNull();
   const tx = accepted(a);
@@ -88,13 +180,14 @@ it('stages exactly one change and restores a chain of pins in either order', () 
         { nodeId: '1', ...first },
       ],
     },
-    undoOf: { nodeId: '1', from: b },
+    automaticSlots: [],
+    undoOf: [{ nodeId: '1', from: b }],
   });
   for (const nodePins of [saved.patch.nodePins, saved.patch.nodePins.toReversed()]) {
     const restored = open(reload({ ...saved, patch: { nodePins } }));
     expect(JSON.stringify(restored.save())).toBe(JSON.stringify(saved));
     const positions = new Map<string, { u: number; v: number }>();
-    restored.forEachPin((id, point) => positions.set(id, point));
+    restored.forEachPosition((id, point) => positions.set(id, point));
     expect(positions).toEqual(
       new Map([
         ['0', { u: 1, v: 3 }],
@@ -111,6 +204,7 @@ it('stages exactly one change and restores a chain of pins in either order', () 
       baseKey,
       revision: 3,
       patch: { nodePins: [{ nodeId: '0', ...x }] },
+      automaticSlots: [],
       undoOf: null,
     });
   }
@@ -134,6 +228,84 @@ it('distinguishes histories with the same revision and pin at the original posit
   expect(open(reload(restored.save())).get('0')).toEqual({ slot: x, pinned: true });
 });
 
+it('validates both sections, both prior places and the exact operation without losing undo', () => {
+  const model = open();
+  const c = model.get('2')!;
+  const b = model.get('1')!;
+  const tx = accepted(model.swap('0', '1', 0));
+  const saved = model.save();
+  const [a, other] = saved.undoOf!;
+  const displaced = saved.automaticSlots[0]!;
+  const validated = validate(grid());
+  for (const raw of [
+    ...[
+      undefined,
+      null,
+      {},
+      new Array<unknown>(1),
+      [displaced, displaced],
+      [{ ...displaced, nodeId: '0' }],
+      [{ ...displaced, localU: 1.5 }],
+      [{ ...displaced, ...c.slot }],
+      [{ ...displaced, ...b.slot }],
+      [{ ...displaced, explicitContainerId: 'child' }],
+    ].map((automaticSlots) => ({ ...saved, automaticSlots })),
+    { ...saved, revision: 0 },
+    { ...saved, patch: { nodePins: [] } },
+    { ...saved, patch: { nodePins: [displaced] }, automaticSlots: [] },
+    {
+      ...saved,
+      patch: { nodePins: [{ nodeId: '0', ...x }] },
+      automaticSlots: [{ nodeId: '1', ...b.slot }],
+      undoOf: null,
+    },
+    ...[
+      [],
+      [a],
+      [a, a],
+      [other, a],
+      [a, other, other],
+      [a, { ...other, nodeId: '2' }],
+      [a, { ...other, from: { ...b, pinned: true } }],
+      [{ ...a, from: c }, other],
+    ].map((undoOf) => ({ ...saved, undoOf })),
+  ]) {
+    expect(() => createPlacement(validated, baseKey, raw as PlacementState)).toThrow(
+      PlacementError,
+    );
+  }
+  const [f, g] = tx.forward;
+  const [i, j] = tx.inverse;
+  for (const raw of [
+    { ...tx, forward: [f] },
+    { ...tx, inverse: [j, i] },
+    { ...tx, forward: [f, f], inverse: [i, i] },
+    { ...tx, forward: [f, g, f] },
+    { ...tx, inverse: [i, { ...j, to: c }] },
+    { ...tx, forward: [f, { ...g, from: c }], inverse: [i, { ...j, to: c }] },
+  ]) {
+    expect(model.undo(raw as unknown as LayoutTransaction)).toBe('invalid');
+  }
+  const manual = (place: NodePlace) => ({ ...place, pinned: true });
+  const forged = { nodeId: '1', from: manual(g!.from), to: manual(g!.to) };
+  expect(
+    model.undo({
+      ...tx,
+      forward: [f, forged],
+      inverse: [i, { nodeId: '1', from: forged.to, to: forged.from }],
+    }),
+  ).toBe('stale');
+  for (const revision of [-1, 0.1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(model.swap('0', '1', revision)).toBe('invalid');
+  }
+  expect(model.swap('0', '0', 1)).toBe('same');
+  expect(model.swap('0', '', 1)).toBe('invalid');
+  expect(model.swap('0', 'unknown', 1)).toBe('unknown');
+  expect(model.save()).toStrictEqual(saved);
+  accepted(model.undo(reload(tx)));
+  expect(model.revision).toBe(2);
+});
+
 it('keeps the last safe revision for undo', () => {
   const max = Number.MAX_SAFE_INTEGER;
   const model = open({ ...open().save(), revision: max - 2 });
@@ -142,6 +314,7 @@ it('keeps the last safe revision for undo', () => {
   expect(restored.revision).toBe(max - 1);
   expect(restored.check('0', y)).toBe('invalid');
   expect(restored.move('0', y)).toBe('invalid');
+  expect(restored.swap('0', '1', max - 1)).toBe('invalid');
   accepted(restored.undo(last));
   expect(restored.revision).toBe(max);
   expect(open(restored.save()).move('0', y)).toBe('invalid');
@@ -201,10 +374,12 @@ it('addresses a mixed block from its primary, including wrapped and distant owne
   for (const id of ['root', 'wrapper', 'large', '__proto__']) {
     expect(model.get(id)).toBeNull();
     expect(model.move(id, target)).toBe('unsupported');
+    expect(model.swap(node, id, 0)).toBe('unsupported');
   }
   expect(model.source('missing')).toBe('unknown');
+  expect(model.swap(node, 'other', 0)).toBe('outside');
   const step = model.move(node, target);
-  expect(step).toMatchObject({ point: free });
+  expect(step).toMatchObject({ positions: new Map([[node, free]]) });
   accepted(step);
   const state = model.save();
   expect(state.patch.nodePins).toEqual([{ nodeId: node, ...target }]);
@@ -222,6 +397,7 @@ it('addresses a mixed block from its primary, including wrapped and distant owne
       createPlacement(validate(layout), baseKey, {
         ...state,
         patch: { nodePins: [pin] },
+        automaticSlots: [],
         undoOf: null,
       }),
     ).toThrow(RangeError);
@@ -233,7 +409,7 @@ it('rejects malformed, stale or inconsistent host records without consuming the 
   const tx = accepted(model.move('0', x));
   const saved = model.save();
   const pin = saved.patch.nodePins[0]!;
-  const previous = saved.undoOf!;
+  const previous = saved.undoOf![0];
   const invalidPins = [
     null,
     {},
@@ -251,12 +427,10 @@ it('rejects malformed, stale or inconsistent host records without consuming the 
     {},
     { ...previous, nodeId: '1' },
     { ...previous, from: null },
-    ...[x, y, slot(3, 1), slot(2, 1), { ...first, explicitContainerId: 'elsewhere' }].map(
-      (slot) => ({
-        ...previous,
-        from: { slot, pinned: false },
-      }),
-    ),
+    ...[x, slot(3, 1), slot(2, 1), { ...first, explicitContainerId: 'elsewhere' }].map((slot) => ({
+      ...previous,
+      from: { slot, pinned: false },
+    })),
     { ...previous, from: { slot: slot(3, 1), pinned: true } },
   ];
   const validated = validate(grid());
@@ -269,7 +443,7 @@ it('rejects malformed, stale or inconsistent host records without consuming the 
       revision,
     })),
     ...invalidPins.map((nodePins) => ({ ...saved, patch: { nodePins } })),
-    ...invalidUndo.map((undoOf) => ({ ...saved, undoOf })),
+    ...invalidUndo.map((row) => ({ ...saved, undoOf: [row] })),
   ]) {
     expect(() => createPlacement(validated, baseKey, raw as PlacementState)).toThrow(
       PlacementError,
@@ -285,8 +459,8 @@ it('rejects malformed, stale or inconsistent host records without consuming the 
     null,
     {},
     { ...tx, inverse: tx.forward },
-    { ...tx, inverse: { ...tx.inverse, nodeId: '1' } },
-    { ...tx, inverse: { ...tx.inverse, to: { ...tx.inverse.to, pinned: true } } },
+    { ...tx, inverse: [{ ...tx.inverse[0], nodeId: '1' }] },
+    { ...tx, inverse: [{ ...tx.inverse[0], to: { ...tx.inverse[0].to, pinned: true } }] },
     { ...tx, revision: 1.5 },
     {
       get baseKey() {
@@ -294,14 +468,14 @@ it('rejects malformed, stale or inconsistent host records without consuming the 
       },
     },
   ]) {
-    expect(model.undo(raw as LayoutTransaction)).toBe('invalid');
+    expect(model.undo(raw as unknown as LayoutTransaction)).toBe('invalid');
   }
   expect(model.undo({ ...tx, revision: 2 })).toBe('stale');
   expect(model.undo({ ...tx, baseKey: 'other' })).toBe('stale');
-  const changedTarget = (to: NodePlace) => ({
+  const changedTarget = (to: NodePlace): LayoutTransaction => ({
     ...tx,
-    forward: { ...tx.forward, to },
-    inverse: { ...tx.inverse, from: to },
+    forward: [{ ...tx.forward[0], to }],
+    inverse: [{ ...tx.inverse[0], from: to }],
   });
   expect(model.undo(changedTarget({ slot: x, pinned: false }))).toBe('invalid');
   expect(model.undo(changedTarget({ slot: y, pinned: true }))).toBe('stale');
@@ -441,16 +615,20 @@ it('captures host data once and keeps exposed places, pins and transactions immu
     return result as T;
   }
   const model = open();
-  const tx = accepted(model.move('0', oneRead(x)));
+  const tx = accepted(model.swap('0', '1', 0));
   const state = model.save();
   expect(Reflect.set(state.patch.nodePins[0]!, 'localU', 99)).toBe(false);
-  expect(Reflect.set(state.undoOf!.from, 'pinned', true)).toBe(false);
-  expect(Reflect.set(tx.forward.to.slot, 'localV', 99)).toBe(false);
+  expect(Reflect.set(state.automaticSlots[0]!, 'localU', 99)).toBe(false);
+  expect(Reflect.set(tx.forward, '1', tx.forward[0])).toBe(false);
+  expect(Reflect.set(tx.inverse[1]!.from, 'pinned', true)).toBe(false);
+  expect(Reflect.set(state.undoOf![0].from, 'pinned', true)).toBe(false);
+  expect(Reflect.set(tx.forward[0].to.slot, 'localV', 99)).toBe(false);
   expect(Reflect.set(model.get('0')!, 'pinned', false)).toBe(false);
   const restored = open(oneRead(reload(state)));
   expect(restored.save()).toStrictEqual(state);
   accepted(restored.undo(oneRead(reload(tx))));
   expect(restored.get('0')).toEqual({ slot: first, pinned: false });
+  accepted(restored.move('0', oneRead(x)));
 });
 
 it('rejects invalid addresses consistently in preview and on commit', () => {
@@ -539,13 +717,17 @@ it('matches a seeded placement oracle and freshly packed named ports after every
   }
   let last: LayoutTransaction | null = null;
   let revision = 0;
+  const original = new Map(expected);
+  let swaps = 0;
   let undos = 0;
   let rejected = 0;
   for (let i = 0; i < 120; i++) {
     if (last && i % 5 === 0) {
       const undo = accepted(model.undo(reload(last)));
       expect(undo.forward).toEqual(last.inverse);
-      expected.set(last.forward.nodeId, last.forward.from);
+      for (const step of last.forward) {
+        expected.set(step.nodeId, step.from);
+      }
       last = null;
       revision++;
       undos++;
@@ -557,14 +739,28 @@ it('matches a seeded placement oracle and freshly packed named ports after every
       const reason = conflict ? (conflict[0] === id ? 'same' : 'occupied') : null;
       expect(model.check(id, target)).toBe(reason);
       const result = model.move(id, target);
-      if (reason) {
+      if (conflict && reason === 'occupied' && i % 2 === 0) {
+        expect(result).toBe('occupied');
+        const [other, displaced] = conflict;
+        last = accepted(model.swap(id, other, revision));
+        const first = { slot: target, pinned: true };
+        const second = { slot: from.slot, pinned: displaced.pinned };
+        expect(last.forward).toEqual([
+          { nodeId: id, from, to: first },
+          { nodeId: other, from: displaced, to: second },
+        ]);
+        expected.set(id, first);
+        expected.set(other, second);
+        revision++;
+        swaps++;
+      } else if (reason) {
         expect(result).toBe(reason);
         rejected++;
       } else {
         const to = { slot: target, pinned: true };
         last = accepted(result);
-        expect(last.forward).toEqual({ nodeId: id, from, to });
-        expect(last.inverse).toEqual({ nodeId: id, from: to, to: from });
+        expect(last.forward).toEqual([{ nodeId: id, from, to }]);
+        expect(last.inverse).toEqual([{ nodeId: id, from: to, to: from }]);
         expected.set(id, to);
         revision++;
       }
@@ -579,15 +775,16 @@ it('matches a seeded placement oracle and freshly packed named ports after every
       baseKey,
       revision,
       patch: { nodePins },
-      undoOf: last && {
-        nodeId: last.forward.nodeId,
-        from: last.forward.from,
-      },
+      automaticSlots: [...expected.keys()].sort().flatMap((nodeId) => {
+        const place = expected.get(nodeId)!;
+        return !place.pinned && address(original.get(nodeId)!.slot) !== address(place.slot)
+          ? [{ nodeId, ...place.slot }]
+          : [];
+      }),
+      undoOf: last && last.forward.map(({ nodeId, from }) => ({ nodeId, from })),
     });
-    if (i % 7 === 0) {
-      model = createPlacement(validate(base), baseKey, reload(saved));
-      expect(JSON.stringify(model.save())).toBe(JSON.stringify(saved));
-    }
+    model = createPlacement(validate(base), baseKey, reload(saved));
+    expect(JSON.stringify(model.save())).toBe(JSON.stringify(saved));
     const current = placements.map((p) => {
       const place = model.get(p.entityId)!;
       expect(place).toEqual(expected.get(p.entityId));
@@ -611,11 +808,12 @@ it('matches a seeded placement oracle and freshly packed named ports after every
       expect(result.route.points.at(-1)).toEqual(port(target.entityId));
     }
   }
+  expect(swaps).toBeGreaterThan(10);
   expect(undos).toBeGreaterThan(10);
   expect(rejected).toBeGreaterThan(20);
 });
 
-it('touches the same number of entries for move and undo with 0, 100 or 9000 unrelated pins', () => {
+it('bounds index work for move, swap and undo with up to 9000 unrelated changes', () => {
   const layout = grid(10_000);
   const validated = validate(layout);
   const field = layout.leaves[0]!.grid!;
@@ -639,7 +837,11 @@ it('touches the same number of entries for move and undo with 0, 100 or 9000 unr
       model = createPlacement(validated, baseKey, {
         baseKey,
         revision: 2 * count,
-        patch: { nodePins: pins.slice(0, count) },
+        patch: { nodePins: pins.slice(0, count / 2) },
+        automaticSlots: pins.slice(count / 2, count).map(({ nodeId }, i, rows) => ({
+          ...rows[i ^ 1]!,
+          nodeId,
+        })),
         undoOf: null,
       });
     } finally {
@@ -682,6 +884,12 @@ it('touches the same number of entries for move and undo with 0, 100 or 9000 unr
     const move = work();
     accepted(model.undo(transaction));
     const undo = work();
+    const pair = accepted(model.swap('0', '1', model.revision));
+    const swap = work();
+    accepted(model.undo(pair));
+    const undoSwap = work();
+    expect(swap).toMatchObject({ writes: 6, scan: 0 });
+    expect(undoSwap).toMatchObject({ writes: 6, scan: 0 });
     // A copy in the command path would make the locality check fail.
     const copied = accepted(model.move('0', free));
     model.save();
@@ -692,7 +900,7 @@ it('touches the same number of entries for move and undo with 0, 100 or 9000 unr
     expect(undo.scan).toBe(0);
     expect(move.writes).toBe(3);
     expect(undo.writes).toBe(3);
-    return { move, undo };
+    return { move, undo, swap, undoSwap };
   }
   const baseline = trial(0);
   expect(trial(100)).toEqual(baseline);
@@ -700,7 +908,13 @@ it('touches the same number of entries for move and undo with 0, 100 or 9000 unr
 });
 
 it('normalizes negative-zero initial revision to positive zero', () => {
-  const model = open({ baseKey, revision: -0, patch: { nodePins: [] }, undoOf: null });
+  const model = open({
+    baseKey,
+    revision: -0,
+    patch: { nodePins: [] },
+    automaticSlots: [],
+    undoOf: null,
+  });
   expect(Object.is(model.revision, 0)).toBe(true);
   expect(Object.is(model.save().revision, 0)).toBe(true);
 });
@@ -727,4 +941,92 @@ it('floors slotAt coordinates before subtracting grid origin on grids straddling
     localU: 101,
     localV: 1,
   });
+});
+
+it('checks current ordered permissions for a swap and its inverse, even after reopening', () => {
+  let veto: string | null = null;
+  let nested: (() => void) | undefined;
+  const calls: string[] = [];
+  const onChange = vi.fn<NonNullable<PlacementOptions['onChange']>>();
+  const options: PlacementOptions = {
+    baseKey,
+    canMove(id) {
+      calls.push(id);
+      nested?.();
+      return id !== veto;
+    },
+    canSwap(steps, action) {
+      calls.push(action);
+      expect(Object.isFrozen(steps)).toBe(true);
+      expect(steps[0].to.pinned).toBe(action === 'swap');
+      expect(steps[1].to.pinned).toBe(false);
+      if (veto === 'throw') {
+        throw new Error('Rejected');
+      }
+      return action !== veto;
+    },
+    onChange,
+  };
+  expect(() => readPlacementOptions({ ...options, canSwap: null as never })).toThrow(/canSwap/);
+  const scene = prepareScene(packScene(grid()), compileWorldPack(Prisms), 'grid', {
+    placement: options,
+  });
+  const runtime = createPlacementRuntime({
+    scene: () => scene,
+    ready: () => true,
+    active: () => false,
+    begin: () => null,
+    cancel: () => false,
+    publish(_binding, draft, accepted) {
+      draft.commit();
+      accepted();
+    },
+  });
+  const first = runtime.install()!;
+  const before = first.save();
+  expect(first.swap('0', '1', 2)).toEqual({ ok: false, reason: 'stale' });
+  expect(first.move('0', first.get('1')!.slot)).toEqual({ ok: false, reason: 'occupied' });
+  expect(calls).toEqual([]);
+  const denied = { ok: false, reason: 'denied' };
+  for (veto of ['0', '1', 'swap', 'throw']) {
+    expect(first.swap('0', '1', 0)).toEqual(denied);
+    expect(calls.splice(0)).toEqual(
+      veto === '0' ? ['0'] : veto === '1' ? ['0', '1'] : ['0', '1', 'swap'],
+    );
+    expect(first.save()).toEqual(before);
+  }
+  expect(onChange).not.toHaveBeenCalled();
+  veto = null;
+  nested = () => {
+    runtime.install();
+  };
+  expect(first.swap('0', '1', 0)).toEqual({ ok: false, reason: 'stale' });
+  expect(calls.splice(0)).toEqual(['0']);
+  const active = runtime.editor!;
+  const attempts: unknown[] = [];
+  nested = () => attempts.push(active.swap('1', '0', 0));
+  const result = active.swap('0', '1', 0);
+  if (!result.ok) {
+    throw new Error(result.reason);
+  }
+  expect(attempts).toEqual(Array(2).fill({ ok: false, reason: 'unavailable' }));
+  expect(calls.splice(0)).toEqual(['0', '1', 'swap']);
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(
+    { kind: 'swap', transaction: result.transaction },
+    active,
+  );
+  const saved = active.save();
+  nested = undefined;
+  const reopened = runtime.install()!;
+  expect(active.swap('0', '1', 1)).toEqual({ ok: false, reason: 'stale' });
+  for (veto of ['1', 'undo']) {
+    expect(reopened.undo(result.transaction)).toEqual(denied);
+    expect(calls.splice(0)).toEqual(veto === '1' ? ['0', '1'] : ['0', '1', 'undo']);
+    expect(reopened.save()).toEqual(saved);
+  }
+  veto = null;
+  expect(reopened.undo(result.transaction)).toMatchObject({ ok: true, kind: 'undo' });
+  expect(calls).toEqual(['0', '1', 'undo']);
+  expect(onChange).toHaveBeenCalledTimes(2);
+  expect(reopened.save()).toEqual({ ...before, revision: 2 });
 });

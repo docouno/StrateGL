@@ -1,3 +1,4 @@
+import type { FocusChange } from './focus-order.js';
 import {
   hilbertKey,
   quantize,
@@ -20,7 +21,7 @@ export interface FocusSpatialTree {
   readonly levelBounds: Uint32Array;
   readonly groups?: readonly (readonly number[] | undefined)[];
   position?(entry: number): number;
-  move?(entry: number): void;
+  move?(changes: readonly FocusChange[]): void;
 }
 
 interface EditableGroups {
@@ -316,18 +317,26 @@ export function buildFocusSpatialTree(
     ...tree,
     groups: groups.rows,
     position: editable.position,
-    move(entry) {
-      let from = groups.leaves[entry]!;
-      let to = groups.byChunk[editable.chunk(entry)]!;
-      if (from !== to) {
-        const previous = groups.rows[from]!;
-        previous[previous.indexOf(entry)] = previous[previous.length - 1]!;
-        previous.pop();
-        if (!previous.length) {
-          groups.rows[from] = undefined;
+    move(changes) {
+      // A traversal built after acceptance can already group the old centers
+      // by the new chunks. Both participants still need a refit on presentation.
+      const first = changes[0]!.entry;
+      const second = changes[1];
+      let from = groups.leaves[first]!;
+      let to = second ? groups.leaves[second.entry]! : groups.byChunk[editable.chunk(first)]!;
+      for (const { entry } of changes) {
+        const source = groups.leaves[entry]!;
+        const destination = groups.byChunk[editable.chunk(entry)]!;
+        if (source !== destination) {
+          const previous = groups.rows[source]!;
+          previous[previous.indexOf(entry)] = previous[previous.length - 1]!;
+          previous.pop();
+          if (!previous.length) {
+            groups.rows[source] = undefined;
+          }
+          (groups.rows[destination] ??= []).push(entry);
+          groups.leaves[entry] = destination;
         }
-        (groups.rows[to] ??= []).push(entry);
-        groups.leaves[entry] = to;
       }
       for (let level = 0; level < levelBounds.length - 1; level++) {
         refit(from, level);

@@ -79,6 +79,30 @@ function fixture(
   };
   return {
     model,
+    swap(this: void, a: number, b: number) {
+      const current = layout.scene.placements;
+      const positions = new Map([
+        [a, current[b]!],
+        [b, current[a]!],
+      ]);
+      const next = places(layout, (n) => {
+        const point = positions.get(n);
+        return point && { u: point.u, v: point.v };
+      });
+      const packed = packScene(next);
+      const rows = addresses(packed);
+      const local = new Map(
+        [...rows].filter(
+          ([, { chunk }]) => chunk === rows.get(a)!.chunk || chunk === rows.get(b)!.chunk,
+        ),
+      );
+      const change = model.prepareMove!(positions, local);
+      verify();
+      change.commit();
+      layout = next;
+      snapshot = packed;
+      verify();
+    },
     move(this: void, rank: number, position: Point, discard = false) {
       const prior = structuredClone(model.regions);
       const next = places(layout, (n) => (n === rank ? position : undefined));
@@ -87,13 +111,13 @@ function fixture(
       const from = addresses(snapshot).get(rank)!.chunk;
       const to = rows.get(rank)!.chunk;
       const local = new Map([...rows].filter(([, { chunk }]) => chunk === from || chunk === to));
-      const change = model.prepareMove!(rank, position.u, position.v, local);
+      const change = model.prepareMove!(new Map([[rank, position]]), local);
       expect(model.regions).toEqual(prior);
       if (!discard) {
         change.commit();
         layout = next;
         snapshot = packed;
-        expect(model.regionByRank[rank]).toBe(change.region);
+        expect(model.regionByRank[rank]).toBe(change.terminals.get(rank));
       }
       verify();
       return change;
@@ -345,5 +369,20 @@ it(
     patch(count, tiny);
     patch(700, tiny);
     expect(root.cells[0]!.blockHeight).toBe(tiny);
+  },
+);
+
+it.each([5, 256, 257, 800])(
+  'replaces both members of shared near and far cells with %i occupants',
+  (count) => {
+    const layout = layoutGraph(flat(count), { minFreeSlots: 0, reserveRatio: 0 });
+    const { swap, patch } = fixture(layout);
+    swap(0, 1);
+    patch(0, 0.25);
+    swap(1, count - 1);
+    patch(count - 1, 4.5);
+    swap(1, count - 1);
+    swap(0, 1);
+    patch(0, 7);
   },
 );

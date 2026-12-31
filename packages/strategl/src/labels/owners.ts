@@ -324,9 +324,9 @@ export function bindOwners(
     },
     owners,
     visible,
-    prepareMove({ rank, address, chunks }, objects) {
+    prepareMove({ moved, addresses, chunks }, objects) {
       // Repacked rows can keep their coordinates but acquire new volume
-      // pages. Only the moving label can change its anchor or membership.
+      // pages. Only moved labels can change their anchors or membership.
       const bindings = new Map<Owner, ObjectEntry>();
       for (const [row, object] of objects) {
         const node = row < snapshot.nodes.length;
@@ -338,35 +338,54 @@ export function bindOwners(
           bindings.set(owner, object);
         }
       }
-      const owner = byKind.node.get(snapshot.nodes[rank]!.id);
-      let relocate: (() => void) | undefined;
-      if (owner) {
+      const relocations: (() => void)[] = [];
+      const next = new Map<number, Page>();
+      function editPage(index: number) {
+        let copy = next.get(index);
+        if (!copy) {
+          const page = pages.get(index);
+          copy = { ...page, ranks: page?.ranks.slice() ?? [] };
+          next.set(index, copy);
+        }
+        return copy;
+      }
+      for (const rank of moved.keys()) {
+        const owner = byKind.node.get(snapshot.nodes[rank]!.id);
+        if (!owner) {
+          continue;
+        }
         const target = objects.get(rank)!;
+        const address = addresses.get(rank)!;
         const { origin } = chunks.get(address.chunk)!;
         const to = overview ? target.region : address.chunk;
         const from = overview ? owner.object!.region : index.entityChunks[rank]!;
-        const page = pages.get(from)!;
-        const position = from === to ? -1 : page.ranks.findIndex((i) => owners[i] === owner);
-        check(from === to || position >= 0, 'Unknown label page');
-        relocate = () => {
+        if (from !== to) {
+          const { ranks } = editPage(from);
+          const position = ranks.findIndex((i) => owners[i] === owner);
+          check(position >= 0, 'Unknown label page');
+          editPage(to).ranks.push(ranks.splice(position, 1)[0]!);
+        }
+        relocations.push(() => {
           owner.u = origin[0]!;
           owner.v = origin[1]!;
           owner.du = target.u + 0.5;
           owner.dv = target.v + 0.5;
-          if (position >= 0) {
-            const [label] = page.ranks.splice(position, 1);
-            if (!page.ranks.length && !page.ground) {
-              pages.delete(from);
-            }
-            pageAt(pages, to).ranks.push(label!);
-          }
-        };
+        });
       }
       return () => {
         for (const [label, object] of bindings) {
           label.object = object;
         }
-        relocate?.();
+        for (const relocate of relocations) {
+          relocate();
+        }
+        for (const [index, page] of next) {
+          if (page.ranks.length || page.ground) {
+            pages.set(index, page);
+          } else {
+            pages.delete(index);
+          }
+        }
       };
     },
     collect(

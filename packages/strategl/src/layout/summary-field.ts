@@ -123,13 +123,14 @@ function position(a: GridMember, b: GridMember): number {
 // Within a fixed address the rectangle is constant. Density and mean are
 // derived from area, count and sum. An interior move can leave all published
 // values unchanged while the reduction below still needs the new membership.
-function sameCell(a: SummaryCell, b: SummaryCell): boolean {
+export function sameCell(a: SummaryCell, b: SummaryCell): boolean {
   return (
     a.occupiedArea === b.occupiedArea &&
     a.count === b.count &&
     a.heightSum === b.heightSum &&
     a.maxHeight === b.maxHeight &&
     a.bounds.maxHeightZ === b.bounds.maxHeightZ &&
+    a.peakOffset === b.peakOffset &&
     a.blockCount === b.blockCount &&
     a.blockHeight === b.blockHeight &&
     a.runs.length === b.runs.length &&
@@ -200,8 +201,8 @@ export function buildFieldGrid(
 export function editFieldGrid(
   grid: FieldGrid,
   fragment: PackedFragment,
-  removed: GridMember | undefined,
-  added: GridMember | undefined,
+  removed: readonly GridMember[],
+  added: readonly GridMember[],
   previous: SummaryItem | null,
   peak: SummaryItem | null,
   replacement?: SummaryItem,
@@ -211,9 +212,12 @@ export function editFieldGrid(
   const groups = new Map<number, GridMember[]>();
   const leaves = new Map<number, Measure | null>();
   let visited = 0;
-  if (removed) {
-    visit(field, removed.peak, (id) => {
-      const key = (removed.order - field.first) * stride + id;
+  for (const member of removed) {
+    visit(field, member.peak, (id) => {
+      const key = (member.order - field.first) * stride + id;
+      if (groups.has(key)) {
+        return;
+      }
       const current = members.get(key)!;
       if (replacement) {
         groups.set(key, current);
@@ -221,23 +225,29 @@ export function editFieldGrid(
         visited += current.length;
         groups.set(
           key,
-          current.filter((entry) => entry !== removed),
+          current.filter((entry) => !removed.includes(entry)),
         );
       }
     });
   }
-  if (added && !replacement) {
-    visit(field, added.peak, (id) => {
-      const key = (added.order - field.first) * stride + id;
+  for (const member of added) {
+    visit(field, member.peak, (id) => {
+      const key = (member.order - field.first) * stride + id;
       const next = groups.get(key) ?? members.get(key)?.slice() ?? [];
-      next.push(added);
-      groups.set(key, next.sort(position));
+      next.push(member);
+      groups.set(key, next);
     });
   }
   for (const [key, group] of groups) {
     visited += group.length;
     const cell = cellAt(field, key % stride);
-    leaves.set(key, group.length ? measure(cell, group, replacement && added, replacement) : null);
+    if (!replacement) {
+      group.sort(position);
+    }
+    leaves.set(
+      key,
+      group.length ? measure(cell, group, replacement && removed[0], replacement) : null,
+    );
   }
   const changes = [leaves];
   for (let i = 1; i < levels.length; i++) {
@@ -323,7 +333,7 @@ export function patchFieldGrid(
     grid: next,
     visited,
     commit,
-  } = editFieldGrid(grid, fragment, member, member, previous, peak, replacement);
+  } = editFieldGrid(grid, fragment, [member], [], previous, peak, replacement);
   const cells: number[] = [];
   const nextCells: SummaryCell[] = [];
   for (let i = 0; i < next.cells.length; i++) {

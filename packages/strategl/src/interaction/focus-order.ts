@@ -1,10 +1,16 @@
 import { check } from '../guards.js';
 import { isResident, type SnapshotTargets } from './target-index.js';
 
+export interface FocusChange {
+  readonly entry: number;
+  readonly u: number;
+  readonly v: number;
+}
+
 export interface FocusOrder {
   position(this: void, entry: number): number;
   at(position: number): number;
-  move(entry: number, u: number, v: number): void;
+  move(changes: readonly FocusChange[]): void;
 }
 
 /**
@@ -157,15 +163,22 @@ export function createFocusOrder(
     }
   }
 
-  function move(entry: number, u: number, v: number): void {
-    const run = size[entry] ? runs.get(parentEntry(entry)) : undefined;
+  function move(changes: readonly FocusChange[]): void {
+    // All participants share one run. Remove both old keys before assigning
+    // either new center so the comparator never sees equal occupied slots.
+    const first = changes[0]!.entry;
+    const run = size[first] ? runs.get(parentEntry(first)) : undefined;
     if (run) {
-      run.root = remove(run.root, entry);
+      for (const { entry } of changes) {
+        run.root = remove(run.root, entry);
+      }
     }
-    centers[3 * entry] = u;
-    centers[3 * entry + 1] = v;
-    if (run) {
-      run.root = insert(run.root, entry);
+    for (const { entry, u, v } of changes) {
+      centers[3 * entry] = u;
+      centers[3 * entry + 1] = v;
+      if (run) {
+        run.root = insert(run.root, entry);
+      }
     }
   }
 

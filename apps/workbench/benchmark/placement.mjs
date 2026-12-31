@@ -9,6 +9,7 @@ const smoke = env.PLACEMENT_SMOKE === '1';
 const warm = smoke ? 1 : 5;
 const samples = smoke ? 1 : 30;
 const production = new Map();
+const esmBytes = {};
 const harness = new Map();
 const report = {
   source: {
@@ -46,6 +47,9 @@ async function serve(route) {
   const base = benchmark ? '.' : '../../../packages/strategl/dist';
   const body = await readFile(new URL(base + pathname, import.meta.url));
   const files = benchmark ? harness : production;
+  if (!benchmark) {
+    esmBytes[pathname] = body.byteLength;
+  }
   const digest = createHash('sha256').update(body).digest('hex');
   assert.equal(files.get(pathname) ?? digest, digest, 'Build changed during replay');
   files.set(pathname, digest);
@@ -146,7 +150,9 @@ async function trial(browser, profile, diagnostic, control) {
         profile.mode === 'plan' &&
         !profile.adaptive &&
         profile.shape === 'field' &&
-        !profile.pins
+        !profile.pins &&
+        !profile.automatic &&
+        profile.operation === 'move'
       ) {
         await hover(page, run, profile.count);
       }
@@ -177,8 +183,8 @@ function checkLocal(row, lane) {
   if (lane) {
     assert.deepEqual(gl.visible, origins, 'Unexpected visible chunk origins');
   }
-  if (name === 'preview' || name === 'pan') {
-    assert.equal(chunkUploads + gl.volumeBytes, 0, 'Rewrote geometry for preview or pan');
+  if (name === 'preview' || name === 'pan' || name === 'switch') {
+    assert.equal(chunkUploads + gl.volumeBytes, 0, 'Rewrote geometry during ' + name);
     if (name === 'preview') {
       assert(gl.overlayBytes > 0);
     }
@@ -190,6 +196,7 @@ function checkLocal(row, lane) {
 }
 
 function compare(timed, replay) {
+  assert.deepEqual(timed.first.targets, replay.first.targets);
   for (const field of ['id', 'name', 'savedBytes', 'chunkUploads']) {
     assert.equal(timed[field], replay[field], field);
   }
@@ -225,7 +232,7 @@ function summarize(a, b, lane) {
       ),
       chunkUploads: metric((_, row) => row.chunkUploads),
       ...Object.fromEntries(
-        ['uploadBytes', 'volumeBytes', 'overlayBytes', 'allocBytes'].map((name) => [
+        ['uploadBytes', 'volumePages', 'volumeBytes', 'overlayBytes', 'allocBytes'].map((name) => [
           name,
           metric((_, row) => row.gl[name]),
         ]),
@@ -236,11 +243,27 @@ function summarize(a, b, lane) {
 }
 
 const visible = new Map();
+const series = new Map();
+const work = new Map();
 function verify({ profile, latency, replay, disabled }) {
+  const key = [profile.operation, profile.mode, profile.adaptive, profile.shape].join('/');
   assert.deepEqual(replay.metadata, latency.metadata);
+  assert.deepEqual(replay.normalized, latency.normalized);
+  assert.deepEqual(replay.participants, latency.participants);
+  assert.deepEqual(
+    series.get(key) ?? latency.normalized,
+    latency.normalized,
+    'Different local workload: ' + key,
+  );
+  series.set(key, latency.normalized);
   assert.deepEqual(replay.environment, latency.environment);
   compare(latency.mount, replay.mount);
-  latency.views.forEach((op, i) => compare(op, replay.views[i]));
+  assert.equal(latency.views.length, 4);
+  assert.equal(replay.views.length, latency.views.length);
+  latency.views.forEach((op, i) => {
+    compare(op, replay.views[i]);
+    checkLocal(replay.views[i]);
+  });
   assert.equal(replay.clicks.length, 4);
   const hit = ({ id, chunk, row }) => [id, chunk, row];
   assert.deepEqual(replay.clicks.map(hit), latency.clicks.map(hit));
@@ -264,7 +287,44 @@ function verify({ profile, latency, replay, disabled }) {
       drags: summarize(rows.drags, diag.drags, lane),
     };
   }
+  // A larger unrelated population may change mount and save costs. It must
+  // not require additional pages or bytes in the measured operations.
+  const signature = Object.fromEntries(
+    ['within', 'across'].map((lane) => {
+      const { drags, commands } = summary[lane];
+      return [
+        lane,
+        [drags, commands].map((rows) =>
+          Object.values(rows).map((row) => [
+            row.chunkUploads.max,
+            row.volumePages.max,
+            row.volumeBytes.max,
+            row.uploadBytes.max,
+          ]),
+        ),
+      ];
+    }),
+  );
+  assert.deepEqual(work.get(key) ?? signature, signature, 'Different page costs: ' + key);
+  work.set(key, signature);
   return summary;
+}
+
+function* operations(count, shape, mode, adaptive) {
+  const sweep =
+    shape === 'field' && !adaptive && mode === 'plan' && count === (smoke ? 100 : 10000);
+  // Smoke covers every path. At scale, compare direct plan with adaptive
+  // isometric swaps and keep every free-slot configuration.
+  if (smoke || mode === (adaptive ? 'isometric' : 'plan')) {
+    const mixed = smoke ? [0, 50] : [0, 100, 5000];
+    for (const size of sweep ? mixed : [0]) {
+      yield { operation: 'swap', pins: size, automatic: size };
+    }
+  }
+  const manual = smoke ? [0, 100] : [0, 1, 100, 10000];
+  for (const pins of sweep ? manual : [0]) {
+    yield { operation: 'move', pins, automatic: 0 };
+  }
 }
 
 function* profiles() {
@@ -272,15 +332,13 @@ function* profiles() {
     for (const adaptive of [false, true]) {
       for (const mode of ['plan', 'isometric']) {
         for (const shape of smoke ? [adaptive ? 'branch' : 'field'] : ['field', 'branch']) {
-          const pinSweep =
-            shape === 'field' && !adaptive && mode === 'plan' && count === (smoke ? 100 : 10000);
-          for (const pins of pinSweep ? (smoke ? [0, 100] : [0, 1, 100, 10000]) : [0]) {
+          for (const edit of operations(count, shape, mode, adaptive)) {
             yield {
               count,
               adaptive,
               mode,
               shape,
-              pins,
+              ...edit,
               seed: 41,
               budget: adaptive ? 48000 : null,
               pack: 'Prisms',
@@ -306,10 +364,18 @@ try {
       profile.count,
       profile.mode,
       profile.adaptive ? 'adaptive' : 'direct',
+      profile.operation,
       profile.pins,
       'pins',
+      profile.automatic,
+      'automatic',
     );
-    if (!profile.pins) {
+    if (
+      profile.operation === 'move' &&
+      !profile.pins &&
+      ((profile.count === 100 && profile.shape === (profile.adaptive ? 'branch' : 'field')) ||
+        (profile.shape === 'field' && profile.mode === 'plan' && !profile.adaptive))
+    ) {
       entry.disabled = {
         latency: await trial(browser, profile, false, true),
         replay: await trial(browser, profile, true, true),
@@ -318,12 +384,12 @@ try {
     entry.latency = await trial(browser, profile, false, false);
     entry.replay = await trial(browser, profile, true, false);
     entry.summary = verify(entry);
-    const { preview, move, undo } = entry.summary.across.drags;
+    const { preview, [profile.operation]: edit, undo } = entry.summary.across.drags;
     console.log(
-      'Across chunk p95 ms (preview, move, undo)',
-      [preview, move, undo].map((s) => s.ms.toFrame.p95),
+      'Across chunk p95 ms (preview, ' + profile.operation + ', undo)',
+      [preview, edit, undo].map((s) => s.ms.toFrame.p95),
       'max upload bytes',
-      move.uploadBytes.max,
+      edit.uploadBytes.max,
     );
   }
 } catch (error) {
@@ -332,6 +398,7 @@ try {
 } finally {
   await browser.close();
   report.source.buildSha = buildDigest(production);
+  report.source.esmBytes = esmBytes;
   report.source.browserHarnessSha = buildDigest(harness);
   await writeFile(argv[2], JSON.stringify(report) + '\n');
 }

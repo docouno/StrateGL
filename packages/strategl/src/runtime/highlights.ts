@@ -17,7 +17,7 @@ import type { PyramidObject } from '../layout/pyramid.js';
 import type { Bounds, PackedFragment } from '../layout/snapshot.js';
 import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
-import { SEGMENT_STRIDE, wallContours } from '../render/descriptors.js';
+import { SEGMENT_STRIDE, WALL_CONTOUR } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { resolveAssemblyOutline } from '../world/compile.js';
@@ -326,6 +326,7 @@ export function createHighlights(
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
   const byChunk = direct && editable ? new Map<number, Set<string>>() : undefined;
+  let spareChunkSet: Set<string> | undefined = byChunk ? new Set<string>() : undefined;
   let pass = 0;
   let debugPass = 0;
   const sheet = stepContours && direct ? direct.fragments[0] : undefined;
@@ -493,13 +494,16 @@ export function createHighlights(
             segments.set(slot.segments, offset);
             offset += slot.segments.length;
           }
-          if (page.docked) {
-            wallContours.add(segments);
-          }
           backend.setOverlay(page.id, {
             revision: page.revision++,
             dynamic: true,
-            polylines: [{ ...stroke(field, page.layer, !!stepContours), segments }],
+            polylines: [
+              {
+                ...stroke(field, page.layer, !!stepContours),
+                segments,
+                ...(page.docked ? { [WALL_CONTOUR]: true as const } : {}),
+              },
+            ],
           });
         } catch (error) {
           if (!failed) {
@@ -1195,12 +1199,19 @@ export function createHighlights(
       ids.delete(id);
       if (!ids.size) {
         byChunk.delete(from);
+        spareChunkSet ??= ids;
       }
     }
     if (to !== undefined) {
       let ids = byChunk.get(to);
       if (!ids) {
-        byChunk.set(to, (ids = new Set()));
+        if (spareChunkSet) {
+          ids = spareChunkSet;
+          spareChunkSet = undefined;
+        } else {
+          ids = new Set();
+        }
+        byChunk.set(to, ids);
       }
       ids.add(id);
     }
@@ -1228,11 +1239,19 @@ export function createHighlights(
         changeChunk(id, from, to);
       }
       if (from !== to && to !== undefined) {
-        // Admission belongs to the next row visibility check.
+        // Admission belongs to the next row visibility check. Another
+        // selection may already own pages in this chunk.
         active = false;
         if (entry) {
           evict(id, entry);
         }
+      }
+      // Keep one reusable Set in reserve whenever a persistent role newly occupies or
+      // moves chunks, so hover transitions and post-pan hover restores allocate zero Sets.
+      const wasPersistent = Boolean(old && (old.roles.length > 1 || old.roles[0] !== 'hovered'));
+      const isPersistent = Boolean(next && (next.roles.length > 1 || next.roles[0] !== 'hovered'));
+      if (!spareChunkSet && isPersistent && (!wasPersistent || from !== to)) {
+        spareChunkSet = new Set();
       }
     }
     if (next) {
@@ -1246,27 +1265,47 @@ export function createHighlights(
   // Distinct wrapper IDs may all be selected. Draw their coincident
   // perimeter once, retaining focus dashes and hidden selection state.
   const wrappers = new Map<string, HighlightTarget>();
+  const groups = new Set<readonly string[]>();
   function coalesce(
     changes: readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget>,
   ): readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget> {
     if (!docked?.size) {
       return changes;
     }
-    const groups = new Set<readonly string[]>();
-    const result: (HighlightTarget | string)[] = [];
+    groups.clear();
+    let result: (HighlightTarget | string)[] | undefined;
+    let prefix = 0;
     for (const change of isHighlightMap(changes) ? changes.values() : changes) {
       const id = typeof change === 'string' ? change : change.id;
       const group = docked.get(id);
       if (group) {
+        if (!result) {
+          result = [];
+          if (prefix > 0) {
+            let copied = 0;
+            for (const prior of isHighlightMap(changes) ? changes.values() : changes) {
+              if (copied >= prefix) {
+                break;
+              }
+              result.push(prior);
+              copied++;
+            }
+          }
+        }
         groups.add(group);
         if (typeof change === 'string') {
           wrappers.delete(id);
         } else {
           wrappers.set(id, change);
         }
-      } else {
+      } else if (result) {
         result.push(change);
+      } else {
+        prefix++;
       }
+    }
+    if (!result) {
+      return changes;
     }
     for (const group of groups) {
       let chosen: HighlightTarget | undefined;
@@ -1285,6 +1324,7 @@ export function createHighlights(
         }
       }
     }
+    groups.clear();
     return result;
   }
 
@@ -1296,50 +1336,62 @@ export function createHighlights(
     revision++;
     const prior = priorEntries;
     priorEntries = undefined;
-    const restored = preRestored ?? [];
+    let restored = preRestored;
+    // Drop removed targets first so emptied hover Sets are immediately reusable
+    // by additions in the same batch before a geometry getter can mutate selection.
+    if (!isHighlightMap(changes)) {
+      for (const change of changes) {
+        if (disposed) {
+          return;
+        }
+        if (typeof change === 'string') {
+          drop(change);
+          if (!lod && !editable) {
+            if (targetIds.has(change)) {
+              (restored ??= []).push(change);
+            }
+            const group = docked?.get(change);
+            if (group) {
+              for (let i = 0; i < group.length; i++) {
+                const member = group[i]!;
+                if (member !== change && targetIds.has(member)) {
+                  (restored ??= []).push(member);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     // Phase 1: register the whole batch before a geometry getter can change the selection.
     for (const change of isHighlightMap(changes) ? changes.values() : changes) {
       if (disposed) {
         return;
       }
       if (typeof change === 'string') {
-        drop(change);
-        if (!lod && !editable) {
-          if (targetIds.has(change)) {
-            restored.push(change);
-          }
-          const group = docked?.get(change);
-          if (group) {
-            for (let i = 0; i < group.length; i++) {
-              const member = group[i]!;
-              if (member !== change && targetIds.has(member)) {
-                restored.push(member);
-              }
-            }
-          }
-        }
-      } else {
-        const existingTarget = targetEntries.get(change.id);
-        if (existingTarget) {
-          evictTarget(change.id, existingTarget);
-        }
-        const group = docked?.get(change.id);
-        if (group) {
-          for (let i = 0; i < group.length; i++) {
-            const member = group[i]!;
-            const siblingTarget = targetEntries.get(member);
-            if (siblingTarget) {
-              evictTarget(member, siblingTarget);
-            }
+        continue;
+      }
+      const existingTarget = targetEntries.get(change.id);
+      if (existingTarget) {
+        evictTarget(change.id, existingTarget);
+      }
+      const group = docked?.get(change.id);
+      if (group) {
+        for (let i = 0; i < group.length; i++) {
+          const member = group[i]!;
+          const siblingTarget = targetEntries.get(member);
+          if (siblingTarget) {
+            evictTarget(member, siblingTarget);
           }
         }
-        if (setTarget(change.id, change)) {
-          upsert(change);
-        } else if (retained && prior?.entries.size) {
-          inherit(change, prior);
-        } else if (editable && lod) {
-          forgetEstimate(change.id);
-        }
+      }
+      if (setTarget(change.id, change)) {
+        upsert(change);
+      } else if (retained && prior?.entries.size) {
+        inherit(change, prior);
+      } else if (editable && lod) {
+        // Pricing can precede materialization, even for an offscreen row.
+        forgetEstimate(change.id);
       }
     }
     // Build direct interaction contours before restoring released targets.
@@ -1353,7 +1405,7 @@ export function createHighlights(
           build(entry, target);
         }
       }
-      if (index && restored.length) {
+      if (index && restored?.length) {
         const toRestore: { id: string; entry: Entry; target: InteractionTarget }[] = [];
         for (let i = 0; i < restored.length; i++) {
           if (disposed) {
@@ -1403,15 +1455,23 @@ export function createHighlights(
     const prevIds = targetIds;
     const nextIds: ReadonlySet<string> = ids.length ? new Set<string>(ids) : EMPTY_TARGET_IDS;
     if (byChunk) {
-      for (const id of nextIds) {
-        if (!prevIds.has(id) && !targets?.has(id)) {
-          changeChunk(id, undefined, targetChunk(id));
-        }
-      }
       for (const id of prevIds) {
         if (!nextIds.has(id) && !targets?.has(id)) {
           changeChunk(id, targetChunk(id), undefined);
         }
+      }
+      let hasPersistentTarget = false;
+      for (const id of nextIds) {
+        const chunk = targetChunk(id);
+        if (chunk !== undefined) {
+          hasPersistentTarget = true;
+          if (!prevIds.has(id) && !targets?.has(id)) {
+            changeChunk(id, undefined, chunk);
+          }
+        }
+      }
+      if (hasPersistentTarget && !spareChunkSet) {
+        spareChunkSet = new Set();
       }
     }
     targetIds = nextIds;
@@ -1636,12 +1696,15 @@ export function createHighlights(
             return offset;
           }
           try {
-            if (docked?.has(target.id)) {
-              wallContours.add(perimeter);
-            }
             backend.setOverlay(id, {
               revision: 1,
-              polylines: [{ ...stroke(field, role), segments: perimeter }],
+              polylines: [
+                {
+                  ...stroke(field, role),
+                  segments: perimeter,
+                  ...(docked?.has(target.id) ? { [WALL_CONTOUR]: true as const } : {}),
+                },
+              ],
             });
           } catch (error) {
             backend.setChunk(id, null);
@@ -1788,12 +1851,15 @@ export function createHighlights(
             return offset;
           }
           try {
-            if (docked?.has(target.id)) {
-              wallContours.add(perimeter);
-            }
             backend.setOverlay(pageResourceId, {
               revision: 1,
-              polylines: [{ ...stroke(field, 'target'), segments: perimeter }],
+              polylines: [
+                {
+                  ...stroke(field, 'target'),
+                  segments: perimeter,
+                  ...(docked?.has(target.id) ? { [WALL_CONTOUR]: true as const } : {}),
+                },
+              ],
             });
           } catch (error) {
             backend.setChunk(pageResourceId, null);
@@ -2027,7 +2093,7 @@ export function createHighlights(
       if (disposed) {
         return;
       }
-      const restored: string[] = [];
+      let restored: string[] | undefined;
       const active = targets ?? entries;
       if (active.size) {
         const next = isHighlightMap(incoming)
@@ -2038,14 +2104,14 @@ export function createHighlights(
             drop(id);
             if (!lod && !editable) {
               if (targetIds.has(id)) {
-                restored.push(id);
+                (restored ??= []).push(id);
               }
               const group = docked?.get(id);
               if (group) {
                 for (let i = 0; i < group.length; i++) {
                   const member = group[i]!;
                   if (member !== id && targetIds.has(member)) {
-                    restored.push(member);
+                    (restored ??= []).push(member);
                   }
                 }
               }
@@ -2064,7 +2130,11 @@ export function createHighlights(
       }
       revision++;
       if (byChunk) {
-        changeChunk(id, previousChunk, targetChunk(id));
+        const to = targetChunk(id);
+        changeChunk(id, previousChunk, to);
+        if (to !== undefined && to !== previousChunk && !spareChunkSet) {
+          spareChunkSet = new Set();
+        }
       }
       const entry = targetEntries.get(id);
       if (entry) {
@@ -2291,6 +2361,7 @@ export function createHighlights(
       }
       targets?.clear();
       byChunk?.clear();
+      spareChunkSet = undefined;
       wrappers.clear();
       representatives.clear();
       estimates.coarse.clear();

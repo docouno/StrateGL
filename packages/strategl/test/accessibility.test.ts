@@ -1389,3 +1389,140 @@ it('supports external delegating InteractionController wrappers with focus and s
     handle.dispose();
   }
 });
+
+it('syncs shadow-root Escape capture when an unfocused surface is reparented into a ShadowRoot and focused', () => {
+  const { controller } = fixture();
+  class MockShadowRoot extends EventTarget {
+    readonly mode = 'closed';
+    readonly host: Element;
+    activeElement: Element | null = null;
+    constructor(host: Element) {
+      super();
+      this.host = host;
+    }
+  }
+  const view = Object.assign(new EventTarget(), {
+    Document: class {},
+    DocumentFragment: class {},
+    ShadowRoot: MockShadowRoot,
+    HTMLElement: Element,
+    Element,
+    HTMLDetailsElement: class {},
+    HTMLLabelElement: class {},
+    AbortController,
+  });
+  const doc = Object.assign(new EventTarget(), {
+    defaultView: view,
+    createElement: () => new Element(),
+  });
+  const element = new Element();
+  Object.defineProperty(element, 'ownerDocument', { value: doc, configurable: true });
+  let rootNode: unknown = doc;
+  element.getRootNode = () => rootNode as Element;
+  const surface = element as unknown as HTMLElement;
+  const cancelPlacement = vi.fn(() => true);
+  const handle = attachRuntimeAccessibility(
+    surface,
+    { controller, camera },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    cancelPlacement,
+  );
+  try {
+    const shadowHost = new Element();
+    Object.defineProperty(shadowHost, 'ownerDocument', { value: doc, configurable: true });
+    shadowHost.getRootNode = () => doc as unknown as Element;
+    const shadowRoot = new MockShadowRoot(shadowHost);
+    // Reparent while unfocused, then focus surface so syncEscapeShadowRoots attaches on shadowRoot.
+    rootNode = shadowRoot;
+    shadowRoot.activeElement = element;
+    element.dispatchEvent(new Event('focus'));
+
+    const escapeEv = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+      key: 'Escape',
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      repeat: false,
+      composedPath: () => [element, shadowRoot],
+    });
+    Object.defineProperty(escapeEv, 'target', { value: element, configurable: true });
+    shadowRoot.dispatchEvent(escapeEv);
+    expect(cancelPlacement).toHaveBeenCalledTimes(1);
+    expect(escapeEv.defaultPrevented).toBe(true);
+
+    const makeOuterEscape = () => {
+      const ev = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+        key: 'Escape',
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        repeat: false,
+        composedPath: () => [shadowHost, doc, view],
+      });
+      Object.defineProperty(ev, 'target', { value: shadowHost, configurable: true });
+      return ev;
+    };
+
+    // Non-editable surface inside a closed shadow root whose host is inside contenteditable="true"
+    // must still accept retargeted outer Escape on doc (origin is surface, not shadowHost).
+    Object.defineProperty(shadowHost, 'isContentEditable', { value: true, configurable: true });
+    Object.defineProperty(element, 'isContentEditable', { value: false, configurable: true });
+    Object.defineProperty(element, 'parentNode', { value: shadowRoot, configurable: true });
+    const editableHostEscape = makeOuterEscape();
+    doc.dispatchEvent(editableHostEscape);
+    expect(cancelPlacement).toHaveBeenCalledTimes(2);
+    expect(editableHostEscape.defaultPrevented).toBe(true);
+
+    // An editable surface itself inside the closed shadow root must reject retargeted Escape.
+    Object.defineProperty(element, 'isContentEditable', { value: true, configurable: true });
+    const editableSurfaceEscape = makeOuterEscape();
+    doc.dispatchEvent(editableSurfaceEscape);
+    expect(cancelPlacement).toHaveBeenCalledTimes(2);
+    expect(editableSurfaceEscape.defaultPrevented).toBe(false);
+
+    // Control ancestor inside closed shadow root must block retargeted outer Escape on doc/view.
+    Object.defineProperty(element, 'isContentEditable', { value: false, configurable: true });
+    const innerControl = new Element();
+    Object.defineProperty(innerControl, 'matches', {
+      value: (query: string) => query.includes('button'),
+      configurable: true,
+    });
+    Object.defineProperty(element, 'parentNode', { value: innerControl, configurable: true });
+    Object.defineProperty(innerControl, 'parentNode', { value: shadowRoot, configurable: true });
+    const outerEscape = makeOuterEscape();
+    doc.dispatchEvent(outerEscape);
+    expect(cancelPlacement).toHaveBeenCalledTimes(2);
+    expect(outerEscape.defaultPrevented).toBe(false);
+
+    // Control ancestor outside the closed shadow host in composedPath must also reject Escape.
+    Object.defineProperty(element, 'parentNode', { value: shadowRoot, configurable: true });
+    const outerControl = new Element();
+    Object.defineProperty(outerControl, 'matches', {
+      value: (query: string) => query.includes('button'),
+      configurable: true,
+    });
+    const outerControlEscape = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      {
+        key: 'Escape',
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        repeat: false,
+        composedPath: () => [shadowHost, outerControl, doc, view],
+      },
+    );
+    Object.defineProperty(outerControlEscape, 'target', { value: shadowHost, configurable: true });
+    doc.dispatchEvent(outerControlEscape);
+    expect(cancelPlacement).toHaveBeenCalledTimes(2);
+    expect(outerControlEscape.defaultPrevented).toBe(false);
+  } finally {
+    handle.dispose();
+  }
+});

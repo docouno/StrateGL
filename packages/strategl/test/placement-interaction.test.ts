@@ -82,9 +82,7 @@ function placed(
     if (typeof draft === 'string') {
       throw new Error(draft);
     }
-    const { nodeId } = draft.transaction.forward;
-    const rank = geometry.targets.slots.get(nodeId)! - geometry.targets.containerCount;
-    const edit = geometry.prepare(rank, draft.point.u, draft.point.v);
+    const edit = geometry.prepare(draft.positions);
     const commit = presentation.prepareMove(edit);
     edit.commit();
     draft.commit();
@@ -140,7 +138,7 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   expect(listener).not.toHaveBeenCalled();
   expect(index).toMatchObject({
     placementRevision: 0,
-    previousPlacement: { rank: 0, bounds: before.bounds },
+    previousPlacement: new Map([[0, before.bounds]]),
   });
   expect(changes).toHaveLength(2);
   expect(changes).toContainEqual(
@@ -174,13 +172,13 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   ]);
   expect(index).toMatchObject({
     placementRevision: 0,
-    previousPlacement: { rank: 0, bounds: before.bounds },
+    previousPlacement: new Map([[0, before.bounds]]),
   });
   expect(onHoverChange).not.toHaveBeenCalled();
   presentation.prepare(undefined, ground);
   presentation.commit();
   presentation.flush();
-  expect(index).toMatchObject({ placementRevision: 1, movedRank: 0 });
+  expect(index).toMatchObject({ placementRevision: 1, movedRanks: [0] });
   expect(index.storage === 'snapshot' && index.previousPlacement).toBeUndefined();
   expect(acceptsKeyboardInput(controller)).toBe(true);
   expect(listener).toHaveBeenCalledOnce();
@@ -220,12 +218,12 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   controller.setFocus('0');
   controller.setHover('0');
   const undo = publish(placement.undo(transaction));
-  expect(index).toMatchObject({ previousPlacement: { rank: 0, bounds: { minV: 19 } } });
+  expect(index.storage === 'snapshot' && index.previousPlacement?.get(0)?.minV).toBe(19);
   expect(undo.changes).toHaveLength(2);
   presentation.prepare(undefined);
   presentation.commit();
   presentation.flush();
-  expect(index).toMatchObject({ placementRevision: 2, movedRank: 0 });
+  expect(index).toMatchObject({ placementRevision: 2, movedRanks: [0] });
   expect(controller.getHighlights()).toEqual(old);
   expect(controller.selection).toBe(selection);
 });
@@ -254,7 +252,7 @@ test('rejects a detached borrowed selection without a partial move, even outside
     selection: ['0', 'mark'],
   });
   const before = controller.getHighlights();
-  const update = geometry.prepare(0, 1, 19);
+  const update = geometry.prepare(new Map([['0', { u: 1, v: 19 }]]));
   const buffer = base.chunks[0]!.landmarks.entityIndex.buffer;
   structuredClone(buffer, { transfer: [buffer] });
   expect(() => presentation.prepareMove(update)).toThrow(/detached/);
@@ -631,7 +629,14 @@ test(
     });
     const visible = queryFrustumChunks(geometry.index, camera);
     expect(visible).toEqual([0]);
+    // Keep the number of selected rows on the two edited chunks fixed.
+    // The remaining selected nodes only exercise the offscreen index.
+    const exchangeChunk = snapshot.chunks.find(
+      (item) => item.cellU > 0 && item.nodes.entityIndex.length,
+    )!;
+    const counterpart = snapshot.nodes[exchangeChunk.nodes.entityIndex[0]!]!.id;
     const remote = snapshot.chunks.flatMap((chunk) =>
+      chunk !== exchangeChunk &&
       (chunk.cellU > 0 || chunk.cellV > 0) &&
       (chunk.cellU !== Math.floor(end.localU / 16) || chunk.cellV !== Math.floor(end.localV / 16))
         ? Array.from(chunk.nodes.entityIndex, (rank) => snapshot.nodes[rank]!.id)
@@ -690,7 +695,7 @@ test(
       }
     }
     for (const size of [1, 100, 10_000, 99_000]) {
-      const chosen = ['0', ...remote.slice(0, size - 1)];
+      const chosen = size === 1 ? ['0'] : ['0', counterpart, ...remote.slice(0, size - 2)];
       expect(chosen).toHaveLength(size);
       let overlay: ReturnType<typeof createHighlights>;
       vi.stubGlobal('Map', SelectionIndex);
@@ -767,13 +772,24 @@ test(
       overlay.apply(undo.changes!);
       hover(at(1, 1));
       const edits = sample();
+      // Both selected endpoints cross chunk boundaries. Refresh their roles
+      // and pick the new occupant without walking the unrelated selection.
+      const exchange = publish(placement.swap('0', counterpart, placement.revision));
+      overlay.apply(exchange.changes!);
+      hover(at(1, 1));
+      const restore = publish(placement.undo(exchange.transaction));
+      overlay.apply(restore.changes!);
+      hover(at(1, 1));
+      const swaps = sample();
       attached.mockRestore();
+      expect(exchange.changes).toHaveLength(size === 1 ? 1 : 2);
+      expect(restore.changes).toHaveLength(2);
       expect(move.changes).toHaveLength(1);
       expect(undo.changes).toHaveLength(1);
       expect(controller.selection).toBe(ids);
       expect(controller.hoveredId).toBe('0');
       expect(onSelectionChange).not.toHaveBeenCalled();
-      for (const step of [rollback, roles, edits]) {
+      for (const step of [rollback, roles, edits, swaps]) {
         expect(step.snapshots).toBe(0);
         expect(step.walked).toBeLessThan(12);
         expect(step.reads).toBeLessThan(64);
@@ -787,7 +803,7 @@ test(
       overlay.sync(all);
       expect(walked).toBeGreaterThanOrEqual(size);
       snapshots.mockClear();
-      console.info('Placement selection', JSON.stringify({ size, rollback, roles, edits }));
+      console.info('Placement selection', JSON.stringify({ size, rollback, roles, edits, swaps }));
       overlay.dispose();
     }
     snapshots.mockRestore();
@@ -1334,4 +1350,36 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     ['1', 'always'],
     [undefined, undefined],
   ]);
+});
+
+test('moves both selected bounds even at unchanged rows and re-picks stationary hover', () => {
+  const { controller, presentation, placement, publish, at } = placed(field(), {
+    defaultSelection: ['0', '1', '2'],
+    defaultHover: '0',
+  });
+  controller.setFocus('1');
+  const before = controller.getHighlights();
+  const a = controller.getTarget('0')!;
+  const b = controller.getTarget('1')!;
+  const { changes, transaction } = publish(placement.swap('0', '1', 0));
+  expect(changes).toHaveLength(2);
+  expect(controller.getTarget('0')).toEqual({ ...a, bounds: b.bounds });
+  expect(controller.getTarget('1')).toEqual({ ...b, bounds: a.bounds });
+  expect(controller.getHighlights().find((t) => t.id === '2')).toEqual(
+    before.find((t) => t.id === '2'),
+  );
+  expect(at(1, 1)).toMatchObject({ kind: 'node', id: '1' });
+  expect(at(3, 1)).toMatchObject({ kind: 'node', id: '0' });
+  presentation.prepare(undefined, at(1, 1));
+  presentation.discard();
+  expect(controller.hoveredId).toBe('0');
+  presentation.prepare(undefined, at(1, 1));
+  presentation.commit();
+  presentation.flush();
+  expect(controller.hoveredId).toBe('1');
+  expect(controller.focusedId).toBe('1');
+  expect(controller.selection).toEqual(['0', '1', '2']);
+  publish(placement.undo(transaction));
+  expect(controller.getTarget('0')).toEqual(a);
+  expect(controller.getTarget('1')).toEqual(b);
 });

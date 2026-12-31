@@ -581,3 +581,86 @@ it('requires routing-grade topology even without a route request', () => {
   expect(() => prepareExplicit(field.source, world, 'next', failed, field)).toThrow(RangeError);
   expect(field.placement!.get('n0')).toEqual({ slot: start, pinned: false });
 });
+
+it.each([false, true])(
+  'exchanges labels and pages within and across chunks, adaptive=%s',
+  (adaptive) => {
+    const layout = fixture();
+    for (const rank of [1, 2]) {
+      const scene = sceneOf(layout, adaptive);
+      const model = scene.placement!;
+      const { apply, backend, pages } = display(scene);
+      const other = 'n' + rank;
+      const end = model.get(other)!.slot;
+      const remote = scene.objectById('n3')!;
+      const stable = remote.addresses.map(({ page }) => pages.get(page.id));
+      const base = structuredClone(scene.source);
+      const tx = apply(model.swap('n0', other, 0));
+      const fresh = sceneOf(
+        {
+          ...layout,
+          scene: {
+            ...layout.scene,
+            placements: layout.scene.placements.map((row, i) => {
+              if (i !== 0 && i !== rank) {
+                return row;
+              }
+              const { u, v } = layout.scene.placements[i ? 0 : rank]!;
+              return { ...row, u, v };
+            }),
+          },
+        },
+        adaptive,
+      );
+      expectRows(scene, fresh);
+      expect(scene.source).toEqual(base);
+      expect(scene.objectById('n3')).toBe(remote);
+      remote.addresses.forEach(({ page }, i) => expect(pages.get(page.id)).toBe(stable[i]));
+      labelAt(scene, 'n0', end);
+      labelAt(scene, other, start);
+      const patch = scene.patch(backend, other, 'metric', 0.8);
+      expect(patch.patch).toMatchObject({
+        chunk: scene.targets.base!.entityChunks[rank],
+        row: scene.targets.base!.entityRows[rank],
+      });
+      apply(model.undo(tx));
+      labelAt(scene, 'n0', start);
+      labelAt(scene, other, end);
+      expect(scene.snapshot.nodes[rank]!.attributes.metric).toBe(0.8);
+    }
+  },
+);
+
+it.each([false, true])(
+  'keeps the previous exchange undoable when staging either operation fails, adaptive=%s',
+  (adaptive) => {
+    const scene = sceneOf(fixture(), adaptive);
+    const model = scene.placement!;
+    const { apply, pages, uploaded } = display(scene);
+    const first = apply(model.swap('n0', 'n1', 0));
+    const saved = model.save();
+    const before = new Map(pages);
+    const chunks = scene.snapshot.chunks.slice();
+    uploaded.length = 0;
+    for (const draft of [model.swap('n0', 'n2', 1), model.undo(first)]) {
+      // Label ownership is staged after the chunk and overview replacements.
+      vi.spyOn(scene.labels!, 'prepareMove').mockImplementationOnce(() => {
+        throw new Error('Cannot stage labels');
+      });
+      expect(() => apply(draft)).toThrow('Cannot stage labels');
+      expect(model.save()).toEqual(saved);
+      expect(uploaded).toEqual([]);
+      expect(pages.size).toBe(before.size);
+      for (const [id, page] of before) {
+        expect(pages.get(id)).toBe(page);
+      }
+      chunks.forEach((chunk, index) => expect(scene.snapshot.chunks[index]).toBe(chunk));
+      labelAt(scene, 'n0', slot(5, 1));
+      labelAt(scene, 'n1', start);
+      labelAt(scene, 'n2', slot(33, 35));
+    }
+    apply(model.undo(first));
+    expect(model.save()).toMatchObject({ revision: 2, undoOf: null, automaticSlots: [] });
+    expectRows(scene, sceneOf(fixture(), adaptive));
+  },
+);

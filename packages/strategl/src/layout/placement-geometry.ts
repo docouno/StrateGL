@@ -18,8 +18,7 @@ import type {
 } from './validate-snapshot.js';
 
 export interface PlacementGeometryEdit {
-  readonly rank: number;
-  readonly address: RowAddress;
+  readonly moved: ReadonlyMap<number, Point>;
   readonly chunks: ReadonlyMap<number, Chunk>;
   /** All objects on the new pages, including rows that only changed their ordinal. */
   readonly addresses: ReadonlyMap<number, RowAddress>;
@@ -30,7 +29,7 @@ export interface PlacementGeometry {
   readonly snapshot: CapturedSnapshot;
   readonly targets: ValidatedTargetData;
   readonly index: SpatialIndex;
-  prepare(rank: number, u: number, v: number): PlacementGeometryEdit;
+  prepare(positions: ReadonlyMap<string, Point>): PlacementGeometryEdit;
 }
 
 const DETACHED = 'Invalid or detached snapshot chunk';
@@ -145,7 +144,7 @@ function rowTop(height: number, ceiling: number, ports: readonly Port[]): number
  * No writable row or index section is shared with the host. */
 export function createPlacementGeometry(
   validated: ValidatedSnapshotStructure,
-  placement: Pick<PlacementModel, 'forEachPin'>,
+  placement: Pick<PlacementModel, 'forEachPosition'>,
 ): PlacementGeometry {
   const { captured, targets: base, routing } = validated;
   check(!!captured && !!base && !!routing, 'Expected a validated placement grid');
@@ -282,9 +281,9 @@ export function createPlacementGeometry(
     }
   }
 
-  // Apply all pins to one captured baseline before building any index or pages.
+  // Apply all changes to one captured baseline before building any index or pages.
   const initial = repack((visit) => {
-    placement.forEachPin((id, point) => {
+    placement.forEachPosition((id, point) => {
       const start = routing.ends.get(id)!;
       if (point.u !== start.u || point.v !== start.v) {
         visit(targets.slots.get(id)! - targets.containerCount, point);
@@ -302,8 +301,15 @@ export function createPlacementGeometry(
     snapshot,
     targets,
     index,
-    prepare(rank, u, v) {
-      const changed = repack((visit) => visit(rank, { u, v }));
+    prepare(positions) {
+      const moved = new Map<number, Point>();
+      const changed = repack((visit) => {
+        for (const [id, point] of positions) {
+          const rank = targets.slots.get(id)! - targets.containerCount;
+          moved.set(rank, point);
+          visit(rank, point);
+        }
+      });
       const sections: (() => void)[] = [];
       const addresses = new Map<number, RowAddress>();
       for (const [ci, chunk] of changed) {
@@ -314,8 +320,7 @@ export function createPlacementGeometry(
         }
       }
       return {
-        rank,
-        address: addresses.get(rank)!,
+        moved,
         chunks: changed,
         addresses,
         commit() {

@@ -1,11 +1,12 @@
 import type { Point } from '../layout/model.js';
-import type { RenderBackend } from '../render/backend.js';
+import type { PolylineBatch, RenderBackend } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
+import type { AssemblyPoint } from '../world/types.js';
 import type { CameraView } from '../viewport/camera.js';
 import { addPolyline, footprintPath } from './lines.js';
 import type { PreviewMask } from './previews.js';
 
-type Marker = 'source' | 'free' | 'blocked';
+type Marker = 'source' | 'free' | 'blocked' | 'swap';
 const WIDTH_CSS = 3;
 export type MarkerBackend = Pick<RenderBackend, 'setChunk' | 'setOverlay'>;
 
@@ -16,9 +17,47 @@ export interface PlacementOverlay {
   append(out: string[]): void;
 }
 
-function stroke(marker: Marker) {
+function arrowRadius(camera: CameraView): number {
+  return Math.min(7, camera.zoom * (camera.mode === 'isometric' ? 0.15 : 0.3));
+}
+
+// Keep the gap between the arms open even in coarse detail.
+function arrowWidth(camera: CameraView): number {
+  return Math.min(WIDTH_CSS, (arrowRadius(camera) * 2) / 3);
+}
+
+// Build the same chevron in projected CSS pixels in either view. Its tip
+// points into this destination from the other node. The line page itself
+// stays local to the destination even when the two chunks are far apart.
+function arrow(camera: CameraView, point: Point, other: Point) {
+  const iso = camera.mode === 'isometric';
+  const u = point.u - other.u;
+  const v = point.v - other.v;
+  const x = iso ? (u - v) / 2 : u;
+  const y = iso ? (u + v) / 4 : v;
+  const scale = arrowRadius(camera) / Math.hypot(x, y);
+  const dx = x * scale;
+  const dy = y * scale;
+  return [
+    { x: -dx - dy, y: -dy + dx },
+    { x: dx, y: dy },
+    { x: -dx + dy, y: -dy - dx },
+  ] as const;
+}
+
+function direction(camera: CameraView, point: Point, other: Point) {
+  const vertices = arrow(camera, point, other).map(({ x, y }): AssemblyPoint => {
+    const u = camera.mode === 'isometric' ? x + 2 * y : x;
+    const v = camera.mode === 'isometric' ? 2 * y - x : y;
+    return [0.5 + u / camera.zoom, 0.5 + v / camera.zoom, 0];
+  });
   const rows: number[] = [];
-  // Every side spans one ground-axis pitch in either projection.
+  addPolyline(rows, vertices);
+  return new Float64Array(rows);
+}
+
+function outline(marker: Marker) {
+  const rows: number[] = [];
   addPolyline(rows, footprintPath(0, 0, 0, 1, 1), true, 'plan');
   if (marker === 'blocked') {
     addPolyline(rows, [
@@ -40,8 +79,17 @@ function markerPage(id: string) {
   let anchor: Point | undefined;
   let kind: Marker | undefined;
   let count = 0;
-  return (renderer: MarkerBackend, next?: Point, marker?: Marker) => {
-    if (!next || !marker) {
+  let opposite: Point | undefined;
+  let mode: CameraView['mode'] | undefined;
+  let zoom = 0;
+  return (
+    renderer: MarkerBackend,
+    camera?: CameraView,
+    next?: Point,
+    marker?: Marker,
+    other?: Point,
+  ) => {
+    if (!next || !marker || !camera) {
       if (anchor) {
         anchor = kind = undefined;
         count = 0;
@@ -49,32 +97,56 @@ function markerPage(id: string) {
       }
       return 0;
     }
-    if (!anchor || anchor.u !== next.u || anchor.v !== next.v) {
+    const moved = !anchor || anchor.u !== next.u || anchor.v !== next.v;
+    if (moved) {
       renderer.setChunk(id, { originU: next.u, originV: next.v, geometryRevision: ++serial });
       anchor = next;
     }
-    if (kind !== marker) {
-      const segments = stroke(marker);
-      renderer.setOverlay(id, {
-        revision: ++serial,
-        polylines: [
-          {
-            segments,
-            width: WIDTH_CSS,
-            widthUnit: 'css',
-            color: marker === 'blocked' ? 'outline' : 'accent',
-            ...(marker === 'source' && { dash: { onCss: 6, offCss: 3 } }),
-          },
-        ],
-      });
+    if (
+      kind !== marker ||
+      (other &&
+        (moved ||
+          opposite?.u !== other.u ||
+          opposite.v !== other.v ||
+          mode !== camera.mode ||
+          zoom !== camera.zoom))
+    ) {
+      mode = camera.mode;
+      zoom = camera.zoom;
+      opposite = other;
+      const segments = outline(marker);
+      const width = other ? arrowWidth(camera) : WIDTH_CSS;
+      const style = { width, widthUnit: 'css' } as const;
+      const lines: PolylineBatch[] = [
+        {
+          ...style,
+          segments,
+          color: marker === 'blocked' || (other && camera.mode === 'plan') ? 'outline' : 'accent',
+          ...(marker === 'source' && { dash: { onCss: 6, offCss: 3 } }),
+        },
+      ];
       count = segments.length / SEGMENT_STRIDE;
+      if (other) {
+        // The middle of a footprint can show a roof, a side or bare
+        // ground. Give the direction its own contrast on any material.
+        const chevron = direction(camera, next, other);
+        lines.push(
+          { ...style, segments: chevron, width: width + 2, color: [1, 1, 1, 1] },
+          { ...style, segments: chevron, color: [0.08, 0.08, 0.08, 1] },
+        );
+        count += (2 * chevron.length) / SEGMENT_STRIDE;
+      }
+      renderer.setOverlay(id, { revision: ++serial, polylines: lines });
       kind = marker;
     }
     return count;
   };
 }
 
-export function markerCost(target: boolean, blocked: boolean): number {
+export function markerCost(target: boolean, blocked: boolean, swap: boolean): number {
+  if (swap) {
+    return 16;
+  }
   return 4 + (target ? (blocked ? 6 : 4) : 0);
 }
 
@@ -105,10 +177,29 @@ const projected = tile();
 export function visibleMarker(
   camera: CameraView,
   point: Point,
-  exposed: (x: number, y: number) => boolean,
+  exposed: (x: number, y: number, strokeCss?: number) => boolean,
+  other?: Point,
 ): boolean {
   const { left, right, top, bottom } = projectTile(camera, point, projected);
   const { widthCss, heightCss, zoom } = camera;
+
+  if (other) {
+    // Subpixel strokes can collapse both arms into a single dot.
+    const width = arrowWidth(camera);
+    if (width < 1) {
+      return false;
+    }
+    const [a, tip, b] = arrow(camera, point, other);
+    const x = (left + right) / 2;
+    const y = (top + bottom) / 2;
+    if (
+      !exposed(x + tip.x, y + tip.y, width) ||
+      !exposed(x + (a.x + tip.x) / 2, y + (a.y + tip.y) / 2) ||
+      !exposed(x + (b.x + tip.x) / 2, y + (b.y + tip.y) / 2)
+    ) {
+      return false;
+    }
+  }
 
   function edge(x: number, y: number, dx: number, dy: number): boolean {
     if ((!dx && (x < 0 || x >= widthCss)) || (!dy && (y < 0 || y >= heightCss))) {
@@ -158,6 +249,7 @@ export function createPlacementOverlay(): (
   from?: Point,
   to?: Point,
   blocked?: boolean,
+  swap?: boolean,
 ) => PlacementOverlay | undefined {
   const sourceId = 'placement:source';
   const targetId = 'placement:target';
@@ -180,7 +272,7 @@ export function createPlacementOverlay(): (
       }
     },
   };
-  return (renderer, camera, from, to, blocked) => {
+  return (renderer, camera, from, to, blocked, swap) => {
     hint.maskCount = 0;
     if (from && camera) {
       reserve(hint.maskCount++, camera, from);
@@ -188,10 +280,16 @@ export function createPlacementOverlay(): (
         reserve(hint.maskCount++, camera, to);
       }
     }
-    hint.cost = source(renderer, from, 'source');
+    hint.cost = source(renderer, camera, from, swap ? 'swap' : 'source', swap ? to : undefined);
     // Crossing a lane hides the target but keeps its line buffer for the next slot.
     if (!from || to) {
-      hint.cost += target(renderer, to, blocked ? 'blocked' : 'free');
+      hint.cost += target(
+        renderer,
+        camera,
+        to,
+        swap ? 'swap' : blocked ? 'blocked' : 'free',
+        swap ? from : undefined,
+      );
     }
     return from ? hint : undefined;
   };

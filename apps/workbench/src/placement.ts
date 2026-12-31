@@ -3,9 +3,10 @@ import {
   type Engine,
   type PlacementEditor,
   type PlacementOptions,
+  type PlacementPreview,
   type PlacementReason,
 } from 'strategl';
-import type { LayoutTransaction, NodeSlot, PlacementState } from 'strategl/layout';
+import type { LayoutTransaction, NodeSlot, PlacementState, PlacementStep } from 'strategl/layout';
 
 // Change the base key if the fixture or its layout changes. Storage belongs to
 // this example alone and always contains the accepted state and undo together.
@@ -34,6 +35,14 @@ export function describeSlot(slot: NodeSlot) {
   return `(${slot.localU}, ${slot.localV})`;
 }
 
+function describeSwap(verb: string, steps: readonly [PlacementStep, PlacementStep]) {
+  const destinations = steps.map(
+    ({ nodeId, to }) =>
+      `${nodeId} → ${describeSlot(to.slot)} ${to.pinned ? 'Pinned' : 'Automatic'}`,
+  );
+  return verb + ' · ' + destinations.join('\n');
+}
+
 export function movable(id: string) {
   return id !== 'Gate' && id !== 'Pier';
 }
@@ -54,8 +63,12 @@ function readPair(text: string | null): SavedPlacement | null {
     throw new RangeError('Missing stored placement');
   }
   const pair = value as SavedPlacement;
-  if (pair.state.patch.nodePins.some(({ nodeId }) => !movable(nodeId))) {
-    throw new RangeError('A fixed reference cannot be pinned');
+  if (
+    [pair.state.patch.nodePins, pair.state.automaticSlots, pair.state.undoOf ?? []].some((rows) =>
+      rows.some(({ nodeId }) => !movable(nodeId)),
+    )
+  ) {
+    throw new RangeError('A fixed reference cannot move');
   }
   return pair;
 }
@@ -69,7 +82,7 @@ export function createPlacementDemo(
   let editor: PlacementEditor | null = null;
   let stored: string | null | undefined;
   let unsaved = false;
-  let active = false;
+  let active: PlacementPreview | null = null;
   let message = '';
   let error = '';
   let blocked = false;
@@ -126,25 +139,40 @@ export function createPlacementDemo(
       baseKey,
       ...(current && { initial: current.state }),
       canMove: (id) => editing && movable(id),
+      canSwap: () => editing,
       onInstall,
       onPreview(preview) {
-        active = !!preview;
         if (preview) {
-          const { nodeId, target, reason } = preview;
-          const destination = target ? ' → ' + describeSlot(target) : '';
-          message = nodeId + destination + ' · ' + (reason ? reasonText[reason] : 'Free slot');
+          const { nodeId, target, reason, swap } = preview;
+          const prefix = nodeId + (target ? ' → ' + describeSlot(target) : '') + ' · ';
+          if (swap) {
+            message = describeSwap('Swap', swap);
+          } else if (target && reason === 'unavailable') {
+            message = prefix + 'Wait for markers. Zoom in if needed.';
+          } else {
+            message = prefix + (reason ? reasonText[reason] : 'Free slot');
+          }
+          feedbackRevision++;
+        } else if (active?.target && active.reason === 'unavailable') {
+          message = active.nodeId + ' · Retry and wait for markers before releasing.';
           feedbackRevision++;
         }
+        active = preview;
         refresh();
       },
       onChange({ kind, transaction }, activeEditor) {
         current = {
           state: activeEditor.save(),
-          transaction: kind === 'move' ? transaction : null,
+          transaction: kind === 'undo' ? null : transaction,
         };
-        const { nodeId, to } = transaction.forward;
-        const verb = kind === 'move' ? 'Moved' : 'Restored';
-        message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
+        const { forward } = transaction;
+        if (forward.length === 2) {
+          message = describeSwap(kind === 'swap' ? 'Swapped' : 'Restored', forward);
+        } else {
+          const { nodeId, to } = forward[0];
+          const verb = kind === 'move' ? 'Moved' : 'Restored';
+          message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
+        }
         unsaved = true;
         persist(current);
         refresh();
@@ -220,7 +248,7 @@ export function createPlacementDemo(
     selected,
     setEditing(enabled: boolean) {
       editing = enabled;
-      if (!enabled && active) {
+      if (!enabled) {
         editor?.cancel();
       }
     },
@@ -233,7 +261,7 @@ export function createPlacementDemo(
       return {
         id,
         place: id && !blocked ? owner?.get(id) : null,
-        active,
+        active: !!active,
         message,
         error: unsaved ? 'Unsaved changes. ' + error : error,
         blocked,

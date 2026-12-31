@@ -4,6 +4,7 @@ export function observeSurfaceSize(
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
+  onPathChange?: () => void,
 ): { refreshSize(this: void): void } {
   let horizontal = true;
   let awaitingObservation = false;
@@ -15,7 +16,7 @@ export function observeSurfaceSize(
   let observedOffsetWidth = 0;
   let observedOffsetHeight = 0;
   let measurementTask: number | null = null;
-  const path: Node[] = [];
+  const path: WeakRef<Node>[] = [];
 
   function observeBox(): void {
     awaitingObservation = true;
@@ -52,7 +53,7 @@ export function observeSurfaceSize(
   function syncPath(): void {
     let el: Node | null = surface;
     let index = 0;
-    while (el && el === path[index]) {
+    while (el && el === path[index]?.deref()) {
       el = parent(el);
       index++;
     }
@@ -62,15 +63,19 @@ export function observeSurfaceSize(
     styles.disconnect();
     path.length = index;
     while (el) {
-      path.push(el);
+      path.push(new WeakRef(el));
       el = parent(el);
     }
-    for (const ancestor of path) {
-      styles.observe(ancestor, {
-        attributes: ancestor instanceof view.Element,
-        childList: ancestor !== surface,
-      });
+    for (const ref of path) {
+      const ancestor = ref.deref();
+      if (ancestor) {
+        styles.observe(ancestor, {
+          attributes: ancestor instanceof view.Element,
+          childList: ancestor !== surface,
+        });
+      }
     }
+    onPathChange?.();
     if (!surface.isConnected) {
       // Reinsertion can happen before the browser ever reports a zero size.
       // Start a new observation so an unchanged logical size is delivered too.
@@ -89,7 +94,8 @@ export function observeSurfaceSize(
     let sy = sx;
     // The visual border box includes the browser's actual padding, borders
     // and scrollbar gutters. Undo the positive axis scales supported by input.
-    for (const el of path) {
+    for (const ref of path) {
+      const el = ref.deref();
       if (!(el instanceof view.Element)) {
         continue;
       }

@@ -221,6 +221,7 @@ test('binds onInstall synchronously before subscribers and skips superseded uplo
             baseKey: 'wrong-key',
             revision: 0,
             patch: { nodePins: [] },
+            automaticSlots: [],
             undoOf: null,
           },
           onInstall() {

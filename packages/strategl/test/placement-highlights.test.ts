@@ -569,18 +569,18 @@ test.each([
     expect(baseline.length).toBeGreaterThan(0);
     // n1 has two ports. Its markers must survive both a shared chunk and a
     // shift in the packed row when n0 (one port) leaves that chunk.
-    const neighbor = [...current.overlays].filter(([, overlay]) => {
-      const line = overlay.polylines[0]!;
-      return line.color === 'contact' && line.segments.length > 2 * SEGMENT_STRIDE;
-    });
-    expect(neighbor).toHaveLength(2);
+    const neighbors = () =>
+      [...current.overlays].filter(([, overlay]) => {
+        const line = overlay.polylines[0]!;
+        return line.color === 'contact' && line.segments.length > 2 * SEGMENT_STRIDE;
+      });
+    expect(neighbors()).toHaveLength(2);
 
     function accept(step: ReturnType<typeof placement.move>) {
       if (typeof step === 'string') {
         throw new Error(step);
       }
-      const { u, v } = step.point;
-      const edit = geometry.prepare(0, u, v);
+      const edit = geometry.prepare(step.positions);
       const publish = presentation.prepareMove(edit);
       edit.commit();
       step.commit();
@@ -588,6 +588,32 @@ test.each([
       return step.transaction;
     }
 
+    const swap = accept(placement.swap('n0', 'n1', placement.revision));
+    const { scene } = layout;
+    const exchanged = packScene({
+      ...layout,
+      scene: {
+        ...scene,
+        placements: scene.placements.map((row, i) => {
+          if (i > 1) {
+            return row;
+          }
+          const { u, v } = scene.placements[1 - i]!;
+          return { ...row, u, v };
+        }),
+      },
+    });
+    const fresh = createInteractionController({ snapshot: exchanged, ...interaction });
+    if (focused) {
+      fresh.setFocus('n0');
+    }
+    const swapped = draw(exchanged, fresh.getHighlights(), lod);
+    expect(current.strokes()).toEqual(swapped.strokes());
+    swapped.highlights.dispose();
+    accept(placement.undo(swap));
+    expect(current.strokes()).toEqual(baseline);
+
+    const neighbor = neighbors();
     // Same row, a new row among other selected neighbors, then an empty chunk.
     for (const [localU, localV] of [
       [1, 11],
@@ -804,4 +830,199 @@ test('skips empty debug entries and retains hover estimates for portless nodes u
   expect(recB.calls.uploads).toBe(uploadsAfterB1);
   expect(recB.calls.released).toBe(releasesAfterB1);
   recB.highlights.dispose();
+});
+
+test('tracks passive target highlights across a cross-chunk swap and undo', () => {
+  const layout = grid(100);
+  const validated = validateSceneSnapshot(packScene(layout), {
+    collectTargets: true,
+    buildRouting: true,
+    captureAttributes: true,
+  });
+  const placement = createPlacement(validated, 'grid-swap-targets');
+  const geometry = createPlacementGeometry(validated, placement);
+  const { snapshot, targets } = geometry;
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot, interaction: undefined, validatedTargets: targets },
+    () => true,
+  );
+  const targetIndex = getControllerTargetIndex(controller)!;
+  const camera: CameraView = {
+    mode: 'plan',
+    centerU: snapshot.origin.u + 10,
+    centerV: snapshot.origin.v + 10,
+    widthCss: 800,
+    heightCss: 800,
+    zoom: 16,
+  };
+  const rec = record(snapshot, false, true, targetIndex);
+  const renderAll = () => {
+    const visible = snapshot.chunks.map((_, i) => i);
+    rec.highlights.prepareDirect(visible, camera, 12, portTop);
+    const pages: string[] = [];
+    rec.highlights.appendChunks(visible, 'plan', 'full', pages, 0);
+    return pages.map((id) => {
+      const chunk = rec.chunks.get(id)!;
+      const line = rec.overlays.get(id)!.polylines[0]!;
+      return [
+        chunk.originU,
+        chunk.originV,
+        line.color,
+        ...Array.from(line.segments, (n) => Math.round(n * 1e4)),
+      ];
+    });
+  };
+  function accept(step: ReturnType<typeof placement.move>) {
+    if (typeof step === 'string') {
+      throw new Error(step);
+    }
+    const edit = geometry.prepare(step.positions);
+    const oldChunks = [...step.positions.keys()].map(
+      (id) => [id, targets.entityChunks[targets.slots.get(id)! - targets.containerCount]!] as const,
+    );
+    const publish = presentation.prepareMove(edit);
+    edit.commit();
+    step.commit();
+    const changes = publish();
+    for (const [id, oldChunk] of oldChunks) {
+      rec.highlights.moveTarget(id, oldChunk);
+    }
+    if (changes === null) {
+      rec.highlights.sync(controller.getHighlights());
+    } else if (changes.length) {
+      rec.highlights.apply(changes);
+    }
+    return step.transaction;
+  }
+
+  // Move n1 to a distinct chunk so n0 and n1 live in different chunks before swapping.
+  accept(placement.move('n1', { explicitContainerId: 'root', localU: 1, localV: 19 }));
+  const chunk0 = targets.entityChunks[targets.slots.get('n0')! - targets.containerCount]!;
+  const chunk1 = targets.entityChunks[targets.slots.get('n1')! - targets.containerCount]!;
+  expect(chunk0).not.toBe(chunk1);
+
+  rec.highlights.syncTargetHighlights(['n0', 'n1']);
+  const before = renderAll();
+  expect(before).toHaveLength(2);
+
+  const swap = accept(placement.swap('n0', 'n1', placement.revision));
+  const afterSwap = renderAll();
+  expect(afterSwap).toHaveLength(2);
+  // Swapping two identical target-highlighted nodes preserves the exact pair of screen boxes,
+  // and removing n0 clears only n0's new chunk (chunk1) while leaving n1 at chunk0.
+  rec.highlights.syncTargetHighlights(['n1']);
+  const onlyN1 = renderAll();
+  expect(onlyN1).toHaveLength(1);
+  expect(onlyN1[0]![0]).toBe(snapshot.chunks[chunk0]!.origin[0]);
+  expect(onlyN1[0]![1]).toBe(snapshot.chunks[chunk0]!.origin[1]);
+  rec.highlights.syncTargetHighlights(['n0']);
+  const onlyN0 = renderAll();
+  expect(onlyN0).toHaveLength(1);
+  expect(onlyN0[0]![0]).toBe(snapshot.chunks[chunk1]!.origin[0]);
+  expect(onlyN0[0]![1]).toBe(snapshot.chunks[chunk1]!.origin[1]);
+
+  // Also cover swapping when one target-highlighted node is actively selected
+  // while the other remains passive, then clearing selection to restore the passive layer.
+  rec.highlights.syncTargetHighlights(['n0', 'n1']);
+  expect(renderAll()).toEqual(afterSwap);
+  controller.select('n0');
+  rec.highlights.sync(controller.getHighlights());
+  const mixedBeforeUndo = renderAll();
+  expect(mixedBeforeUndo).toHaveLength(2);
+  expect(mixedBeforeUndo.map((entry) => entry[2])).toEqual(['accent', 'outline']);
+
+  accept(placement.undo(swap));
+  const mixedAfterUndo = renderAll();
+  expect(mixedAfterUndo).toHaveLength(2);
+  expect(mixedAfterUndo.map((entry) => entry[2])).toEqual(['accent', 'outline']);
+  expect(mixedAfterUndo[0]![0]).toBe(snapshot.chunks[chunk1]!.origin[0]);
+  expect(mixedAfterUndo[0]![1]).toBe(snapshot.chunks[chunk1]!.origin[1]);
+  expect(mixedAfterUndo[1]![0]).toBe(snapshot.chunks[chunk0]!.origin[0]);
+  expect(mixedAfterUndo[1]![1]).toBe(snapshot.chunks[chunk0]!.origin[1]);
+
+  controller.clearSelection();
+  rec.highlights.sync(controller.getHighlights());
+  rec.highlights.syncTargetHighlights(['n0']);
+  const restoredN0 = renderAll();
+  expect(restoredN0).toHaveLength(1);
+  expect(restoredN0[0]![0]).toBe(snapshot.chunks[chunk0]!.origin[0]);
+  expect(restoredN0[0]![1]).toBe(snapshot.chunks[chunk0]!.origin[1]);
+
+  // Passive target highlights and cross-chunk moves must preserve the reserve Set
+  // so subsequent cross-chunk hover transitions allocate zero Sets.
+  const n0Hover = (() => {
+    controller.setHover('n0');
+    return controller.getHighlights()[0]!;
+  })();
+  const n1Hover = (() => {
+    controller.setHover('n1');
+    return controller.getHighlights()[0]!;
+  })();
+  const rootHover = (() => {
+    controller.setHover('root');
+    return controller.getHighlights()[0]!;
+  })();
+  controller.setHover(null);
+  rec.highlights.sync(controller.getHighlights());
+
+  const OriginalSet = globalThis.Set;
+  let sets = 0;
+  class CountingSet<T> extends OriginalSet<T> {
+    constructor(values?: readonly T[] | Iterable<T> | null) {
+      super(values);
+      sets++;
+    }
+  }
+  const measureSets = (fn: () => void) => {
+    sets = 0;
+    globalThis.Set = CountingSet;
+    try {
+      fn();
+    } finally {
+      globalThis.Set = OriginalSet;
+    }
+    return sets;
+  };
+
+  // Scenario 1: passive target in chunk0, then hover moves into empty chunk1.
+  rec.highlights.syncTargetHighlights([]);
+  rec.highlights.syncTargetHighlights(['n0']);
+  expect(
+    measureSets(() => {
+      rec.highlights.apply([n1Hover]);
+      rec.highlights.apply(['n1']);
+    }),
+  ).toBe(0);
+
+  // Scenario 2: promote a currently hovered node to a passive target, then hover another chunk.
+  rec.highlights.syncTargetHighlights([]);
+  rec.highlights.apply([n0Hover]);
+  rec.highlights.syncTargetHighlights(['n0']);
+  expect(
+    measureSets(() => {
+      rec.highlights.apply(['n0', n1Hover]);
+      rec.highlights.apply(['n1']);
+    }),
+  ).toBe(0);
+
+  // Scenario 3: cross-chunk moveTarget when another passive target keeps the source chunk occupied,
+  // then hover enters an unoccupied bucket (FIELD via 'root').
+  const sameChunkPeer = snapshot.nodes.find((node) => {
+    if (node.id === 'n0' || node.id === 'n1') {
+      return false;
+    }
+    return targets.entityChunks[targets.slots.get(node.id)! - targets.containerCount] === chunk0;
+  })!.id;
+  rec.highlights.syncTargetHighlights(['n0', sameChunkPeer]);
+  const splitSwap = accept(placement.swap('n0', 'n1', placement.revision));
+  expect(
+    measureSets(() => {
+      rec.highlights.apply([rootHover]);
+      rec.highlights.apply(['root']);
+    }),
+  ).toBe(0);
+  accept(placement.undo(splitSwap));
+
+  rec.highlights.dispose();
+  expect(rec.chunks.size).toBe(0);
 });
