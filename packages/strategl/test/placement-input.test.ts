@@ -25955,3 +25955,652 @@ it('guards captureRelease sourceHidden, trackEvent sample vetoes, navigation thr
     }
   }
 });
+
+it('clears bubble markers before untrackTentative, cancels tap on move throw, settles missing-admission release hover, honors view-callback preventDefault, and clears startingId in down', () => {
+  const graph = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 1 },
+  );
+
+  const makeHarness = (closedShadow: boolean, editable = true) => {
+    let throwResolve: string | null = null;
+    let throwRect: string | null = null;
+    let scaleNull = false;
+    let viewHook: (() => void) | undefined;
+    let previewHook: ((preview: PlacementPreview | null) => void) | undefined;
+    let hasCaptureHook: ((pointerId: number) => boolean) | undefined;
+    const capturedIds = new Set<number>();
+    const scene = prepareScene(
+      packScene(graph),
+      world,
+      `nav-guard-${closedShadow}-${editable}`,
+      editable
+        ? {
+            placement: {
+              baseKey: `nav-guard-${closedShadow}-${editable}`,
+              canMove: () => true,
+              canSwap: () => true,
+              onPreview: (p) => {
+                previewHook?.(p);
+              },
+            },
+          }
+        : undefined,
+    );
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU: 2,
+      centerV: 2,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const rect = { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 } as DOMRect;
+    class PhaseTarget extends EventTarget {
+      private cap = new Map<string, Set<EventListenerOrEventListenerObject>>();
+      private bub = new Map<string, Set<EventListenerOrEventListenerObject>>();
+      override addEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ): void {
+        if (!listener) {
+          return;
+        }
+        const isCap = typeof options === 'boolean' ? options : !!options?.capture;
+        const map = isCap ? this.cap : this.bub;
+        let set = map.get(type);
+        if (!set) {
+          set = new Set();
+          map.set(type, set);
+        }
+        set.add(listener);
+        if (typeof options === 'object' && options?.signal) {
+          options.signal.addEventListener('abort', () => set.delete(listener), { once: true });
+        }
+      }
+      override removeEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ): void {
+        if (!listener) {
+          return;
+        }
+        const isCap = typeof options === 'boolean' ? options : !!options?.capture;
+        (isCap ? this.cap : this.bub).get(type)?.delete(listener);
+      }
+      dispatchPhase(ev: Event, capture: boolean): void {
+        for (const listener of [...((capture ? this.cap : this.bub).get(ev.type) ?? [])]) {
+          if (typeof listener === 'function') {
+            listener.call(this, ev);
+          } else {
+            listener.handleEvent(ev);
+          }
+        }
+      }
+    }
+    class MockEl extends PhaseTarget {
+      ownerDocument: unknown = null;
+      parentNode: PhaseTarget | null = null;
+      root: PhaseTarget | null = null;
+      isConnected = true;
+      tabIndex = 0;
+      style: Record<string, string> = {};
+      getBoundingClientRect = () => {
+        if (throwRect) {
+          const msg = throwRect;
+          throwRect = null;
+          throw new Error(msg);
+        }
+        return rect;
+      };
+      getRootNode = () => this.root ?? this.ownerDocument;
+      contains = (node: unknown) => node === this;
+      matches = (query: string) =>
+        query === ':focus' && (this.ownerDocument as MockDoc | null)?.activeElement === this;
+      focus = () => {
+        if (this.ownerDocument) {
+          (this.ownerDocument as MockDoc).activeElement = this;
+        }
+      };
+      setPointerCapture = (id: number) => {
+        capturedIds.add(id);
+      };
+      releasePointerCapture = (id: number) => {
+        capturedIds.delete(id);
+      };
+      hasPointerCapture = (id: number) =>
+        hasCaptureHook ? hasCaptureHook(id) : capturedIds.has(id);
+    }
+    class MockClosedShadow extends PhaseTarget {
+      readonly mode = 'closed';
+      readonly host: MockEl;
+      activeElement: unknown = null;
+      hit: unknown = null;
+      constructor(host: MockEl) {
+        super();
+        this.host = host;
+      }
+      elementFromPoint = () => this.hit;
+      contains = (node: unknown) => node === this.hit;
+    }
+    class MockDoc extends PhaseTarget {
+      defaultView: unknown = null;
+      activeElement: unknown = null;
+      visibilityState = 'visible';
+      hit: unknown = null;
+      elementFromPoint = () => this.hit;
+      contains = () => true;
+    }
+    const win = Object.assign(new PhaseTarget(), {
+      Document: MockDoc,
+      DocumentFragment: class {},
+      ShadowRoot: MockClosedShadow,
+      HTMLElement: MockEl,
+      Element: MockEl,
+      Node: PhaseTarget,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      devicePixelRatio: 1,
+      getComputedStyle: () => ({
+        touchAction: 'none',
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '600px',
+        height: '600px',
+      }),
+    });
+    const doc = new MockDoc();
+    doc.defaultView = win;
+    const hostEl = new MockEl();
+    hostEl.ownerDocument = doc;
+    hostEl.parentNode = doc;
+    hostEl.root = doc;
+    const shadow = closedShadow ? new MockClosedShadow(hostEl) : null;
+    const surface = new MockEl();
+    surface.ownerDocument = doc;
+    surface.parentNode = shadow ?? doc;
+    surface.root = shadow ?? doc;
+    doc.hit = closedShadow ? hostEl : surface;
+    if (shadow) {
+      shadow.hit = surface;
+    }
+
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      {
+        interaction: undefined,
+        snapshot: scene.snapshot,
+        validatedTargets: scene.targets,
+        invalidate() {},
+      },
+      () => true,
+      () => true,
+      (id, settle, hidden) => adapter.recordHover(id, settle, hidden),
+    );
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => adapter.placement.active,
+      begin: (id) => adapter.placement.begin(id),
+      cancel: () => adapter.placement.cancel(),
+      publish(_b, draft, accepted) {
+        draft.commit();
+        adapter.commitMove(accepted);
+      },
+    });
+    if (editable) {
+      runtime.install();
+    }
+    const adapter = attachRuntimeInput(
+      surface as unknown as HTMLElement,
+      camera,
+      {
+        controller,
+        placement: {
+          scene: () => scene,
+          regions: () => undefined,
+          directDetail: () => 'full',
+          previewsReady: () => true,
+          checkMove: runtime.checkMove,
+          preview: { revision: 0 },
+          checkSwap: runtime.checkSwap,
+          swap: runtime.swap,
+          move: runtime.move,
+          invalidate() {},
+        },
+        size: () => ({ width: 600, height: 600 }),
+        scale: () => (scaleNull ? null : { x: 1, y: 1 }),
+        zoomAt() {},
+        view: () => {
+          viewHook?.();
+          return camera;
+        },
+        presentedView: () => camera,
+        frameId: () => 1,
+        shapeRevision: () => 1,
+        canResolve: () => true,
+        canPick: () => true,
+        previews: {
+          contains: () => false,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_s, x, y, needsHit) {
+          if (throwResolve) {
+            const msg = throwResolve;
+            throwResolve = null;
+            throw new Error(msg);
+          }
+          return pickScene(scene, camera, x, y, 'full', needsHit);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    const step = (visibilityChanged = false) => {
+      const hit = adapter.prepareHover(camera, 'full', visibilityChanged);
+      if (hit !== undefined) {
+        presentation.prepare(undefined, hit);
+        presentation.commit();
+      }
+      adapter.commitHover();
+    };
+    const b0 = controller.getTarget('n0')!.bounds;
+    const b1 = controller.getTarget('n1')!.bounds;
+    const p0 = camera.project((b0.minU + b0.maxU) / 2, (b0.minV + b0.maxV) / 2, 0, { x: 0, y: 0 });
+    const p1 = camera.project((b1.minU + b1.maxU) / 2, (b1.minV + b1.maxV) / 2, 0, { x: 0, y: 0 });
+    const makeEv = (
+      type: string,
+      x: number,
+      y: number,
+      target: PhaseTarget,
+      path: EventTarget[],
+      buttons = 0,
+      pointerId = 9,
+      trusted = false,
+    ) => {
+      const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+        pointerId,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons,
+        clientX: x,
+        clientY: y,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        composedPath: () => path,
+        getCoalescedEvents: () => [],
+      });
+      Object.defineProperty(ev, 'target', { value: target, configurable: true });
+      if (trusted) {
+        Object.defineProperty(ev, 'isTrusted', { value: true, configurable: true });
+      }
+      return ev;
+    };
+    const dispatchSurface = (
+      type: string,
+      x: number,
+      y: number,
+      buttons = 0,
+      pointerId = 9,
+      trusted = false,
+    ) => {
+      const ev = makeEv(
+        type,
+        x,
+        y,
+        closedShadow ? hostEl : surface,
+        closedShadow ? [hostEl, doc, win] : [surface, doc, win],
+        buttons,
+        pointerId,
+        trusted,
+      );
+      win.dispatchPhase(ev, true);
+      if (shadow) {
+        Object.defineProperty(ev, 'target', { value: surface, configurable: true });
+        ev.composedPath = () => [surface, shadow, hostEl, doc, win];
+        shadow.dispatchPhase(ev, true);
+      }
+      surface.dispatchPhase(ev, false);
+      win.dispatchPhase(ev, false);
+      return ev;
+    };
+    return {
+      win,
+      doc,
+      hostEl,
+      shadow,
+      surface,
+      controller,
+      runtime,
+      adapter,
+      step,
+      p0,
+      p1,
+      makeEv,
+      dispatchSurface,
+      setThrowResolve: (msg: string | null) => {
+        throwResolve = msg;
+      },
+      setThrowRect: (msg: string | null) => {
+        throwRect = msg;
+      },
+      setScaleNull: (flag: boolean) => {
+        scaleNull = flag;
+      },
+      setViewHook: (fn: (() => void) | undefined) => {
+        viewHook = fn;
+      },
+      setPreviewHook: (fn: ((p: PlacementPreview | null) => void) | undefined) => {
+        previewHook = fn;
+      },
+      setHasCaptureHook: (fn: ((id: number) => boolean) | undefined) => {
+        hasCaptureHook = fn;
+      },
+    };
+  };
+
+  // 1a. onViewBubblePointer clears idleKind before untrackTentative so a throw in refreshHover does not inflate idleEvicted.
+  {
+    const h = makeHarness(true, true);
+    try {
+      h.dispatchSurface('pointermove', h.p0.x, h.p0.y);
+      expect(h.controller.hoveredId).toBe('n0');
+
+      const e1 = h.makeEv('pointermove', h.p0.x, h.p0.y, h.hostEl, [h.hostEl, h.doc, h.win]);
+      h.win.dispatchPhase(e1, true);
+      e1.preventDefault();
+      // Sync latches tentativeBlocked = true while keeping e1 tracked at mode 1.
+      h.step(true);
+      h.setThrowResolve('bubble untrack refresh');
+      expect(() => h.win.dispatchPhase(e1, false)).toThrow('bubble untrack refresh');
+
+      h.dispatchSurface('pointermove', h.p0.x, h.p0.y);
+      const e4 = h.makeEv('pointermove', h.p1.x, h.p1.y, h.surface, [
+        h.surface,
+        h.shadow!,
+        h.hostEl,
+        h.doc,
+        h.win,
+      ]);
+      h.surface.dispatchPhase(e4, false);
+      expect(h.controller.hoveredId).toBe('n1');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 1b. onViewBubblePointer clears idleKind before untrackTentative so a reentrant idle move from refreshHover does not inflate idleEvicted.
+  {
+    const h = makeHarness(true, true);
+    try {
+      h.dispatchSurface('pointermove', h.p0.x, h.p0.y);
+      expect(h.controller.hoveredId).toBe('n0');
+      h.controller.setHover(null);
+      expect(h.controller.hoveredId).toBeNull();
+
+      const e1 = h.makeEv('pointermove', h.p0.x, h.p0.y, h.hostEl, [h.hostEl, h.doc, h.win]);
+      h.win.dispatchPhase(e1, true);
+      e1.preventDefault();
+      h.step(true);
+      expect(h.controller.hoveredId).toBeNull();
+
+      let nestedFired = false;
+      const stop = h.controller.subscribe(() => {
+        if (!nestedFired && h.controller.hoveredId === 'n0') {
+          nestedFired = true;
+          h.dispatchSurface('pointermove', h.p0.x, h.p0.y);
+        }
+      });
+      h.win.dispatchPhase(e1, false);
+      stop();
+      expect(nestedFired).toBe(true);
+
+      const e4 = h.makeEv('pointermove', h.p1.x, h.p1.y, h.surface, [
+        h.surface,
+        h.shadow!,
+        h.hostEl,
+        h.doc,
+        h.win,
+      ]);
+      h.surface.dispatchPhase(e4, false);
+      expect(h.controller.hoveredId).toBe('n1');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 2. Non-placement checkSingleMoveRadius throw clears press and marks move unclassified so pointerup does not fire a false tap.
+  {
+    const h = makeHarness(false, false);
+    try {
+      h.dispatchSurface('pointerdown', h.p0.x, h.p0.y, 1, 31);
+      expect(h.controller.selection).toEqual([]);
+      h.setScaleNull(true);
+      h.setThrowRect('non-action move rect');
+      const m1 = h.makeEv(
+        'pointermove',
+        h.p0.x + 100,
+        h.p0.y + 100,
+        h.surface,
+        [h.surface, h.doc, h.win],
+        1,
+        31,
+      );
+      expect(() => h.win.dispatchPhase(m1, true)).toThrow('non-action move rect');
+      h.setScaleNull(false);
+      h.surface.dispatchPhase(m1, false);
+      h.dispatchSurface('pointerup', h.p0.x, h.p0.y, 0, 31);
+      expect(h.controller.selection).toEqual([]);
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 3. up() missing-admission branch settles release hover on both prevented and unprevented second pointerup.
+  {
+    const h = makeHarness(false, true);
+    try {
+      // 3a. Prevented second pointerup clears hover instead of leaving it permanently stuck on n1.
+      h.dispatchSurface('pointerdown', h.p0.x, h.p0.y, 1, 41);
+      h.dispatchSurface('pointermove', h.p1.x, h.p1.y, 1, 41);
+      h.step();
+      expect(h.controller.hoveredId).toBe('n1');
+      const up1 = h.makeEv(
+        'pointerup',
+        h.p1.x,
+        h.p1.y,
+        h.surface,
+        [h.surface, h.doc, h.win],
+        0,
+        41,
+      );
+      h.win.dispatchPhase(up1, true);
+      const up2 = h.makeEv(
+        'pointerup',
+        h.p1.x,
+        h.p1.y,
+        h.surface,
+        [h.surface, h.doc, h.win],
+        0,
+        41,
+      );
+      h.win.dispatchPhase(up2, true);
+      up2.preventDefault();
+      h.surface.dispatchPhase(up2, false);
+      expect(h.adapter.placement.active).toBe(false);
+      expect(h.controller.hoveredId).toBeNull();
+      h.step(true);
+      expect(h.controller.hoveredId).toBeNull();
+
+      // 3b. Unprevented second pointerup over n0 refreshes hover to n0.
+      h.dispatchSurface('pointerdown', h.p0.x, h.p0.y, 1, 42);
+      h.dispatchSurface('pointermove', h.p1.x, h.p1.y, 1, 42);
+      h.step();
+      expect(h.controller.hoveredId).toBe('n1');
+      const up3 = h.makeEv(
+        'pointerup',
+        h.p1.x,
+        h.p1.y,
+        h.surface,
+        [h.surface, h.doc, h.win],
+        0,
+        42,
+      );
+      h.win.dispatchPhase(up3, true);
+      const up4 = h.makeEv(
+        'pointerup',
+        h.p0.x,
+        h.p0.y,
+        h.surface,
+        [h.surface, h.doc, h.win],
+        0,
+        42,
+      );
+      h.win.dispatchPhase(up4, true);
+      h.surface.dispatchPhase(up4, false);
+      expect(h.adapter.placement.active).toBe(false);
+      expect(h.controller.hoveredId).toBe('n0');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 4. updateHover honors event.defaultPrevented set inside options.view() and defers getCoalescedEvents() until active & accepted.
+  {
+    const h = makeHarness(false, true);
+    try {
+      h.dispatchSurface('pointermove', h.p0.x, h.p0.y);
+      expect(h.controller.hoveredId).toBe('n0');
+
+      const seenPreviews: (PlacementPreview | null)[] = [];
+      h.setPreviewHook((p) => {
+        seenPreviews.push(p);
+      });
+      expect(h.runtime.editor!.begin('n0')).toEqual({ ok: true });
+      seenPreviews.length = 0;
+
+      let coalescedCalls = 0;
+      const ev = h.makeEv('pointermove', h.p1.x, h.p1.y, h.surface, [h.surface, h.doc, h.win]);
+      ev.getCoalescedEvents = () => {
+        coalescedCalls++;
+        return [];
+      };
+      h.setViewHook(() => {
+        ev.preventDefault();
+      });
+      h.win.dispatchPhase(ev, true);
+      h.surface.dispatchPhase(ev, false);
+      h.setViewHook(undefined);
+
+      expect(coalescedCalls).toBe(0);
+      expect(h.controller.hoveredId).toBeNull();
+      expect(seenPreviews.some((p) => p?.swap !== null)).toBe(false);
+      h.step(true);
+      expect(h.controller.hoveredId).toBeNull();
+
+      // Idle move (!active) never calls getCoalescedEvents().
+      expect(h.runtime.editor!.cancel()).toBe(true);
+      const idleEv = h.makeEv('pointermove', h.p1.x, h.p1.y, h.surface, [h.surface, h.doc, h.win]);
+      idleEv.getCoalescedEvents = () => {
+        coalescedCalls++;
+        return [];
+      };
+      h.win.dispatchPhase(idleEv, true);
+      h.surface.dispatchPhase(idleEv, false);
+      expect(coalescedCalls).toBe(0);
+      expect(h.controller.hoveredId).toBe('n1');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 5a. down() clears startingId when pruneLostPendingContacts throws.
+  {
+    const h = makeHarness(false, true);
+    try {
+      h.dispatchSurface('pointerdown', 50, 50, 1, 51, true);
+      let checks = 0;
+      h.setHasCaptureHook((id) => {
+        if (id === 51) {
+          checks++;
+          if (checks === 1) {
+            return true;
+          }
+          if (checks === 2) {
+            throw new Error('prune capture');
+          }
+        }
+        return false;
+      });
+      const d2 = h.makeEv('pointerdown', 80, 80, h.surface, [h.surface, h.doc, h.win], 1, 52);
+      expect(() => h.surface.dispatchPhase(d2, false)).toThrow('prune capture');
+      h.setHasCaptureHook(undefined);
+      h.dispatchSurface('pointerup', 50, 50, 0, 51);
+      expect(h.runtime.editor!.begin('n0')).toEqual({ ok: true });
+      expect(h.runtime.editor!.cancel()).toBe(true);
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 5b. down() clears startingId when flushArmedMove throws via onPreview.
+  {
+    const h = makeHarness(false, true);
+    try {
+      h.surface.focus();
+      expect(h.runtime.editor!.begin('n0')).toEqual({ ok: true });
+      h.dispatchSurface('pointermove', h.p1.x, h.p1.y, 0, 60);
+      // Capture-only move sets armedPendingSeq without reaching surface.
+      const capMove = h.makeEv(
+        'pointermove',
+        h.p1.x + 1,
+        h.p1.y,
+        h.surface,
+        [h.surface, h.doc, h.win],
+        0,
+        60,
+      );
+      h.win.dispatchPhase(capMove, true);
+      h.setPreviewHook(() => {
+        throw new Error('flush armed preview');
+      });
+      const d = h.makeEv(
+        'pointerdown',
+        h.p0.x,
+        h.p0.y,
+        h.surface,
+        [h.surface, h.doc, h.win],
+        1,
+        61,
+      );
+      expect(() => h.surface.dispatchPhase(d, false)).toThrow('flush armed preview');
+      h.setPreviewHook(undefined);
+      expect(h.adapter.placement.active).toBe(false);
+      expect(h.runtime.editor!.begin('n0')).toEqual({ ok: true });
+      expect(h.runtime.editor!.cancel()).toBe(true);
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+});

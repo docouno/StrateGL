@@ -2293,21 +2293,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     // Suppress native focus even if a hit getter hands focus to a control.
     event.preventDefault();
-    if (contacts.length === 0) {
-      flushArmedMove();
-    }
-    const intent = capturedDown ? capturedDown.hoverRevision : pointer?.hoverRevision;
-    const initialSample = capturedDown ? capturedDown.hoverSample : pointer?.hoverSample;
-    const pressDetails: MousePress = {
-      pointerId: id,
-      pointerType,
-      isPrimary,
-      shiftKey,
-      clientX: x,
-      clientY: y,
-    };
+    let intent: number | undefined;
+    let initialSample: number | undefined;
     let tap: Press | null;
     try {
+      if (contacts.length === 0) {
+        flushArmedMove();
+        if (disposed || startingId !== id) {
+          return;
+        }
+      }
+      intent = capturedDown ? capturedDown.hoverRevision : pointer?.hoverRevision;
+      initialSample = capturedDown ? capturedDown.hoverSample : pointer?.hoverSample;
+      const pressDetails: MousePress = {
+        pointerId: id,
+        pointerType,
+        isPrimary,
+        shiftKey,
+        clientX: x,
+        clientY: y,
+      };
       tap =
         pointer &&
         contacts.length === 0 &&
@@ -2340,19 +2345,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       return;
     }
-    if (contacts.length > 0) {
-      pruneLostPendingContacts();
-      if (disposed || startingId !== id) {
-        return;
-      }
-    }
     try {
+      if (contacts.length > 0) {
+        pruneLostPendingContacts();
+        if (disposed || startingId !== id) {
+          return;
+        }
+      }
       settlePendingMove(undefined, downRect);
     } catch (error) {
       try {
         interruptStart(id);
       } catch {
-        // Preserve the original failure from camera invalidation.
+        // Preserve the original failure from starting the contact.
       }
       throw error;
     }
@@ -3460,12 +3465,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const cancellingAction = contact.action;
         runBoth(
           () => end(index),
-          () => {
-            if (!disposed && cancellingAction && owner === pointer?.gestureToken) {
-              pointer!.interrupt();
-            }
-            settleReleaseHover(event, intent, sample, true, preMotion, preGen, false, true);
-          },
+          () =>
+            runBoth(
+              () => {
+                if (!disposed && cancellingAction && owner === pointer?.gestureToken) {
+                  pointer!.interrupt();
+                }
+              },
+              () => {
+                settleReleaseHover(event, intent, sample, true, preMotion, preGen, false, true);
+              },
+            ),
         );
         return;
       }
@@ -3473,11 +3483,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const owner = pointer?.gestureToken;
         runBoth(
           () => end(index),
-          () => {
-            if (!disposed && owner === pointer?.gestureToken) {
-              pointer!.interrupt();
-            }
-          },
+          () =>
+            runBoth(
+              () => {
+                if (!disposed && owner === pointer?.gestureToken) {
+                  pointer!.interrupt();
+                }
+              },
+              () => {
+                settleReleaseHover(
+                  event,
+                  intent,
+                  sample,
+                  !acceptsSurfacePointer(event, view),
+                  preMotion,
+                  preGen,
+                  false,
+                  true,
+                );
+              },
+            ),
         );
         return;
       }
@@ -4509,22 +4534,23 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           const checkSingleRadius =
             contact !== ending && contacts.length === 1 && contact === contacts[0] && !dragging;
           if (checkSingleRadius) {
+            const movePress = press;
             try {
               moveExceeded = checkSingleMoveRadius(contact, event);
             } catch (error) {
               checkedTapRect = undefined;
               checkedScale = false;
-              if (
-                contact.action &&
-                contact !== ending &&
-                !disposed &&
-                pointer.gestureToken === moveToken &&
-                contacts.includes(contact)
-              ) {
-                try {
-                  pointer.interrupt();
-                } catch {
-                  // Preserve the original failure from the capture move probe.
+              if (!disposed && contact !== ending && contacts.includes(contact)) {
+                if (press === movePress) {
+                  press = null;
+                }
+                contact.pendingMoveSeq = -1;
+                if (contact.action && pointer.gestureToken === moveToken) {
+                  try {
+                    pointer.interrupt();
+                  } catch {
+                    // Preserve the original failure from the capture move probe.
+                  }
                 }
               }
               throw error;
@@ -5345,7 +5371,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       { ...options, capture: true, passive: true },
     );
     const onViewBubblePointer = (event: PointerEvent): void => {
-      pointer.untrackTentative(event);
       if (idleEventRef?.deref() === event) {
         idleKind = 0;
         idleEventRef = undefined;
@@ -5354,6 +5379,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         deferKind = 0;
         deferEventRef = undefined;
       }
+      pointer.untrackTentative(event);
     };
     view.addEventListener('pointermove', onViewBubblePointer, {
       ...options,

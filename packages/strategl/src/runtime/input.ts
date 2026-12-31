@@ -970,15 +970,41 @@ export function attachRuntimeInput(
     // Only a newer pointer sample or gesture supersedes the trip.
     const gesture =
       notifyPlacement && (!event || event.pointerType === 'mouse') ? placement.token : 0;
-    const samples =
-      gesture && !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
-    const accepted = event && acceptsHover(event, sample, afterMotion, beforeGeneration);
+    const watchPrevent = Boolean(event && event.type !== 'pointerdown');
+    let accepted: boolean;
+    let hasView: boolean;
+    const prevEvent = activeEvent;
+    const prevSample = activeEventSample;
+    if (watchPrevent && event) {
+      activeEvent = event;
+      activeEventSample = sample;
+    }
+    try {
+      accepted = Boolean(event && acceptsHover(event, sample, afterMotion, beforeGeneration));
+      hasView =
+        !disposed &&
+        generation === beforeGeneration &&
+        isCurrentPointer(sample) &&
+        motionSeq === afterMotion &&
+        Boolean(options.view());
+    } finally {
+      if (watchPrevent && event) {
+        activeEvent = prevEvent;
+        activeEventSample = prevSample;
+        if (
+          event.defaultPrevented &&
+          !disposed &&
+          sample === hoverSample &&
+          motionSeq === afterMotion
+        ) {
+          pointerKnown = false;
+          clearTrackedEvent();
+        }
+      }
+    }
+    const prevented = Boolean(watchPrevent && event?.defaultPrevented);
     if (
-      disposed ||
-      generation !== beforeGeneration ||
-      !isCurrentPointer(sample) ||
-      motionSeq !== afterMotion ||
-      !options.view() ||
+      !hasView ||
       disposed ||
       generation !== beforeGeneration ||
       !isCurrentPointer(sample) ||
@@ -987,7 +1013,7 @@ export function attachRuntimeInput(
       return;
     }
     const active = gesture !== 0 && gesture === placement.token;
-    if (!accepted) {
+    if (!accepted || prevented) {
       if (keepHover || !isCurrentHoverIntent(hoverToken, sample)) {
         if (active) {
           placement.hover(event ? x : leaveX, event ? y : leaveY, false);
@@ -997,7 +1023,6 @@ export function attachRuntimeInput(
       exitHover(active, hoverToken, sample, event ? x : leaveX, event ? y : leaveY);
       return;
     }
-    const watchPrevent = Boolean(event && event.type !== 'pointerdown' && !event.defaultPrevented);
     const afterView = hover.revision;
     const settleLatePrevent = (suppressError: boolean, cancelPlacement = true): void => {
       if (sample === hoverSample && afterMotion === motionSeq) {
@@ -1034,22 +1059,33 @@ export function attachRuntimeInput(
       }
     };
     let sampled: PickResult | undefined;
+    let enteredHover = false;
     try {
       if (active) {
-        sampled =
-          watchPrevent && event
-            ? watchEvent(event, sample, () =>
-                placement.hover(x, y, true, samples, () => !event.defaultPrevented),
-              )
-            : placement.hover(x, y, true, samples);
+        if (watchPrevent && event) {
+          sampled = watchEvent(event, sample, () => {
+            const samples =
+              !held && event.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
+            if (event.defaultPrevented) {
+              return undefined;
+            }
+            enteredHover = true;
+            return placement.hover(x, y, true, samples, () => !event.defaultPrevented);
+          });
+        } else {
+          const samples =
+            !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
+          enteredHover = true;
+          sampled = placement.hover(x, y, true, samples);
+        }
       }
     } catch (error) {
       if (watchPrevent && event?.defaultPrevented) {
-        settleLatePrevent(true, false);
+        settleLatePrevent(true, !enteredHover);
       }
       throw error;
     }
-    if (watchPrevent && event.defaultPrevented) {
+    if (watchPrevent && event?.defaultPrevented) {
       settleLatePrevent(false);
       return;
     }
