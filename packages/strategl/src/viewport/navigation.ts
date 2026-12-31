@@ -4569,12 +4569,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         : 'skip';
     },
     (event, sample) => {
-      const armedPrior = armedMoves?.get(event);
-      if (armedPrior && pointer) {
-        armedPrior.hoverSample = sample;
-        armedPrior.motionSeq = pointer.motionSeq;
-        return;
-      }
       const prior = cancelHover?.get(event);
       if (
         prior &&
@@ -4950,6 +4944,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               () =>
                 contact === contacts[contactIndex(id)] &&
                 contact.lastMoveSeq === mseq &&
+                !event.defaultPrevented &&
                 hoverRevision === pointer.hoverRevision
                   ? 'remember'
                   : 'skip',

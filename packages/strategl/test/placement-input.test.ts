@@ -30759,127 +30759,190 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       hArmExt.adapter.dispose();
     }
 
-    for (const nestedCase of ['buttons', 'host-hover'] as const) {
-      const hArmGuard = makeHarness(false, true);
+    // Direct guardedMove discrimination: !armedPrior buttons !== 0, armedPrior host-hover/prevented, and captureMove !defaultPrevented (armed & active-contact).
+    {
+      const hArmBtns = makeHarness(false, true);
       try {
-        hArmGuard.dispatchSurface('pointermove', hArmGuard.p1.x, hArmGuard.p1.y, 0, 193);
-        expect(hArmGuard.controller.hoveredId).toBe('n1');
-        expect(hArmGuard.runtime.editor!.begin('n0')).toEqual({ ok: true });
-        hArmGuard.dispatchSurface('pointermove', hArmGuard.p1.x, hArmGuard.p1.y, 0, 193);
-        hArmGuard.step();
+        hArmBtns.dispatchSurface('pointermove', hArmBtns.p1.x, hArmBtns.p1.y, 0, 193);
+        expect(hArmBtns.controller.hoveredId).toBe('n1');
+        expect(hArmBtns.runtime.editor!.begin('n0')).toEqual({ ok: true });
+        hArmBtns.dispatchSurface('pointermove', hArmBtns.p1.x, hArmBtns.p1.y, 0, 193);
+        hArmBtns.step();
         let nestedRan = false;
-        const mOuter = hArmGuard.makeEv(
+        const mOuter = hArmBtns.makeEv(
           'pointermove',
-          hArmGuard.p1.x + 1,
-          hArmGuard.p1.y,
-          hArmGuard.surface,
-          [hArmGuard.surface, hArmGuard.doc, hArmGuard.win],
+          hArmBtns.p1.x + 1,
+          hArmBtns.p1.y,
+          hArmBtns.surface,
+          [hArmBtns.surface, hArmBtns.doc, hArmBtns.win],
           0,
           193,
         );
-        hArmGuard.win.dispatchPhase(mOuter, true);
-        hArmGuard.setResolveHook((source) => {
+        hArmBtns.win.dispatchPhase(mOuter, true);
+        hArmBtns.setResolveHook((source) => {
           if (source === 'displayed' && !nestedRan) {
             nestedRan = true;
-            const mInner = hArmGuard.makeEv(
+            // Dispatch directly to surface while gesture is live & nested so guardedMove runs with !armedPrior.
+            const mInner = hArmBtns.makeEv(
               'pointermove',
-              nestedCase === 'buttons' ? hArmGuard.p0.x : hArmGuard.p1.x + 2,
-              hArmGuard.p1.y,
-              hArmGuard.surface,
-              [hArmGuard.surface, hArmGuard.doc, hArmGuard.win],
-              nestedCase === 'buttons' ? 2 : 0,
+              hArmBtns.p0.x,
+              hArmBtns.p0.y,
+              hArmBtns.surface,
+              [hArmBtns.surface, hArmBtns.doc, hArmBtns.win],
+              2,
               193,
             );
-            if (nestedCase === 'host-hover') {
-              let setInRect = false;
-              hArmGuard.setRectHook(() => {
-                if (!setInRect) {
-                  setInRect = true;
-                  hArmGuard.controller.setHover('n0');
-                }
-              });
-            }
-            hArmGuard.win.dispatchPhase(mInner, true);
-            hArmGuard.setRectHook(undefined);
-            hArmGuard.surface.dispatchPhase(mInner, false);
-            if (nestedCase === 'host-hover') {
-              mInner.preventDefault();
-              hArmGuard.win.dispatchPhase(mInner, false);
-            }
+            hArmBtns.surface.dispatchPhase(mInner, false);
           }
         });
-        hArmGuard.surface.dispatchPhase(mOuter, false);
-        hArmGuard.setResolveHook(undefined);
+        hArmBtns.surface.dispatchPhase(mOuter, false);
+        hArmBtns.setResolveHook(undefined);
         expect(nestedRan).toBe(true);
-        hArmGuard.step(false);
-        expect(hArmGuard.controller.hoveredId).toBe(nestedCase === 'buttons' ? 'n1' : 'n0');
+        hArmBtns.step(false);
+        expect(hArmBtns.controller.hoveredId).toBe('n1');
       } finally {
-        hArmGuard.adapter.dispose();
+        hArmBtns.adapter.dispose();
+      }
+
+      for (const armedCase of ['host-hover', 'prevented'] as const) {
+        const hArmNested = makeHarness(false, true);
+        try {
+          hArmNested.dispatchSurface('pointermove', hArmNested.p1.x, hArmNested.p1.y, 0, 193);
+          expect(hArmNested.controller.hoveredId).toBe('n1');
+          expect(hArmNested.runtime.editor!.begin('n0')).toEqual({ ok: true });
+          const mInner = hArmNested.makeEv(
+            'pointermove',
+            hArmNested.p0.x,
+            hArmNested.p0.y,
+            hArmNested.surface,
+            [hArmNested.surface, hArmNested.doc, hArmNested.win],
+            0,
+            193,
+          );
+          let capturedInView = false;
+          let displayedCount = 0;
+          let nestedRan = false;
+          // Capture mInner during mOuter's options.view() (after mOuter's flushArmedMove & remember,
+          // before proposingSwap is entered) so armedLastSeq === armedPrior.seq when guardedMove runs.
+          hArmNested.setViewHook(() => {
+            if (!capturedInView) {
+              capturedInView = true;
+              hArmNested.win.dispatchPhase(mInner, true);
+              if (armedCase === 'prevented') {
+                const uDisp = hArmNested.makeEv(
+                  'pointerup',
+                  hArmNested.p1.x,
+                  hArmNested.p1.y,
+                  hArmNested.surface,
+                  [hArmNested.surface, hArmNested.doc, hArmNested.win],
+                  0,
+                  194,
+                );
+                Object.assign(uDisp, { pointerType: 'pen' });
+                hArmNested.win.dispatchPhase(uDisp, true);
+              }
+            }
+          });
+          const mOuter = hArmNested.makeEv(
+            'pointermove',
+            hArmNested.p1.x,
+            hArmNested.p1.y,
+            hArmNested.surface,
+            [hArmNested.surface, hArmNested.doc, hArmNested.win],
+            0,
+            193,
+          );
+          hArmNested.setResolveHook((source) => {
+            // The 2nd 'displayed' probe runs inside checkSwap with proposingSwap === s (nested === true).
+            if (source === 'displayed' && ++displayedCount === 2 && !nestedRan) {
+              nestedRan = true;
+              if (armedCase === 'host-hover') {
+                hArmNested.controller.setHover('n0');
+              } else {
+                mInner.preventDefault();
+              }
+              hArmNested.surface.dispatchPhase(mInner, false);
+              if (armedCase === 'host-hover') {
+                mInner.preventDefault();
+                hArmNested.win.dispatchPhase(mInner, false);
+              }
+            }
+          });
+          hArmNested.surface.dispatchPhase(mOuter, false);
+          hArmNested.setViewHook(undefined);
+          hArmNested.setResolveHook(undefined);
+          expect(capturedInView).toBe(true);
+          expect(nestedRan).toBe(true);
+          expect(hArmNested.runtime.editor!.cancel()).toBe(false);
+          hArmNested.step(false);
+          expect(hArmNested.controller.hoveredId).toBe(armedCase === 'host-hover' ? 'n0' : 'n1');
+        } finally {
+          hArmNested.adapter.dispose();
+        }
+      }
+
+      // captureMove !event.defaultPrevented guard for armed moves (rectHook prevents before remember).
+      const hArmCapPrev = makeHarness(false, true);
+      try {
+        hArmCapPrev.dispatchSurface('pointermove', hArmCapPrev.p1.x, hArmCapPrev.p1.y, 0, 194);
+        expect(hArmCapPrev.runtime.editor!.begin('n0')).toEqual({ ok: true });
+        hArmCapPrev.dispatchSurface('pointermove', hArmCapPrev.p1.x, hArmCapPrev.p1.y, 0, 194);
+        hArmCapPrev.step();
+        const mCapPrev = hArmCapPrev.makeEv(
+          'pointermove',
+          hArmCapPrev.p0.x,
+          hArmCapPrev.p0.y,
+          hArmCapPrev.surface,
+          [hArmCapPrev.surface, hArmCapPrev.doc, hArmCapPrev.win],
+          0,
+          194,
+        );
+        let preventedInRect = false;
+        hArmCapPrev.setRectHook(() => {
+          if (!preventedInRect) {
+            preventedInRect = true;
+            mCapPrev.preventDefault();
+          }
+        });
+        hArmCapPrev.win.dispatchPhase(mCapPrev, true);
+        hArmCapPrev.setRectHook(undefined);
+        expect(preventedInRect).toBe(true);
+        hArmCapPrev.step(false);
+        expect(hArmCapPrev.controller.hoveredId).toBeNull();
+      } finally {
+        hArmCapPrev.adapter.dispose();
+      }
+
+      // captureMove !event.defaultPrevented guard for active-contact drag moves (pre-prevented move does not advance hoverSample).
+      const hDragCapPrev = makeHarness(false, true);
+      try {
+        hDragCapPrev.dispatchSurface('pointerdown', hDragCapPrev.p0.x, hDragCapPrev.p0.y, 1, 194);
+        hDragCapPrev.dispatchSurface('pointermove', hDragCapPrev.p1.x, hDragCapPrev.p1.y, 1, 194);
+        hDragCapPrev.step();
+        hDragCapPrev.controller.setHover(null);
+        const staged = hDragCapPrev.adapter.prepareHover(hDragCapPrev.camera, 'full', false);
+        expect(staged && staged.kind !== 'background' ? staged.id : null).toBe('n1');
+        const mDragPrev = hDragCapPrev.makeEv(
+          'pointermove',
+          hDragCapPrev.p0.x,
+          hDragCapPrev.p0.y,
+          hDragCapPrev.surface,
+          [hDragCapPrev.surface, hDragCapPrev.doc, hDragCapPrev.win],
+          1,
+          194,
+        );
+        mDragPrev.preventDefault();
+        hDragCapPrev.win.dispatchPhase(mDragPrev, true);
+        expect(hDragCapPrev.adapter.hoverPreparedIntact).toBe(false);
+        hDragCapPrev.adapter.discardHover();
+        hDragCapPrev.step(false);
+        expect(hDragCapPrev.controller.hoveredId).toBeNull();
+      } finally {
+        hDragCapPrev.adapter.dispose();
       }
     }
 
-    const hShSync = makeHarness(true, true);
-    try {
-      hShSync.dispatchSurface('pointermove', hShSync.p1.x, hShSync.p1.y, 0, 194);
-      expect(hShSync.controller.hoveredId).toBe('n1');
-      expect(hShSync.runtime.editor!.begin('n0')).toEqual({ ok: true });
-      hShSync.dispatchSurface('pointermove', hShSync.p1.x, hShSync.p1.y, 0, 194);
-      hShSync.step();
-      let nestedShRan = false;
-      const mShOuter = hShSync.makeEv(
-        'pointermove',
-        hShSync.p1.x + 1,
-        hShSync.p1.y,
-        hShSync.hostEl,
-        [hShSync.hostEl, hShSync.doc, hShSync.win],
-        0,
-        194,
-      );
-      hShSync.win.dispatchPhase(mShOuter, true);
-      Object.defineProperty(mShOuter, 'target', { value: hShSync.surface, configurable: true });
-      mShOuter.composedPath = () => [
-        hShSync.surface,
-        hShSync.shadow!,
-        hShSync.hostEl,
-        hShSync.doc,
-        hShSync.win,
-      ];
-      hShSync.shadow!.dispatchPhase(mShOuter, true);
-      hShSync.setResolveHook((source) => {
-        if (source === 'displayed' && !nestedShRan) {
-          nestedShRan = true;
-          const mShInner = hShSync.makeEv(
-            'pointermove',
-            hShSync.p0.x,
-            hShSync.p0.y,
-            hShSync.hostEl,
-            [hShSync.hostEl, hShSync.doc, hShSync.win],
-            0,
-            194,
-          );
-          hShSync.win.dispatchPhase(mShInner, true);
-          Object.defineProperty(mShInner, 'target', { value: hShSync.surface, configurable: true });
-          mShInner.composedPath = () => [
-            hShSync.surface,
-            hShSync.shadow!,
-            hShSync.hostEl,
-            hShSync.doc,
-            hShSync.win,
-          ];
-          hShSync.shadow!.dispatchPhase(mShInner, true);
-          hShSync.surface.dispatchPhase(mShInner, false);
-        }
-      });
-      hShSync.surface.dispatchPhase(mShOuter, false);
-      hShSync.setResolveHook(undefined);
-      expect(nestedShRan).toBe(true);
-      hShSync.step(false);
-      expect(hShSync.controller.hoveredId).toBe('n0');
-    } finally {
-      hShSync.adapter.dispose();
-    }
-
-    // 34e. Post-dispose prepareHover() and commitHover() are no-ops and do not invoke invalidate().
+    // 34e. Post-dispose commitHover() (run before prepareHover()) and prepareHover() are no-ops and do not invoke invalidate().
     const hDisp = makeHarness(false, false);
     let dispWakes = 0;
     hDisp.setInvalidateHook(() => {
@@ -30895,8 +30958,219 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
     hDisp.setCanPickHook(undefined);
     hDisp.adapter.dispose();
     dispWakes = 0;
-    expect(hDisp.adapter.prepareHover(hDisp.camera, 'full', false)).toBeUndefined();
     hDisp.adapter.commitHover();
     expect(dispWakes).toBe(0);
+    expect(hDisp.adapter.prepareHover(hDisp.camera, 'full', false)).toBeUndefined();
+    expect(dispWakes).toBe(0);
+
+    // 35a. Non-owning pre-draw revocation of a staged live background exit trips hoverPreparedIntact to preserve explicit host hover.
+    const hLiveExit = makeHarness(false, false);
+    try {
+      hLiveExit.dispatchSurface('pointermove', 50, 50, 0, 196);
+      const mBgNonOwn = hLiveExit.makeEv(
+        'pointermove',
+        50,
+        50,
+        hLiveExit.surface,
+        [hLiveExit.surface, hLiveExit.doc, hLiveExit.win],
+        0,
+        196,
+      );
+      hLiveExit.win.dispatchPhase(mBgNonOwn, true);
+      hLiveExit.controller.setHover('n1', 'keyboard');
+      expect(hLiveExit.adapter.hoverPending).toBe(false);
+      const exitHit = hLiveExit.adapter.prepareHover(hLiveExit.camera, 'full', false);
+      expect(exitHit?.kind).toBe('background');
+      expect(hLiveExit.adapter.hoverPreparedIntact).toBe(true);
+      mBgNonOwn.preventDefault();
+      hLiveExit.win.dispatchPhase(mBgNonOwn, false);
+      expect(hLiveExit.adapter.hoverPreparedIntact).toBe(false);
+      hLiveExit.adapter.discardHover();
+      hLiveExit.step(false);
+      expect(hLiveExit.controller.hoveredId).toBe('n1');
+    } finally {
+      hLiveExit.adapter.dispose();
+    }
+
+    // 35b. Controlled visibilityChanged re-proposal of a previously declined target trips hoverPreparedIntact under non-owning revocation.
+    const hDeclReprop = makeHarness(false, false, () => {});
+    try {
+      hDeclReprop.dispatchSurface('pointermove', hDeclReprop.p1.x, hDeclReprop.p1.y, 0, 197);
+      hDeclReprop.presentation.flush();
+      hDeclReprop.controller.sync({ hover: 'n0' });
+      hDeclReprop.dispatchSurface('pointermove', hDeclReprop.p1.x, hDeclReprop.p1.y, 0, 197);
+      hDeclReprop.presentation.flush();
+      const mDecl = hDeclReprop.makeEv(
+        'pointermove',
+        hDeclReprop.p1.x,
+        hDeclReprop.p1.y,
+        hDeclReprop.surface,
+        [hDeclReprop.surface, hDeclReprop.doc, hDeclReprop.win],
+        0,
+        197,
+      );
+      hDeclReprop.win.dispatchPhase(mDecl, true);
+      // No-op sync increments hover.revision while keeping proposed='n1' (needsHover('n1') === false).
+      hDeclReprop.controller.sync({ hover: 'n0' });
+      const reHit = hDeclReprop.adapter.prepareHover(hDeclReprop.camera, 'full', true);
+      expect(reHit && reHit.kind !== 'background' ? reHit.id : null).toBe('n1');
+      expect(hDeclReprop.adapter.hoverPreparedIntact).toBe(true);
+      mDecl.preventDefault();
+      hDeclReprop.win.dispatchPhase(mDecl, false);
+      expect(hDeclReprop.adapter.hoverPreparedIntact).toBe(false);
+      hDeclReprop.adapter.discardHover();
+    } finally {
+      hDeclReprop.adapter.dispose();
+    }
+
+    // 35c. Owning pre-draw revocation of a same-target controlled hit when proposed === null trips hoverPreparedIntact via preparedHoverRevoked.
+    const hSameOwn = makeHarness(false, false, () => {});
+    try {
+      hSameOwn.dispatchSurface('pointermove', hSameOwn.p1.x, hSameOwn.p1.y, 0, 198);
+      hSameOwn.presentation.flush();
+      hSameOwn.controller.sync({ hover: 'n1' });
+      // Propose background exit and decline it so proposed === null while hoveredId === 'n1'.
+      hSameOwn.dispatchSurface('pointermove', 50, 50, 0, 198);
+      hSameOwn.presentation.flush();
+      hSameOwn.setCanPickHook(() => false);
+      hSameOwn.dispatchSurface('pointermove', hSameOwn.p1.x, hSameOwn.p1.y, 0, 198);
+      hSameOwn.setCanPickHook(undefined);
+      const mSameOwn = hSameOwn.makeEv(
+        'pointermove',
+        hSameOwn.p1.x,
+        hSameOwn.p1.y,
+        hSameOwn.surface,
+        [hSameOwn.surface, hSameOwn.doc, hSameOwn.win],
+        0,
+        198,
+      );
+      hSameOwn.win.dispatchPhase(mSameOwn, true);
+      const sameHit = hSameOwn.adapter.prepareHover(hSameOwn.camera, 'full', false);
+      expect(sameHit && sameHit.kind !== 'background' ? sameHit.id : null).toBe('n1');
+      expect(hSameOwn.adapter.hoverPreparedIntact).toBe(true);
+      mSameOwn.preventDefault();
+      hSameOwn.win.dispatchPhase(mSameOwn, false);
+      expect(hSameOwn.adapter.hoverPreparedIntact).toBe(false);
+      hSameOwn.adapter.discardHover();
+    } finally {
+      hSameOwn.adapter.dispose();
+    }
+
+    // 35d. Unbubbled defaultPrevented on a tracked mode-0 event trips hoverPreparedIntact and recovers in commitHover() via syncActiveEvent().
+    const hUnbub = makeHarness(false, false);
+    let unbubWakes = 0;
+    hUnbub.setInvalidateHook(() => {
+      unbubWakes++;
+    });
+    try {
+      hUnbub.setCanPickHook(() => false);
+      hUnbub.dispatchSurface('pointermove', hUnbub.p1.x, hUnbub.p1.y, 0, 199);
+      hUnbub.setCanPickHook(undefined);
+      const mUnbub = hUnbub.makeEv(
+        'pointermove',
+        hUnbub.p1.x,
+        hUnbub.p1.y,
+        hUnbub.surface,
+        [hUnbub.surface, hUnbub.doc, hUnbub.win],
+        0,
+        199,
+      );
+      hUnbub.win.dispatchPhase(mUnbub, true);
+      const unbubHit = hUnbub.adapter.prepareHover(hUnbub.camera, 'full', false);
+      expect(unbubHit && unbubHit.kind !== 'background' ? unbubHit.id : null).toBe('n1');
+      expect(hUnbub.adapter.hoverPreparedIntact).toBe(true);
+      // Prevent without bubbling to window.
+      mUnbub.preventDefault();
+      expect(hUnbub.adapter.hoverPreparedIntact).toBe(false);
+      hUnbub.presentation.prepare(undefined, unbubHit);
+      hUnbub.presentation.commit();
+      expect(hUnbub.controller.hoveredId).toBe('n1');
+      unbubWakes = 0;
+      hUnbub.adapter.commitHover();
+      expect(unbubWakes).toBe(1);
+      hUnbub.step(false);
+      expect(hUnbub.controller.hoveredId).toBeNull();
+    } finally {
+      hUnbub.adapter.dispose();
+    }
+
+    // 35e. Mid-frame hoverSample (captureMove) and motionSeq (keepHover rememberPosition) advances without hover.revision change trip hoverPreparedIntact and recover in commitHover().
+    const hSampAdv = makeHarness(false, true);
+    let sampAdvWakes = 0;
+    hSampAdv.setInvalidateHook(() => {
+      sampAdvWakes++;
+    });
+    try {
+      hSampAdv.dispatchSurface('pointerdown', hSampAdv.p0.x, hSampAdv.p0.y, 1, 200);
+      hSampAdv.dispatchSurface('pointermove', hSampAdv.p1.x, hSampAdv.p1.y, 1, 200);
+      hSampAdv.step();
+      hSampAdv.controller.setHover(null);
+      const hitSamp = hSampAdv.adapter.prepareHover(hSampAdv.camera, 'full', false);
+      expect(hitSamp && hitSamp.kind !== 'background' ? hitSamp.id : null).toBe('n1');
+      expect(hSampAdv.adapter.hoverPreparedIntact).toBe(true);
+      // Capture-phase move advances hoverSample without bumping hover.revision, then gets prevented.
+      const mAdv = hSampAdv.makeEv(
+        'pointermove',
+        hSampAdv.p1.x + 1,
+        hSampAdv.p1.y,
+        hSampAdv.surface,
+        [hSampAdv.surface, hSampAdv.doc, hSampAdv.win],
+        1,
+        200,
+      );
+      hSampAdv.win.dispatchPhase(mAdv, true);
+      mAdv.preventDefault();
+      hSampAdv.win.dispatchPhase(mAdv, false);
+      expect(hSampAdv.adapter.hoverPreparedIntact).toBe(false);
+      hSampAdv.presentation.prepare(undefined, hitSamp);
+      hSampAdv.presentation.commit();
+      expect(hSampAdv.controller.hoveredId).toBe('n1');
+      sampAdvWakes = 0;
+      hSampAdv.adapter.commitHover();
+      expect(sampAdvWakes).toBe(1);
+      hSampAdv.step(false);
+      expect(hSampAdv.controller.hoveredId).toBeNull();
+    } finally {
+      hSampAdv.adapter.dispose();
+    }
+
+    const hMotAdv = makeHarness(false, false);
+    let motAdvWakes = 0;
+    hMotAdv.setInvalidateHook(() => {
+      motAdvWakes++;
+    });
+    try {
+      hMotAdv.setCanPickHook(() => false);
+      hMotAdv.dispatchSurface('pointermove', hMotAdv.p1.x, hMotAdv.p1.y, 0, 201);
+      hMotAdv.setCanPickHook(undefined);
+      const mMot = hMotAdv.makeEv(
+        'pointermove',
+        50,
+        50,
+        hMotAdv.surface,
+        [hMotAdv.surface, hMotAdv.doc, hMotAdv.win],
+        0,
+        201,
+      );
+      hMotAdv.win.dispatchPhase(mMot, true);
+      hMotAdv.controller.setHover(null);
+      const hitMot = hMotAdv.adapter.prepareHover(hMotAdv.camera, 'full', false);
+      expect(hitMot && hitMot.kind !== 'background' ? hitMot.id : null).toBe('n1');
+      expect(hMotAdv.adapter.hoverPreparedIntact).toBe(true);
+      // Surface bubble takes keepHover=true -> remember(..., silent=true) advancing motionSeq only.
+      // Live unprevented motion stays intact pre-draw (preserving mid-draw drags) and reconciles via recordHover/commitHover.
+      hMotAdv.surface.dispatchPhase(mMot, false);
+      expect(hMotAdv.adapter.hoverPreparedIntact).toBe(true);
+      hMotAdv.presentation.prepare(undefined, hitMot);
+      hMotAdv.presentation.commit();
+      expect(hMotAdv.controller.hoveredId).toBe('n1');
+      motAdvWakes = 0;
+      hMotAdv.adapter.commitHover();
+      expect(motAdvWakes).toBe(1);
+      hMotAdv.step(false);
+      expect(hMotAdv.controller.hoveredId).toBeNull();
+    } finally {
+      hMotAdv.adapter.dispose();
+    }
   }
 });

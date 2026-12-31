@@ -3367,6 +3367,159 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       expect(hoverProposals).toEqual([]);
       expect(engine.interaction.hoveredId).toBeNull();
       expect(engine.getStats().idle).toBe(true);
+
+      // Complete prevented pointerup (buttons=0) mid-frame also aborts staged hover without sticking at idle.
+      const down2 = makePtr('pointerdown', 10, 10, 1);
+      a11yDoc.defaultView.dispatchEvent(down2);
+      surfaceEl.dispatchEvent(down2);
+      engine.panBy(0, 0);
+      const cam2 = engine.getPresentedCamera()!;
+      const p1Now = {
+        x: cam2.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam2.centerU) * cam2.zoom,
+        y: cam2.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam2.centerV) * cam2.zoom,
+      };
+      engine.panBy(10 - p1Now.x + 1, 10 - p1Now.y);
+      let abortedFullUp = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        const upFull = makePtr('pointerup', 10, 10, 0);
+        upFull.preventDefault();
+        a11yDoc.defaultView.dispatchEvent(upFull);
+        surfaceEl.dispatchEvent(upFull);
+        abortedFullUp = canSubmit?.() === false;
+        return abortedFullUp ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedFullUp).toBe(true);
+      expect(hoverProposals).toEqual([]);
+      tick();
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBeNull();
+      expect(engine.getStats().idle).toBe(true);
+
+      // Pre-draw non-owning revocation of a staged live background exit preserves explicit host hover.
+      const downBg = makePtr('pointerdown', 780, 580, 1);
+      a11yDoc.defaultView.dispatchEvent(downBg);
+      surfaceEl.dispatchEvent(downBg);
+      const upBg = makePtr('pointerup', 780, 580, 2);
+      a11yDoc.defaultView.dispatchEvent(upBg);
+      engine.interaction.sync({ hover: 'n1' });
+      tick();
+      expect(engine.interaction.hoveredId).toBe('n1');
+      hoverProposals.length = 0;
+      const downLiveExit = makePtr('pointerdown', 780, 580, 1);
+      a11yDoc.defaultView.dispatchEvent(downLiveExit);
+      surfaceEl.dispatchEvent(downLiveExit);
+      const upNonOwn = makePtr('pointerup', 780, 580, 2);
+      a11yDoc.defaultView.dispatchEvent(upNonOwn);
+      engine.interaction.sync({ hover: 'n1' });
+      engine.panBy(1, 0);
+      let abortedLiveExit = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        upNonOwn.preventDefault();
+        abortedLiveExit = canSubmit?.() === false;
+        return abortedLiveExit ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedLiveExit).toBe(true);
+      expect(hoverProposals).toEqual([]);
+      tick();
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBe('n1');
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 5c. Controlled explicit-LOD suppressed hover (displayedHover === null): non-owning pre-draw
+  //     revocation aborts a speculative pointer restoration without unsuppressing the highlight.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, draw, tick, setHitTarget } = makeHarness();
+    const baseDraw = draw.getMockImplementation()!;
+    const restoreProposals: Array<string | null> = [];
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      lod: { maxInstances: 500 },
+      interaction: {
+        hover: 'n1',
+        onHoverChange(event) {
+          restoreProposals.push(event.next?.id ?? null);
+        },
+      },
+    });
+    try {
+      tick();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const b1 = engine.interaction.getTarget('n1')!.bounds;
+      const p1 = {
+        x: cam.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam.centerV) * cam.zoom,
+      };
+      const makePtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 8,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        return ev;
+      };
+      // Pan n1 off-screen so controlled hover becomes suppressed (displayedHover === null).
+      engine.panBy(4000, 0);
+      tick();
+      const downOff = makePtr('pointerdown', p1.x, p1.y, 1);
+      a11yDoc.defaultView.dispatchEvent(downOff);
+      surfaceEl.dispatchEvent(downOff);
+      const upRestore = makePtr('pointerup', p1.x, p1.y, 2);
+      a11yDoc.defaultView.dispatchEvent(upRestore);
+      // Sync keeps displayedHover === null on explicit LOD while making upRestore non-owning.
+      engine.interaction.sync({ hover: 'n1' });
+      restoreProposals.length = 0;
+      engine.panBy(-4000, 0);
+      let abortedRestore = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        upRestore.preventDefault();
+        abortedRestore = canSubmit?.() === false;
+        return abortedRestore ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedRestore).toBe(true);
+      expect(restoreProposals).toEqual([]);
+      tick();
+      expect(restoreProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBe('n1');
+      expect(engine.getStats().idle).toBe(true);
     } finally {
       attachSpy.mockRestore();
       inputSpy.mockRestore();
