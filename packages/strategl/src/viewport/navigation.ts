@@ -1741,7 +1741,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         pointer.trackEvent(ptr, deferSample, 0, deferRev - deferGen);
       } else {
         const armed = armedMoves?.get(ptr);
-        if (armed) {
+        if (armed && ptr.buttons === 0) {
           pointer.trackEvent(ptr, armed.hoverSample, 0, armed.hoverRevision - armed.generation);
         } else {
           const prior = cancelHover?.get(ptr);
@@ -5053,7 +5053,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           };
           (armedMoves ??= new WeakMap()).set(event, record);
           const armedHit = classifySurfaceEvent(event);
-          if (armedHit !== 'miss') {
+          if (armedHit !== 'miss' && event.buttons === 0) {
             pointer.trackEvent(
               event,
               hoverSample,
@@ -5065,7 +5065,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             event,
             id,
             pointerType,
-            () => (pointer.hoverToken === hoverRevision - generation ? 'remember' : 'skip'),
+            () =>
+              armedHit === 'hit' &&
+              event.buttons === 0 &&
+              pointer.hoverToken === hoverRevision - generation
+                ? 'remember'
+                : 'skip',
             undefined,
             (sample) => {
               record.hoverSample = sample;

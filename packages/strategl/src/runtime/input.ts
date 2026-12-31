@@ -139,6 +139,7 @@ export function attachRuntimeInput(
   let preparedHoverRevision = -1;
   let preparedHoverSample = -1;
   let preparedHoverExit = false;
+  let preparedHoverRevoked = false;
   let publishingSample = -1;
   let proposalSample = -1;
   let proposalTarget: string | null | undefined;
@@ -146,6 +147,7 @@ export function attachRuntimeInput(
   let previewSample = -1;
   let activeEvent: PointerEvent | undefined;
   let activeEventSample = -1;
+  let activeEventToken: number | undefined;
   let sampleEventRef: WeakRef<PointerEvent> | undefined;
   let sampleEventId = -1;
   let sampleEventMode: 0 | 1 | 2 = 0;
@@ -162,7 +164,21 @@ export function attachRuntimeInput(
     if (needsHover(null)) {
       settledHoverSample = -1;
       hover.pending = true;
+      if (proposalSample !== -1) {
+        if (proposalTarget !== null) {
+          proposalPreserved = true;
+        } else {
+          clearProposal();
+        }
+      }
       return true;
+    }
+    if (
+      preparedHoverRevision === hover.revision &&
+      preparedHoverSample === hoverSample &&
+      !preparedHoverExit
+    ) {
+      preparedHoverRevoked = true;
     }
     settledHoverSample = hoverSample;
     syncProposal(hoverSample);
@@ -206,10 +222,14 @@ export function attachRuntimeInput(
         sampleEventId === hoverSample &&
         tentativeBlocked &&
         pointerKnown &&
-        hover.revision - generation === sampleEventToken;
+        (hover.revision - generation === sampleEventToken ||
+          hover.pending ||
+          settledHoverSample !== hoverSample);
       if (sampleEventId === hoverSample && sampleEventMode === 0 && prev?.defaultPrevented) {
         const owned = hover.revision - generation === sampleEventToken;
-        armed = revokeBlockedPointer(owned, pointerKnown);
+        armed =
+          revokeBlockedPointer(owned, pointerKnown) ||
+          (!isActiveEventBlocking() && !pointerKnown && hover.pending);
       }
       tentativeBlocked = false;
       sampleEventToken = token ?? hover.revision - generation;
@@ -221,7 +241,10 @@ export function attachRuntimeInput(
     sampleEventMode = mode;
     if (mode === 0 && event.defaultPrevented) {
       const owned = hover.revision - generation === sampleEventToken;
-      armed = revokeBlockedPointer(owned, pointerKnown) || armed;
+      armed =
+        revokeBlockedPointer(owned, pointerKnown) ||
+        (!isActiveEventBlocking() && !pointerKnown && hover.pending) ||
+        armed;
     }
     if (armed) {
       wakeBlockedHover();
@@ -246,7 +269,10 @@ export function attachRuntimeInput(
         const owned = hover.revision - generation === sampleEventToken;
         const armed = revokeBlockedPointer(owned, pointerKnown && event.defaultPrevented);
         clearTrackedEvent();
-        return armed;
+        return (
+          armed ||
+          (!isActiveEventBlocking() && !pointerKnown && hover.pending && event.defaultPrevented)
+        );
       }
       tentativeBlocked = false;
     }
@@ -258,7 +284,14 @@ export function attachRuntimeInput(
       const wasBlocked = tentativeBlocked && sampleEventId === hoverSample;
       const eventToken = sampleEventToken;
       clearTrackedEvent();
-      if (wasBlocked && !disposed && pointerKnown && hover.revision - generation === eventToken) {
+      if (
+        wasBlocked &&
+        !disposed &&
+        pointerKnown &&
+        (hover.revision - generation === eventToken ||
+          hover.pending ||
+          settledHoverSample !== hoverSample)
+      ) {
         hover.pending = true;
         refreshHover();
         if (!disposed && hover.pending) {
@@ -276,16 +309,26 @@ export function attachRuntimeInput(
     return false;
   }
 
-  function watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T {
+  function watchEvent<T>(event: PointerEvent, sample: number, run: () => T, token?: number): T {
     const prevEvent = activeEvent;
     const prevSample = activeEventSample;
+    const prevToken = activeEventToken;
     activeEvent = event;
     activeEventSample = sample;
+    activeEventToken =
+      token !== undefined
+        ? token
+        : sampleEventRef?.deref() === event && sampleEventId === sample
+          ? sampleEventToken
+          : event.type !== 'pointerdown' && event.pointerType !== 'touch'
+            ? hover.revision - generation
+            : undefined;
     try {
       return run();
     } finally {
       activeEvent = prevEvent;
       activeEventSample = prevSample;
+      activeEventToken = prevToken;
     }
   }
 
@@ -294,6 +337,8 @@ export function attachRuntimeInput(
       const tracked = sampleEventRef?.deref();
       if (tracked === activeEvent && sampleEventId === hoverSample && sampleEventMode === 0) {
         revokeBlockedPointer(hover.revision - generation === sampleEventToken, pointerKnown);
+      } else if (activeEventToken !== undefined) {
+        revokeBlockedPointer(hover.revision - generation === activeEventToken, pointerKnown);
       } else {
         pointerKnown = false;
         tentativeBlocked = false;
@@ -1097,9 +1142,11 @@ export function attachRuntimeInput(
     let hasView = false;
     const prevEvent = activeEvent;
     const prevSample = activeEventSample;
+    const prevToken = activeEventToken;
     if (watchPrevent && event) {
       activeEvent = event;
       activeEventSample = sample;
+      activeEventToken = keepHover ? undefined : hoverToken;
     }
     try {
       accepted = Boolean(event && acceptsHover(event, sample, afterMotion, beforeGeneration));
@@ -1117,6 +1164,7 @@ export function attachRuntimeInput(
       if (watchPrevent && event) {
         activeEvent = prevEvent;
         activeEventSample = prevSample;
+        activeEventToken = prevToken;
         if (
           event.defaultPrevented &&
           !disposed &&
@@ -1211,29 +1259,34 @@ export function attachRuntimeInput(
     try {
       if (active) {
         if (watchPrevent && event) {
-          sampled = watchEvent(event, sample, () => {
-            const samples =
-              !held && event.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
-            if (
-              disposed ||
-              generation !== beforeGeneration ||
-              !isCurrentPointer(sample) ||
-              motionSeq !== afterMotion ||
-              !options.view() ||
-              disposed ||
-              generation !== beforeGeneration ||
-              !isCurrentPointer(sample) ||
-              motionSeq !== afterMotion
-            ) {
-              coalescedStale = true;
-              return undefined;
-            }
-            if (gesture !== placement.token || event.defaultPrevented) {
-              return undefined;
-            }
-            enteredHover = true;
-            return placement.hover(x, y, true, samples, () => !event.defaultPrevented);
-          });
+          sampled = watchEvent(
+            event,
+            sample,
+            () => {
+              const samples =
+                !held && event.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
+              if (
+                disposed ||
+                generation !== beforeGeneration ||
+                !isCurrentPointer(sample) ||
+                motionSeq !== afterMotion ||
+                !options.view() ||
+                disposed ||
+                generation !== beforeGeneration ||
+                !isCurrentPointer(sample) ||
+                motionSeq !== afterMotion
+              ) {
+                coalescedStale = true;
+                return undefined;
+              }
+              if (gesture !== placement.token || event.defaultPrevented) {
+                return undefined;
+              }
+              enteredHover = true;
+              return placement.hover(x, y, true, samples, () => !event.defaultPrevented);
+            },
+            keepHover ? undefined : hoverToken,
+          );
         } else {
           enteredHover = true;
           sampled = placement.hover(x, y, true, undefined);
@@ -1273,7 +1326,7 @@ export function attachRuntimeInput(
     };
     if (watchPrevent && event) {
       try {
-        watchEvent(event, sample, runPublish);
+        watchEvent(event, sample, runPublish, keepHover ? undefined : hoverToken);
       } catch (error) {
         if (event.defaultPrevented) {
           settleLatePrevent(true);
@@ -1436,8 +1489,18 @@ export function attachRuntimeInput(
     untrackTentative,
     watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T {
       let failed = false;
+      let watchedSample = sample;
+      let watchedToken: number | undefined;
       try {
-        return watchEvent(event, sample, run);
+        return watchEvent(event, sample, () => {
+          watchedToken = activeEventToken;
+          try {
+            return run();
+          } finally {
+            watchedSample = activeEventSample;
+            watchedToken = activeEventToken;
+          }
+        });
       } catch (error) {
         failed = true;
         throw error;
@@ -1453,7 +1516,17 @@ export function attachRuntimeInput(
             if (pointerKnown) {
               revokeBlockedPointer(owned, true);
             }
-            wake = owned;
+            wake = owned || (!pointerKnown && hover.pending);
+          } else if (
+            watchedToken !== undefined &&
+            watchedSample === hoverSample &&
+            hover.revision - generation === watchedToken
+          ) {
+            if (pointerKnown) {
+              wake = revokeBlockedPointer(true, true);
+            } else {
+              wake = hover.pending;
+            }
           } else if (!pointerKnown && hover.pending) {
             wake = true;
           }
@@ -1475,7 +1548,8 @@ export function attachRuntimeInput(
       if (activeEvent) {
         activeEventSample = sample;
         if (activeEvent.type !== 'pointerdown' && activeEvent.pointerType !== 'touch') {
-          trackEvent(activeEvent, sample);
+          activeEventToken = hover.revision - generation;
+          trackEvent(activeEvent, sample, 0, activeEventToken);
         }
       }
     },
@@ -1490,20 +1564,14 @@ export function attachRuntimeInput(
   });
 
   function lateBlockedPrepare(owner: number, visibilityChanged: boolean): null | undefined {
-    if (isActiveEventBlocking() || (tentativeBlocked && sampleEventId === hoverSample)) {
+    if (tentativeBlocked && sampleEventId === hoverSample) {
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
       preparedHoverExit = false;
+      preparedHoverRevoked = false;
       return undefined;
     }
-    preparedHoverExit = true;
-    return trackedOwnsHover() &&
-      owner === generation &&
-      preparedHoverRevision === hover.revision &&
-      preparedHoverSample === hoverSample &&
-      (visibilityChanged || needsHover(null))
-      ? null
-      : undefined;
+    return lateRevokedPrepare(owner, visibilityChanged);
   }
 
   function lateRevokedPrepare(owner: number, visibilityChanged: boolean): null | undefined {
@@ -1511,6 +1579,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
       preparedHoverExit = false;
+      preparedHoverRevoked = false;
       return undefined;
     }
     preparedHoverExit = true;
@@ -1603,6 +1672,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
       preparedHoverExit = false;
+      preparedHoverRevoked = false;
       const blocked = syncActiveEvent();
       if (!pointerKnown) {
         if (isActiveEventBlocking()) {
@@ -1658,24 +1728,34 @@ export function attachRuntimeInput(
       if (!pointerKnown) {
         return lateRevokedPrepare(owner, visibilityChanged);
       }
-      return owner === generation &&
+      if (
+        owner === generation &&
         preparedHoverRevision === hover.revision &&
         preparedHoverSample === hoverSample &&
         hit
-        ? hit
-        : undefined;
+      ) {
+        if (hit.kind === 'background') {
+          preparedHoverExit = true;
+        }
+        return hit;
+      }
+      return undefined;
     },
     commitHover(): void {
       if (preparedHoverRevision !== -1) {
         const revision = preparedHoverRevision;
         const sample = preparedHoverSample;
         const exit = preparedHoverExit;
+        const revoked = preparedHoverRevoked;
         preparedHoverRevision = -1;
         preparedHoverSample = -1;
         preparedHoverExit = false;
+        preparedHoverRevoked = false;
         if (revision === hover.revision && sample === hoverSample) {
-          if (!exit && !pointerKnown && hover.pending) {
-            wakeBlockedHover();
+          if (!exit && !pointerKnown && (hover.pending || revoked)) {
+            if (armBlockedExit()) {
+              wakeBlockedHover();
+            }
           } else {
             settledHoverSample = hoverSample;
             hover.pending = false;
@@ -1690,6 +1770,8 @@ export function attachRuntimeInput(
         ) {
           hover.pending = true;
           options.placement.invalidate();
+        } else if (!pointerKnown && hover.pending) {
+          wakeBlockedHover();
         }
       }
     },
@@ -1697,6 +1779,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
       preparedHoverExit = false;
+      preparedHoverRevoked = false;
     },
     commit(): void {
       navigation.recheck();
@@ -1761,6 +1844,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
       preparedHoverExit = false;
+      preparedHoverRevoked = false;
       publishingSample = -1;
       clearProposal();
       previewSample = -1;
