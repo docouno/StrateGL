@@ -1131,7 +1131,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         s.nodeId,
         s.pressPoint,
         rect,
-      )
+      ) &&
+      stillStep()
     );
   }
 
@@ -1700,22 +1701,27 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           const stillStep = () => currentStep(s, step);
           const previousResolving = resolving;
           resolving = s;
-          let initial: Destination | undefined;
           try {
-            const { clientX: x, clientY: y } = event;
-            if (s.phase !== 'pressed' || authorizing === s || s.x !== x || s.y !== y) {
-              initial = locate(s, sample(s, x, y, rect), stillStep);
+            try {
+              const { clientX: x, clientY: y } = event;
+              let initial: Destination | undefined;
+              if (s.phase !== 'pressed' || authorizing === s || s.x !== x || s.y !== y) {
+                initial = locate(s, sample(s, x, y, rect), stillStep);
+              }
+              if (initial && stillStep()) {
+                const hidden = !s.releaseFailed && sourceHidden(s, initial, stillStep, rect);
+                if (stillStep()) {
+                  capturedInitial = { admission, initial };
+                  if (hidden) {
+                    s.releaseFailed = { reason: 'unavailable', target: initial.target };
+                  }
+                }
+              }
+            } finally {
+              resolving = previousResolving;
             }
           } catch (error) {
             fail(s, error);
-          } finally {
-            resolving = previousResolving;
-          }
-          if (initial && stillStep()) {
-            capturedInitial = { admission, initial };
-            if (!s.releaseFailed && sourceHidden(s, initial, stillStep, rect)) {
-              s.releaseFailed = { reason: 'unavailable', target: initial.target };
-            }
           }
         }
         return admission;
@@ -1729,56 +1735,58 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         const previousResolving = resolving;
         resolving = s;
         try {
-          if (s.choice || activeSwap(s)) {
-            const out = departed(s, undefined, x, y, true, stillStep, rect);
-            if (!stillStep()) {
+          try {
+            if (s.choice || activeSwap(s)) {
+              const out = departed(s, undefined, x, y, true, stillStep, rect);
+              if (!stillStep()) {
+                return;
+              }
+              if (out === 'cancel') {
+                finish(s, 'cancelled');
+              } else if (out === 'revoke' || out === 'revokeMoved') {
+                revokeSwap(s, out === 'revokeMoved');
+              } else if (
+                s.choice &&
+                !s.choice.swap &&
+                !s.choice.reason &&
+                !s.releaseFailed &&
+                sourceHidden(s, s.choice, stillStep, rect)
+              ) {
+                s.releaseFailed = { reason: 'unavailable', target: s.choice.target };
+              }
               return;
             }
-            if (out === 'cancel') {
-              finish(s, 'cancelled');
-            } else if (out === 'revoke' || out === 'revokeMoved') {
-              revokeSwap(s, out === 'revokeMoved');
-            } else if (
-              s.choice &&
-              !s.choice.swap &&
-              !s.choice.reason &&
-              !s.releaseFailed &&
-              sourceHidden(s, s.choice, stillStep, rect)
-            ) {
-              s.releaseFailed = { reason: 'unavailable', target: s.choice.target };
+            if ((s.phase === 'drag' || s.phase === 'pressed') && !s.releaseFailed) {
+              const hit = locate(s, sample(s, x, y, rect), stillStep);
+              if (!stillStep()) {
+                return;
+              }
+              const stationary = stationaryPair(s, x, y);
+              if (
+                (stationary &&
+                  !matches(stationary, hit) &&
+                  !(
+                    !stationary.swap &&
+                    !stationary.reason &&
+                    hit.reason === 'unavailable' &&
+                    (!hit.target || sameSlot(stationary.target!, hit.target))
+                  )) ||
+                (capturedInitial && !sameDestination(capturedInitial.initial, hit))
+              ) {
+                s.releaseFailed = { reason: 'cancelled', target: null };
+              } else if (hit.reason) {
+                s.releaseFailed = { reason: hit.reason, target: hit.target };
+              } else if (hit.swap) {
+                s.releaseInitial = hit;
+              } else if (sourceHidden(s, hit, stillStep, rect)) {
+                s.releaseFailed = { reason: 'unavailable', target: hit.target };
+              }
             }
-            return;
-          }
-          if ((s.phase === 'drag' || s.phase === 'pressed') && !s.releaseFailed) {
-            const hit = locate(s, sample(s, x, y, rect), stillStep);
-            if (!stillStep()) {
-              return;
-            }
-            const stationary = stationaryPair(s, x, y);
-            if (
-              (stationary &&
-                !matches(stationary, hit) &&
-                !(
-                  !stationary.swap &&
-                  !stationary.reason &&
-                  hit.reason === 'unavailable' &&
-                  (!hit.target || sameSlot(stationary.target!, hit.target))
-                )) ||
-              (capturedInitial && !sameDestination(capturedInitial.initial, hit))
-            ) {
-              s.releaseFailed = { reason: 'cancelled', target: null };
-            } else if (hit.reason) {
-              s.releaseFailed = { reason: hit.reason, target: hit.target };
-            } else if (hit.swap) {
-              s.releaseInitial = hit;
-            } else if (sourceHidden(s, hit, stillStep, rect)) {
-              s.releaseFailed = { reason: 'unavailable', target: hit.target };
-            }
+          } finally {
+            resolving = previousResolving;
           }
         } catch (error) {
           fail(s, error);
-        } finally {
-          resolving = previousResolving;
         }
       },
       release(

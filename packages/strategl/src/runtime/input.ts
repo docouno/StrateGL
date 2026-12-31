@@ -152,8 +152,15 @@ export function attachRuntimeInput(
 
   function trackEvent(event: PointerEvent, sample: number, mode: 0 | 1 | 2 = 0): void {
     if (event.type !== 'pointerdown') {
-      if (sampleEventRef?.deref() !== event) {
-        if (tentativeBlocked && sampleEventId === hoverSample) {
+      if (sample !== hoverSample) {
+        return;
+      }
+      const prev = sampleEventRef?.deref();
+      if (prev !== event) {
+        if (
+          sampleEventId === hoverSample &&
+          (tentativeBlocked || (sampleEventMode === 0 && prev?.defaultPrevented))
+        ) {
           pointerKnown = false;
         }
         tentativeBlocked = false;
