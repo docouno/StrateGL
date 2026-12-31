@@ -28,6 +28,7 @@ import * as hosts from '../src/runtime/graph-host.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import * as ground from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
+import * as runtimeInput from '../src/runtime/input.js';
 import * as lines from '../src/runtime/lines.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
 import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
@@ -91,7 +92,8 @@ vi.mock('../src/runtime/input.js', () => ({
     dispose() {},
   }),
 }));
-vi.mock(import('../src/interaction/accessibility.js'), () => ({
+vi.mock(import('../src/interaction/accessibility.js'), async (importOriginal) => ({
+  ...(await importOriginal()),
   attachRuntimeAccessibility(_surface, _options, _keys, _receiver, onAttach) {
     const handle = { detach: () => undefined, dispose() {} };
     onAttach?.(handle);
@@ -2655,151 +2657,609 @@ it('releases detached closed shadow root and surface after standalone navigation
 
 it('defers onFrame until accessibility finishes publishing after a reentrant swap and draw inside interaction.subscribe', async () => {
   const realA11y = await vi.importActual<typeof a11y>('../src/interaction/accessibility.js');
-  const attachSpy = vi
-    .spyOn(a11y, 'attachRuntimeAccessibility')
-    .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
-  interface MountA11yDoc extends EventTarget {
-    defaultView: EventTarget;
-    createElement(): MountA11yElement;
+  const realInput = await vi.importActual<typeof runtimeInput>('../src/runtime/input.js');
+
+  class MountA11yDoc extends EventTarget {
+    activeElement: MountA11yElement | null = null;
+    defaultView!: EventTarget & {
+      performance: { now: () => number };
+      Document: typeof MountA11yDoc;
+      DocumentFragment: new () => unknown;
+      ShadowRoot: new () => unknown;
+      HTMLElement: typeof MountA11yElement;
+      Element: typeof MountA11yElement;
+      Node: typeof MountA11yElement;
+      HTMLDetailsElement: new () => unknown;
+      HTMLLabelElement: new () => unknown;
+      AbortController: typeof AbortController;
+      AbortSignal: typeof AbortSignal;
+      ResizeObserver: new (cb: () => void) => {
+        observe(): void;
+        unobserve(): void;
+        disconnect(): void;
+      };
+      MutationObserver: new (cb: () => void) => { observe(): void; disconnect(): void };
+      setTimeout: typeof setTimeout;
+      clearTimeout: typeof clearTimeout;
+      matchMedia: () => EventTarget & { matches: boolean };
+      getComputedStyle: () => {
+        direction: string;
+        writingMode: string;
+        display: string;
+        transform: string;
+        scale: string;
+        width: string;
+        height: string;
+      };
+    };
+    createElement(tag = 'div'): MountA11yElement {
+      return new MountA11yElement(this, tag);
+    }
+    elementFromPoint(): MountA11yElement | null {
+      return this.hitTarget;
+    }
+    getElementById(): MountA11yElement | null {
+      return null;
+    }
+    hitTarget: MountA11yElement | null = null;
   }
+
   class MountA11yElement extends A11yElement {
-    constructor(doc: MountA11yDoc) {
+    readonly tagName: string;
+    isConnected = true;
+    parentNode: MountA11yElement | null = null;
+    offsetWidth = 800;
+    offsetHeight = 600;
+    private readonly captured = new Set<number>();
+    constructor(doc: MountA11yDoc, tag = 'div') {
       super();
+      this.tagName = tag.toUpperCase();
       Object.defineProperty(this, 'ownerDocument', { value: doc, configurable: true });
     }
+    override append(child: A11yElement) {
+      if (child instanceof MountA11yElement) {
+        child.parentNode = this;
+      }
+      super.append(child);
+    }
     prepend(child: A11yElement) {
+      if (child instanceof MountA11yElement) {
+        child.parentNode = this;
+      }
       this.children.unshift(child);
+    }
+    contains(other: unknown): boolean {
+      let cur = other as MountA11yElement | null;
+      while (cur) {
+        if (cur === this) {
+          return true;
+        }
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    override getRootNode(): this {
+      return (this as unknown as { ownerDocument: MountA11yDoc }).ownerDocument as unknown as this;
+    }
+    getBoundingClientRect(): DOMRect {
+      return {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+        width: 800,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON() {
+          return this;
+        },
+      };
+    }
+    setPointerCapture(id: number) {
+      this.captured.add(id);
+    }
+    releasePointerCapture(id: number) {
+      this.captured.delete(id);
+    }
+    hasPointerCapture(id: number) {
+      return this.captured.has(id);
+    }
+    override matches(query: string): query is ':focus' {
+      return (
+        query === ':focus' &&
+        (this as unknown as { ownerDocument: MountA11yDoc }).ownerDocument.activeElement === this
+      );
+    }
+    focus() {
+      (this as unknown as { ownerDocument: MountA11yDoc }).ownerDocument.activeElement = this;
     }
     getContext() {
       return { isContextLost: () => true };
     }
   }
-  const a11yDoc: MountA11yDoc = Object.assign(new EventTarget(), {
-    defaultView: Object.assign(new EventTarget(), {
-      Document: class {},
+
+  const makeHarness = () => {
+    let nowMs = 100;
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      Document: MountA11yDoc,
       DocumentFragment: class {},
       ShadowRoot: class {},
       HTMLElement: MountA11yElement,
       Element: MountA11yElement,
+      Node: MountA11yElement,
       HTMLDetailsElement: class {},
       HTMLLabelElement: class {},
       AbortController,
       AbortSignal,
-      performance,
-      matchMedia: () => new EventTarget(),
-    }),
-    createElement: (): MountA11yElement => new MountA11yElement(a11yDoc),
-  });
-  const hostEl = new MountA11yElement(a11yDoc);
-  const { host, requestFrame } = graphSurface(hostEl as unknown as HTMLElement);
-  const snapshot = packScene(
-    layoutGraph(
-      {
-        containers: [{ id: 'root', parentId: null }],
-        nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({ id, containerId: 'root' })),
-        landmarks: [],
-        edges: [],
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
       },
-      { minFreeSlots: 1 },
-    ),
-  );
-  const readActivePosInSet = () => {
-    let activeId: string | null = null;
-    const findQueue: A11yElement[] = [hostEl];
-    while (findQueue.length > 0) {
-      const el = findQueue.shift()!;
-      const descendant = el.getAttribute('aria-activedescendant');
-      if (descendant) {
-        activeId = descendant;
-        break;
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const { host, requestFrame } = graphSurface(hostEl as unknown as HTMLElement);
+    const readActivePosInSet = () => {
+      let activeId: string | null = null;
+      const findQueue: A11yElement[] = [hostEl];
+      while (findQueue.length > 0) {
+        const el = findQueue.shift()!;
+        const descendant = el.getAttribute('aria-activedescendant');
+        if (descendant) {
+          activeId = descendant;
+          break;
+        }
+        for (const child of el.children) {
+          findQueue.push(child);
+        }
       }
-      for (const child of el.children) {
-        findQueue.push(child);
+      if (!activeId) {
+        return null;
       }
-    }
-    if (!activeId) {
+      const queue: A11yElement[] = [hostEl];
+      while (queue.length > 0) {
+        const el = queue.shift()!;
+        if (el.id === activeId || el.getAttribute('id') === activeId) {
+          return el.getAttribute('aria-posinset');
+        }
+        for (const child of el.children) {
+          queue.push(child);
+        }
+      }
       return null;
-    }
-    const queue: A11yElement[] = [hostEl];
-    while (queue.length > 0) {
-      const el = queue.shift()!;
-      if (el.id === activeId || el.getAttribute('id') === activeId) {
-        return el.getAttribute('aria-posinset');
-      }
-      for (const child of el.children) {
-        queue.push(child);
-      }
-    }
-    return null;
+    };
+    const tick = () => {
+      nowMs += 16;
+      requestFrame.mock.calls.at(-1)![0]();
+    };
+    const setHitTarget = (el: MountA11yElement | null) => {
+      a11yDoc.hitTarget = el;
+    };
+    return { a11yDoc, hostEl, host, requestFrame, readActivePosInSet, tick, setHitTarget };
   };
-  let swappedTx: ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
-  let inSubscriber = false;
-  const frameObservations: Array<{
-    frameId: number;
-    inSubscriber: boolean;
-    posInSet: string | null;
-    undoOk?: boolean;
-  }> = [];
-  const engine = mount(host, {
-    scene: snapshot,
-    placement: {
-      baseKey: 'reentrant-sub-onframe',
-      canMove: () => true,
-      canSwap: () => true,
-    },
-    onFrame(frameId) {
-      const posInSet = readActivePosInSet();
-      const entry: {
-        frameId: number;
-        inSubscriber: boolean;
-        posInSet: string | null;
-        undoOk?: boolean;
-      } = {
-        frameId,
-        inSubscriber,
-        posInSet,
-      };
-      if (frameId === 2 && swappedTx?.ok) {
-        const undo = engine.placement!.undo(swappedTx.transaction);
-        entry.undoOk = undo.ok;
-      }
-      frameObservations.push(entry);
-    },
-  });
-  const tick = () => requestFrame.mock.calls.at(-1)![0]();
-  try {
-    tick();
-    expect(engine.getStats().frameId).toBe(1);
-    engine.interaction.setFocus('n0');
-    expect(readActivePosInSet()).toBe('1');
-    let ran = false;
-    const unsub = engine.interaction.subscribe(() => {
-      if (ran) {
-        return;
-      }
-      ran = true;
-      unsub();
-      inSubscriber = true;
-      try {
+
+  const makeSnapshot = (minFreeSlots = 1) =>
+    packScene(
+      layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots },
+      ),
+    );
+
+  // 1. Standard deferred onFrame sees updated ARIA, permits undo, reports idle === false,
+  //    and preserves frameTimeMs continuity into frame 3.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, readActivePosInSet, tick } = makeHarness();
+    let swappedTx:
+      ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
+    let inSubscriber = false;
+    const frameObservations: Array<{
+      frameId: number;
+      inSubscriber: boolean;
+      posInSet: string | null;
+      idle: boolean;
+      frameTimeMs: number | null;
+      undoOk?: boolean;
+    }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'reentrant-sub-onframe',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        const stats = engine.getStats();
+        const posInSet = readActivePosInSet();
+        const entry: {
+          frameId: number;
+          inSubscriber: boolean;
+          posInSet: string | null;
+          idle: boolean;
+          frameTimeMs: number | null;
+          undoOk?: boolean;
+        } = {
+          frameId,
+          inSubscriber,
+          posInSet,
+          idle: stats.idle,
+          frameTimeMs: stats.frameTimeMs,
+        };
+        if (frameId === 2 && swappedTx?.ok) {
+          const undo = engine.placement!.undo(swappedTx.transaction);
+          entry.undoOk = undo.ok;
+        }
+        frameObservations.push(entry);
+      },
+    });
+    try {
+      tick();
+      expect(engine.getStats().frameId).toBe(1);
+      engine.interaction.setFocus('n0');
+      expect(readActivePosInSet()).toBe('1');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        inSubscriber = true;
+        try {
+          swappedTx = engine.placement!.swap('n0', 'n1', 0);
+          expect(swappedTx).toMatchObject({ ok: true });
+          tick();
+        } finally {
+          inSubscriber = false;
+        }
+      });
+      engine.interaction.select('n0');
+      expect(frameObservations).toHaveLength(2);
+      expect(frameObservations[0]!.idle).toBe(false);
+      expect(frameObservations[1]).toEqual({
+        frameId: 2,
+        inSubscriber: false,
+        posInSet: '2',
+        idle: false,
+        frameTimeMs: null,
+        undoOk: true,
+      });
+      tick();
+      expect(frameObservations).toHaveLength(3);
+      expect(frameObservations[2]!.idle).toBe(false);
+      expect(frameObservations[2]!.frameTimeMs).toBe(16);
+      expect(engine.getStats().idle).toBe(true);
+      expect(readActivePosInSet()).toBe('1');
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 2. Throwing from deferred onFrame after mutating focus/selection flushes ARIA, secondary
+  //    subscribers, and invalidation (and preserves an earlier subscriber error).
+  for (const primarySubThrows of [false, true]) {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, requestFrame, readActivePosInSet, tick } = makeHarness();
+    let secondSubNotified = 0;
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: `deferred-throw-${primarySubThrows}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        if (frameId === 2) {
+          engine.interaction.setFocus('n2');
+          engine.interaction.select('n2');
+          throw new Error('deferred-frame-boom');
+        }
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(readActivePosInSet()).toBe('1');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+        tick();
+        if (primarySubThrows) {
+          throw new Error('primary-sub-boom');
+        }
+      });
+      engine.interaction.subscribe(() => {
+        if (engine.interaction.focusedId === 'n2') {
+          secondSubNotified++;
+        }
+      });
+      const rafBefore = requestFrame.mock.calls.length;
+      expect(() => engine.interaction.select('n0')).toThrow(
+        primarySubThrows ? 'primary-sub-boom' : 'deferred-frame-boom',
+      );
+      expect(engine.interaction.focusedId).toBe('n2');
+      expect(engine.interaction.selection).toEqual(['n2']);
+      expect(readActivePosInSet()).toBe('3');
+      expect(secondSubNotified).toBeGreaterThan(0);
+      expect(requestFrame.mock.calls.length).toBeGreaterThan(rafBefore);
+      tick();
+      expect(engine.getStats().frameId).toBe(3);
+      expect(engine.getStats().frameTimeMs).toBe(16);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 3. Adaptive LOD: throwing from onChange after undo() inside deferred onFrame(2) still flushes
+  //    highlightChanges so subsequent frames render without mandatory-instance mismatch.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { host, readActivePosInSet, tick } = makeHarness();
+    let swappedTx:
+      ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      lod: { maxInstances: 500 },
+      placement: {
+        baseKey: 'deferred-adaptive-undo-throw',
+        canMove: () => true,
+        canSwap: () => true,
+        onChange(change) {
+          if (change.kind === 'undo') {
+            engine.interaction.select('n2', 'add');
+            throw new Error('adaptive-undo-boom');
+          }
+        },
+      },
+      onFrame(frameId) {
+        if (frameId === 2 && swappedTx?.ok) {
+          engine.placement!.undo(swappedTx.transaction);
+        }
+      },
+    });
+    try {
+      tick();
+      expect(engine.getStats().frameId).toBe(1);
+      engine.interaction.setFocus('n0');
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
         swappedTx = engine.placement!.swap('n0', 'n1', 0);
         expect(swappedTx).toMatchObject({ ok: true });
         tick();
-      } finally {
-        inSubscriber = false;
+      });
+      expect(() => engine.interaction.select('n0')).toThrow('adaptive-undo-boom');
+      expect(engine.placement!.revision).toBe(2);
+      expect(engine.interaction.selection).toContain('n2');
+      tick();
+      expect(engine.getStats().frameId).toBe(3);
+      engine.panBy(1, 0);
+      tick();
+      expect(engine.getStats().frameId).toBe(4);
+      expect(readActivePosInSet()).toBe('1');
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 4. Nested swap + draw inside interaction.subscribe during outer frame 2 flush delivers
+  //    onFrame(3) exactly once (never duplicating frame 3 after outer flush returns).
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const { host, tick } = makeHarness();
+    let secondTx:
+      ReturnType<NonNullable<ReturnType<typeof mount>['placement']>['swap']> | undefined;
+    const seen: Array<{
+      frameId: number;
+      revision: number;
+      presentedCamera: boolean;
+      undoOk?: boolean;
+    }> = [];
+    const engine = mount(host, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: 'nested-swap-single-onframe',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        const entry: {
+          frameId: number;
+          revision: number;
+          presentedCamera: boolean;
+          undoOk?: boolean;
+        } = {
+          frameId,
+          revision: engine.placement!.revision,
+          presentedCamera: engine.getPresentedCamera() !== null,
+        };
+        if (frameId === 3 && secondTx?.ok) {
+          entry.undoOk = engine.placement!.undo(secondTx.transaction).ok;
+        }
+        seen.push(entry);
+      },
+    });
+    try {
+      tick();
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+      let ran = false;
+      const unsub = engine.interaction.subscribe(() => {
+        if (ran) {
+          return;
+        }
+        ran = true;
+        unsub();
+        secondTx = engine.placement!.swap('n0', 'n2', 1);
+        expect(secondTx).toMatchObject({ ok: true });
+        tick();
+      });
+      tick();
+      expect(seen.map((e) => e.frameId)).toEqual([1, 3]);
+      expect(seen[1]).toEqual({
+        frameId: 3,
+        revision: 2,
+        presentedCamera: true,
+        undoOk: true,
+      });
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 5. Free move released before its preview frame still commits once the confirming frame
+  //    renders while accessibility is publishing (describeTarget triggering a nested draw).
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, tick, setHitTarget } = makeHarness();
+    const changes: string[] = [];
+    let nestedTickPending = false;
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          if (nestedTickPending) {
+            nestedTickPending = false;
+            tick();
+          }
+          return target.id;
+        },
+      },
+      placement: {
+        baseKey: 'free-move-release-during-publish',
+        canMove: () => true,
+        onChange(change) {
+          changes.push(change.kind);
+        },
+      },
+    });
+    try {
+      tick();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const probePlacement = prepareScene(snap, world, 'free-slot-probe', {
+        placement: { baseKey: 'free-slot-probe', canMove: () => true },
+      }).placement!;
+      const originSlot = probePlacement.slotFor('n0')!;
+      let freeWorld: { u: number; v: number } | undefined;
+      for (let localU = 0; localU < 10 && !freeWorld; localU++) {
+        for (let localV = 0; localV < 10 && !freeWorld; localV++) {
+          const slot = { ...originSlot, localU, localV };
+          if (probePlacement.check('n0', slot) === null) {
+            freeWorld = probePlacement.world(slot);
+          }
+        }
       }
-    });
-    engine.interaction.select('n0');
-    expect(frameObservations).toHaveLength(2);
-    expect(frameObservations[1]).toEqual({
-      frameId: 2,
-      inSubscriber: false,
-      posInSet: '2',
-      undoOk: true,
-    });
-    tick();
-    expect(readActivePosInSet()).toBe('1');
-  } finally {
-    attachSpy.mockRestore();
-    engine.dispose();
+      expect(freeWorld).toBeDefined();
+      const pt = {
+        x: cam.widthCss / 2 + (freeWorld!.u + 0.5 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + (freeWorld!.v + 0.5 - cam.centerV) * cam.zoom,
+      };
+      const dispatchPtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        a11yDoc.defaultView.dispatchEvent(ev);
+        surfaceEl.dispatchEvent(ev);
+      };
+      surfaceEl.focus();
+      expect(engine.placement!.begin('n0')).toMatchObject({ ok: true });
+      dispatchPtr('pointermove', pt.x, pt.y, 0);
+      dispatchPtr('pointerdown', pt.x, pt.y, 1);
+      // Release before the preview frame has rendered so the free move enters pending release.
+      dispatchPtr('pointerup', pt.x, pt.y, 0);
+      expect(engine.placement!.revision).toBe(0);
+      expect(changes).toEqual([]);
+      nestedTickPending = true;
+      engine.interaction.setFocus('n0');
+      expect(engine.placement!.revision).toBe(1);
+      expect(changes).toEqual(['move']);
+      expect(engine.placement!.cancel()).toBe(false);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
   }
 });

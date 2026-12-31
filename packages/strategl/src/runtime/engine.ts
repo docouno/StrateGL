@@ -577,6 +577,8 @@ export function installEngine(
   let frameStatus: 'idle' | 'pending' | 'requested' = 'idle';
   let preparing = false;
   let continuous = false;
+  let deferredFrameId: number | null = null;
+  let deferredContinueFrameId: number | null = null;
   let reduce = false;
   let shapeRevision = 0;
   let shownShape = -1;
@@ -633,7 +635,13 @@ export function installEngine(
         interaction: settings,
         snapshot: data,
         validatedTargets,
-        invalidate,
+        invalidate() {
+          if (deferredContinueFrameId !== null && deferredContinueFrameId === sample.frameId) {
+            deferredContinueFrameId = null;
+            continuous = true;
+          }
+          invalidate();
+        },
         ...(navigation && {
           pyramid: {
             installation: navigation.installation,
@@ -985,6 +993,7 @@ export function installEngine(
   function stopFrames(): void {
     deferredSurfaceFrame = false;
     continuous = false;
+    deferredContinueFrameId = null;
     if (frameStatus !== 'idle') {
       const previous = loop;
       frameStatus = 'idle';
@@ -2064,7 +2073,9 @@ export function installEngine(
       sample.requiredInstances = selection?.requiredInstances ?? null;
       sample.deferredExpansions = selection?.deferredExpansions ?? 0;
       sample.frameTimeMs = continuous && sample.frameAtMs !== null ? now - sample.frameAtMs : null;
-      sample.frameId++;
+      const frameId = ++sample.frameId;
+      deferredFrameId = null;
+      deferredContinueFrameId = null;
       sample.frameAtMs = now;
       sample.cpuFramePrepMs = prepMs;
       if (selected || edge) {
@@ -2202,20 +2213,40 @@ export function installEngine(
           failure ??= { error };
         }
       }
-      const frameId = sample.frameId;
       const notify = onFrame;
       try {
-        if (notify && scene === binding && presentedView()) {
+        if (notify && scene === binding && presentedView() && sample.frameId === frameId) {
           if (presentation === committedPresentation && committedPresentation.publishing) {
+            deferredFrameId = frameId;
             committedPresentation.afterAccessibility(() => {
-              if (
-                !disposed &&
-                scene === binding &&
-                presentation === committedPresentation &&
-                presentedView() &&
-                sample.frameId === frameId
-              ) {
-                notify(frameId);
+              let notified = false;
+              try {
+                if (
+                  !disposed &&
+                  scene === binding &&
+                  presentation === committedPresentation &&
+                  presentedView() &&
+                  sample.frameId === frameId
+                ) {
+                  notified = true;
+                  notify(frameId);
+                }
+              } finally {
+                if (deferredFrameId === frameId) {
+                  deferredFrameId = null;
+                }
+                if (notified && !disposed && sample.frameId === frameId) {
+                  if (frameStatus !== 'idle') {
+                    continuous = true;
+                  } else if (committedPresentation.publishing) {
+                    deferredContinueFrameId = frameId;
+                    committedPresentation.afterAccessibility(() => {
+                      if (deferredContinueFrameId === frameId) {
+                        deferredContinueFrameId = null;
+                      }
+                    });
+                  }
+                }
               }
             });
           } else {
@@ -2229,7 +2260,20 @@ export function installEngine(
         // A local pack change can keep a tap on the displayed footprint.
         // A different installation has a separate input queue.
         if (input === committedInput && presentedView()) {
-          committedInput.flush();
+          if (presentation === committedPresentation && committedPresentation.publishing) {
+            committedPresentation.afterAccessibility(() => {
+              if (
+                !disposed &&
+                input === committedInput &&
+                presentation === committedPresentation &&
+                presentedView()
+              ) {
+                committedInput.flush();
+              }
+            });
+          } else {
+            committedInput.flush();
+          }
         }
       } catch (error) {
         failure ??= { error };
@@ -2458,6 +2502,8 @@ export function installEngine(
     offlineAriaPending = false;
     deferredPackFlush = false;
     pendingFrameFlush = false;
+    deferredFrameId = null;
+    deferredContinueFrameId = null;
     const oldInput = input;
     input = undefined;
     const root = tree?.detach();
@@ -2512,6 +2558,8 @@ export function installEngine(
     offlineAriaPending = false;
     deferredPackFlush = false;
     pendingFrameFlush = false;
+    deferredFrameId = null;
+    deferredContinueFrameId = null;
     placement.install();
     if (previous?.kind === 'explicit') {
       previous.labels?.cache.clear();
@@ -3424,6 +3472,8 @@ export function installEngine(
     const activeLoop = loop;
     frameStatus = 'idle';
     deferredSurfaceFrame = false;
+    deferredFrameId = null;
+    deferredContinueFrameId = null;
     lifecycle.abort('Engine disposed');
     surfaceSize = undefined;
     resolution?.removeEventListener('change', watchResolution);
@@ -4041,7 +4091,12 @@ export function installEngine(
         state,
         error: backend?.error ?? terminalError,
         gpuRenderer: backend?.gpuRenderer ?? null,
-        idle: state === 'ready' && frameStatus === 'idle' && !deferredSurfaceFrame && !preparing,
+        idle:
+          state === 'ready' &&
+          frameStatus === 'idle' &&
+          !deferredSurfaceFrame &&
+          !preparing &&
+          deferredFrameId === null,
       });
     },
     dispose() {

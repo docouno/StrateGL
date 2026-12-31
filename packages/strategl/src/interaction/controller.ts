@@ -870,8 +870,27 @@ export function createInteractionControllerWithLifetime(
   function releasePublished(): void {
     // Aborting a request can itself move focus. Publish that move before
     // another abort listener or subscriber is allowed to see the new state.
-    while (pendingReleases.length && (!dirtySubscribe || !isLive())) {
-      pendingReleases.shift()!();
+    while (
+      pendingReleases.length &&
+      ((!dirtySubscribe &&
+        !dirtyInvalidate &&
+        highlightChanges === undefined &&
+        !pendingScene?.waiting) ||
+        !isLive())
+    ) {
+      const release = pendingReleases.shift()!;
+      if (draining) {
+        try {
+          release();
+        } catch (error) {
+          if (!drainFailed) {
+            drainFailed = true;
+            drainError = error;
+          }
+        }
+      } else {
+        release();
+      }
     }
   }
 
@@ -974,7 +993,10 @@ export function createInteractionControllerWithLifetime(
         !pendingScene?.waiting &&
         isLive() &&
         ((!drainFailed && eventHead < eventQueue.length) ||
-          ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
+          ((dirtyInvalidate ||
+            dirtySubscribe ||
+            highlightChanges !== undefined ||
+            pendingReleases.length > 0) &&
             (!drainFailed || recoveryPasses++ < 8)))
       ) {
         if (highlightChanges !== undefined) {
@@ -1011,8 +1033,21 @@ export function createInteractionControllerWithLifetime(
             refreshingAccessibilityDepth--;
           }
           releasePublished();
-          // A description or announcement can commit a newer state. Finish
-          // publishing its highlights and ARIA tree before notifying the host.
+          // A description, announcement, or deferred release can commit a newer state.
+          // Finish publishing its highlights and ARIA tree before notifying the host.
+          if (dirtySubscribe || pendingScene?.waiting) {
+            dirtySubscribe = true;
+            continue;
+          }
+          if (highlightChanges !== undefined) {
+            runDrained(flushHighlights);
+          }
+          if (dirtyInvalidate) {
+            dirtyInvalidate = false;
+            if (invalidate !== undefined) {
+              runDrained(invalidate);
+            }
+          }
           if (dirtySubscribe || pendingScene?.waiting) {
             dirtySubscribe = true;
             continue;
@@ -1037,6 +1072,8 @@ export function createInteractionControllerWithLifetime(
               }
             }
           }
+        } else if (pendingReleases.length > 0) {
+          releasePublished();
         } else {
           pendingScene = undefined;
           runDrained(eventQueue[eventHead++]!);
@@ -1049,6 +1086,7 @@ export function createInteractionControllerWithLifetime(
         throw drainError;
       }
     } finally {
+      const hadFailure = drainFailed;
       // A subscriber can replace the scene inside a draw or upload. Resume
       // undelivered changes when the renderer releases those bindings.
       if (pendingScene?.waiting && !drainFailed) {
@@ -1068,7 +1106,17 @@ export function createInteractionControllerWithLifetime(
       drainFailed = false;
       drainError = undefined;
       draining = false;
-      releasePublished();
+      if (hadFailure) {
+        while (pendingReleases.length && (!pendingScene?.waiting || !isLive())) {
+          try {
+            pendingReleases.shift()!();
+          } catch {
+            // Keep the original drain error.
+          }
+        }
+      } else {
+        releasePublished();
+      }
     }
   }
 

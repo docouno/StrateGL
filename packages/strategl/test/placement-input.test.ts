@@ -21685,19 +21685,26 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     }
   }
 
-  // (57) Layout shift before engine window-capture (including shifting a sibling mounted surface B under the point)
-  //      and child-control capture released over a sibling mounted surface B in a closed ShadowRoot must preserve
-  //      explicit setHover('n2') (and ownChildCaptures mode-1 blocks premature swap hover before delivery).
+  // (57) Layout shift before engine window-capture (including shifting a sibling mounted surface B under the point),
+  //      child-control capture released over a sibling mounted surface B, and state-preserving B->A moveBefore or
+  //      slot reassignment in a closed ShadowRoot must preserve explicit setHover('n2') (and own captures block
+  //      premature swap hover before delivery).
   for (const viewMode of ['plan', 'isometric'] as const) {
     for (const variant of [
       'layout-shift',
       'layout-shift-sibling',
       'child-capture-outside',
+      'move-before-b-to-a',
+      'slot-reassign-b-to-a-real',
+      'slot-reassign-b-to-a-mock',
     ] as const) {
       const env = makeEnv();
       const { win, doc, surface, canvas } = env;
       class ShadowNode extends MockEl {
         tagName = 'DIV';
+        slot = '';
+        name = '';
+        assignedList: MockEl[] = [];
         matches(selector?: string) {
           return this.tagName === 'BUTTON' && Boolean(selector?.includes('button'));
         }
@@ -21711,16 +21718,14 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
           }
           return false;
         }
+        assignedNodes() {
+          return this.assignedList;
+        }
       }
       const winWithNode = Object.assign(win, { Node: MockEl });
       const shadowHost = new ShadowNode();
       shadowHost.ownerDocument = doc;
       const closedRoot = new MockShadowRoot(shadowHost, 'closed');
-      const childBtn = new ShadowNode();
-      childBtn.tagName = 'BUTTON';
-      childBtn.ownerDocument = doc;
-      childBtn.parentNode = surface;
-      childBtn.rootOverride = closedRoot;
       const surfaceB = new ShadowNode();
       surfaceB.ownerDocument = doc;
       const origRectB = {
@@ -21735,6 +21740,37 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       const canvasB = new ShadowNode();
       canvasB.ownerDocument = doc;
       canvasB.parentNode = surfaceB;
+      const childBtn = new ShadowNode();
+      childBtn.tagName = 'BUTTON';
+      childBtn.ownerDocument = doc;
+      childBtn.parentNode = variant === 'move-before-b-to-a' ? surfaceB : surface;
+      childBtn.rootOverride = closedRoot;
+      const slotA = new ShadowNode();
+      slotA.tagName = 'SLOT';
+      slotA.name = 'a';
+      slotA.ownerDocument = doc;
+      slotA.parentNode = surface;
+      slotA.rootOverride = closedRoot;
+      const slotB = new ShadowNode();
+      slotB.tagName = 'SLOT';
+      slotB.name = 'b';
+      slotB.ownerDocument = doc;
+      slotB.parentNode = surfaceB;
+      slotB.rootOverride = closedRoot;
+      const slottedBtn = new ShadowNode();
+      slottedBtn.tagName = 'BUTTON';
+      slottedBtn.slot = 'b';
+      slottedBtn.ownerDocument = doc;
+      slottedBtn.parentNode = shadowHost;
+      slottedBtn.assignedSlot = null;
+      slotB.assignedList = [slottedBtn];
+      if (variant === 'slot-reassign-b-to-a-real') {
+        Object.assign(closedRoot, {
+          querySelectorAll(selector: string) {
+            return selector === 'slot' ? [slotA, slotB] : [];
+          },
+        });
+      }
       Object.setPrototypeOf(surface, ShadowNode.prototype);
       Object.setPrototypeOf(canvas, ShadowNode.prototype);
       surface.rootOverride = closedRoot;
@@ -21743,6 +21779,13 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       canvasB.rootOverride = closedRoot;
       const origRect = surface.rect;
       const hasSiblingB = variant !== 'layout-shift';
+      const isCaptureVariant = variant !== 'layout-shift' && variant !== 'layout-shift-sibling';
+      const isSlottedVariant =
+        variant === 'slot-reassign-b-to-a-real' || variant === 'slot-reassign-b-to-a-mock';
+      const expectsMode1 =
+        variant === 'child-capture-outside' ||
+        variant === 'move-before-b-to-a' ||
+        variant === 'slot-reassign-b-to-a-real';
       closedRoot.elementFromPoint = ((x: number, y: number) => {
         if (
           x >= surface.rect.left &&
@@ -21765,7 +21808,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       }) as unknown as () => MockEl | null;
       closedRoot.hitTarget = canvas;
 
-      const evType = variant === 'child-capture-outside' ? 'pointerup' : 'pointermove';
+      const evType = isCaptureVariant ? 'pointerup' : 'pointermove';
       let shiftArmed = false;
       const onEarlyWin = () => {
         if (!shiftArmed) {
@@ -21862,8 +21905,7 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         surface.rect = origRect;
         surfaceB.rect = origRectB;
         e.preventDefault();
-        if (variant === 'child-capture-outside') {
-          // Verify ownChildCaptures mode-1 blocks premature swap hover re-evaluation even over sibling surface B.
+        if (expectsMode1) {
           expect(harness.runtime.editor!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
           step();
           docHoverBeforeExplicit = harness.ctrl.hoveredId;
@@ -21884,63 +21926,81 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         });
         expect(harness.ctrl.hoveredId).toBe('n0');
 
-        if (variant === 'child-capture-outside') {
-          const { event: gotChild } = makePtrEvent(
+        if (isCaptureVariant) {
+          const capturer = isSlottedVariant ? slottedBtn : childBtn;
+          const { event: gotCap } = makePtrEvent(
             'gotpointercapture',
             p0Mid.x,
             p0Mid.y,
             2,
-            childBtn,
-            {
-              pointerType: 'pen',
-            },
+            capturer,
+            { pointerType: 'pen' },
           );
-          Object.defineProperty(gotChild, 'target', { value: childBtn, configurable: true });
-          gotChild.composedPath = () =>
-            [
-              childBtn,
-              surface,
-              closedRoot,
-              shadowHost,
-              doc,
-              winWithNode,
-            ] as unknown as EventTarget[];
-          closedRoot.dispatch(gotChild, true);
+          Object.defineProperty(gotCap, 'target', { value: capturer, configurable: true });
+          gotCap.composedPath = () =>
+            (isSlottedVariant
+              ? [slottedBtn, slotB, surfaceB, closedRoot, shadowHost, doc, winWithNode]
+              : [
+                  childBtn,
+                  variant === 'move-before-b-to-a' ? surfaceB : surface,
+                  closedRoot,
+                  shadowHost,
+                  doc,
+                  winWithNode,
+                ]) as unknown as EventTarget[];
+          closedRoot.dispatch(gotCap, true);
+          if (variant === 'move-before-b-to-a') {
+            // State-preserving move from B into A without losing capture.
+            childBtn.parentNode = surface;
+          } else if (isSlottedVariant) {
+            // State-preserving slot reassignment from B to A without losing capture.
+            slottedBtn.slot = 'a';
+            slotB.assignedList = [];
+            slotA.assignedList = [slottedBtn];
+          }
         } else {
           shiftArmed = true;
         }
         docArmed = true;
-        const innerTarget = variant === 'child-capture-outside' ? childBtn : canvas;
-        const x = variant === 'child-capture-outside' ? 650 : Math.max(p1Mid.x, 320);
+        const innerTarget = isSlottedVariant ? slottedBtn : isCaptureVariant ? childBtn : canvas;
+        const outerTarget = isSlottedVariant ? slottedBtn : shadowHost;
+        const x = isCaptureVariant ? 650 : Math.max(p1Mid.x, 320);
         const { event: ev } = makePtrEvent(
           evType,
           x,
           p1Mid.y,
-          variant === 'child-capture-outside' ? 2 : 1,
+          isCaptureVariant ? 2 : 1,
           innerTarget,
           {
-            pointerType: variant === 'child-capture-outside' ? 'pen' : 'mouse',
+            pointerType: isCaptureVariant ? 'pen' : 'mouse',
             buttons: 0,
           },
         );
-        Object.defineProperty(ev, 'target', { value: shadowHost, configurable: true });
-        ev.composedPath = () => [shadowHost, doc, winWithNode] as unknown as EventTarget[];
+        Object.defineProperty(ev, 'target', { value: outerTarget, configurable: true });
+        ev.composedPath = () =>
+          (isSlottedVariant
+            ? [slottedBtn, shadowHost, doc, winWithNode]
+            : [shadowHost, doc, winWithNode]) as unknown as EventTarget[];
         winWithNode.dispatch(ev, true);
         doc.dispatch(ev, true);
-        if (variant === 'child-capture-outside') {
-          expect(docHoverBeforeExplicit, `own-child-capture-mode1-blocks-${viewMode}`).toBe('n0');
+        if (expectsMode1) {
+          expect(docHoverBeforeExplicit, `own-capture-mode1-blocks-${viewMode}-${variant}`).toBe(
+            'n0',
+          );
         }
         expect(harness.ctrl.hoveredId, `outside-veto-nested-${viewMode}-${variant}`).toBe('n2');
         Object.defineProperty(ev, 'target', { value: innerTarget, configurable: true });
         ev.composedPath = () =>
-          [
-            innerTarget,
-            surface,
-            closedRoot,
-            shadowHost,
-            doc,
-            winWithNode,
-          ] as unknown as EventTarget[];
+          (isSlottedVariant
+            ? [slottedBtn, slotA, surface, closedRoot, shadowHost, doc, winWithNode]
+            : [
+                innerTarget,
+                surface,
+                closedRoot,
+                shadowHost,
+                doc,
+                winWithNode,
+              ]) as unknown as EventTarget[];
         closedRoot.dispatch(ev, true);
         Object.defineProperty(ev, 'eventPhase', { value: 3, configurable: true });
         try {
@@ -21948,11 +22008,16 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         } finally {
           Object.defineProperty(ev, 'eventPhase', { value: 0, configurable: true });
         }
-        if (variant === 'child-capture-outside') {
-          const { event: lostChild } = makePtrEvent('lostpointercapture', x, p1Mid.y, 2, childBtn, {
-            pointerType: 'pen',
-          });
-          Object.defineProperty(lostChild, 'target', { value: shadowHost, configurable: true });
+        if (isCaptureVariant) {
+          const { event: lostChild } = makePtrEvent(
+            'lostpointercapture',
+            x,
+            p1Mid.y,
+            2,
+            innerTarget,
+            { pointerType: 'pen' },
+          );
+          Object.defineProperty(lostChild, 'target', { value: outerTarget, configurable: true });
           winWithNode.dispatch(lostChild, true);
         }
         expect(harness.ctrl.hoveredId, `outside-veto-delivered-${viewMode}-${variant}`).toBe('n2');
@@ -21970,22 +22035,28 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
     }
   }
 
-  // (58) Foreign closed-ShadowRoot idle and captured events (light-DOM slotted button in B where elementFromPoint
-  //      returns buttonB itself with assignedSlot === null, nested closed-root sibling B, ordinary sibling button,
-  //      slotted button capture released over canvas A, and state-preserving child move out of surface A)
-  //      must not block frame-1 hover updates on surface A during document-capture preventDefault() + swap + step().
+  // (58) Foreign closed-ShadowRoot idle and captured events (light-DOM slotted button in B,
+  //      nested closed-root sibling B, ordinary sibling button, slotted button capture released over
+  //      canvas A including from an outer closed ShadowRoot, state-preserving child move out of A,
+  //      and state-preserving A->B slot reassignment) must not block frame-1 hover updates on A.
   for (const evType of ['pointermove', 'pointerup'] as const) {
     for (const foreignKind of [
       'slotted-button-b',
       'nested-closed-b',
       'sibling-button',
       'slotted-capture-over-a',
+      'outer-closed-slotted-capture-over-a',
       'reparented-child-capture',
+      'slot-reassign-a-to-b-real',
+      'slot-reassign-a-to-b-mock',
     ] as const) {
       const envA = makeEnv();
       const { win, doc, surface: surfaceA, canvas: canvasA } = envA;
       class ShadowNode extends MockEl {
         tagName = 'DIV';
+        slot = '';
+        name = '';
+        assignedList: MockEl[] = [];
         matches(selector?: string) {
           return this.tagName === 'BUTTON' && Boolean(selector?.includes('button'));
         }
@@ -21999,10 +22070,19 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
           }
           return false;
         }
+        assignedNodes() {
+          return this.assignedList;
+        }
       }
       const winWithNode = Object.assign(win, { Node: MockEl });
+      const outerHost = new ShadowNode();
+      outerHost.ownerDocument = doc;
+      const outerClosed = new MockShadowRoot(outerHost, 'closed');
       const shadowHost = new ShadowNode();
       shadowHost.ownerDocument = doc;
+      if (foreignKind === 'outer-closed-slotted-capture-over-a') {
+        shadowHost.rootOverride = outerClosed;
+      }
       const closedRoot = new MockShadowRoot(shadowHost, 'closed');
       const surfaceB = new ShadowNode();
       surfaceB.ownerDocument = doc;
@@ -22017,15 +22097,38 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       const canvasB = new ShadowNode();
       canvasB.ownerDocument = doc;
       canvasB.parentNode = surfaceB;
+      const slotA = new ShadowNode();
+      slotA.tagName = 'SLOT';
+      slotA.name = 'a';
+      slotA.ownerDocument = doc;
+      slotA.parentNode = surfaceA;
+      slotA.rootOverride = closedRoot;
       const slotB = new ShadowNode();
+      slotB.tagName = 'SLOT';
+      slotB.name = 'b';
       slotB.ownerDocument = doc;
       slotB.parentNode = surfaceB;
       slotB.rootOverride = closedRoot;
       const buttonB = new ShadowNode();
       buttonB.tagName = 'BUTTON';
+      buttonB.slot =
+        foreignKind === 'slot-reassign-a-to-b-real' || foreignKind === 'slot-reassign-a-to-b-mock'
+          ? 'a'
+          : 'b';
       buttonB.ownerDocument = doc;
       buttonB.parentNode = shadowHost;
+      if (foreignKind === 'outer-closed-slotted-capture-over-a') {
+        buttonB.rootOverride = outerClosed;
+      }
       buttonB.assignedSlot = null;
+      if (foreignKind === 'slot-reassign-a-to-b-real') {
+        slotA.assignedList = [buttonB];
+        Object.assign(closedRoot, {
+          querySelectorAll(selector: string) {
+            return selector === 'slot' ? [slotA, slotB] : [];
+          },
+        });
+      }
       const nestedHost = new ShadowNode();
       nestedHost.ownerDocument = doc;
       nestedHost.rootOverride = closedRoot;
@@ -22147,28 +22250,100 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
       try {
         const p0 = harnessA.slotCenter('n0');
         const p0Mid = { x: p0.x + 10, y: p0.y + 10 };
-        sendFull(winWithNode, doc, surfaceA, 'pointermove', p0Mid.x, p0Mid.y, 1, {
-          buttons: 0,
-          root: closedRoot,
-        });
+        if (foreignKind === 'outer-closed-slotted-capture-over-a') {
+          const { event: initMove } = makePtrEvent('pointermove', p0Mid.x, p0Mid.y, 1, canvasA, {
+            buttons: 0,
+          });
+          Object.defineProperty(initMove, 'target', { value: outerHost, configurable: true });
+          initMove.composedPath = () => [outerHost, doc, winWithNode] as unknown as EventTarget[];
+          winWithNode.dispatch(initMove, true);
+          doc.dispatch(initMove, true);
+          Object.defineProperty(initMove, 'target', { value: shadowHost, configurable: true });
+          outerClosed.dispatch(initMove, true);
+          Object.defineProperty(initMove, 'target', { value: canvasA, configurable: true });
+          initMove.composedPath = () =>
+            [
+              canvasA,
+              surfaceA,
+              closedRoot,
+              shadowHost,
+              outerClosed,
+              outerHost,
+              doc,
+              winWithNode,
+            ] as unknown as EventTarget[];
+          closedRoot.dispatch(initMove, true);
+          Object.defineProperty(initMove, 'eventPhase', { value: 3, configurable: true });
+          try {
+            surfaceA.dispatch(initMove);
+          } finally {
+            Object.defineProperty(initMove, 'eventPhase', { value: 0, configurable: true });
+          }
+        } else {
+          sendFull(winWithNode, doc, surfaceA, 'pointermove', p0Mid.x, p0Mid.y, 1, {
+            buttons: 0,
+            root: closedRoot,
+          });
+        }
         expect(harnessA.ctrl.hoveredId).toBe('n0');
 
-        if (foreignKind === 'slotted-capture-over-a') {
+        if (
+          foreignKind === 'slotted-capture-over-a' ||
+          foreignKind === 'outer-closed-slotted-capture-over-a'
+        ) {
           const { event: gotB } = makePtrEvent('gotpointercapture', 750, 200, 2, buttonB, {
             pointerType: 'pen',
           });
           Object.defineProperty(gotB, 'target', { value: buttonB, configurable: true });
           gotB.composedPath = () =>
+            (foreignKind === 'outer-closed-slotted-capture-over-a'
+              ? [
+                  buttonB,
+                  slotB,
+                  surfaceB,
+                  closedRoot,
+                  shadowHost,
+                  outerClosed,
+                  outerHost,
+                  doc,
+                  winWithNode,
+                ]
+              : [
+                  buttonB,
+                  slotB,
+                  surfaceB,
+                  closedRoot,
+                  shadowHost,
+                  doc,
+                  winWithNode,
+                ]) as unknown as EventTarget[];
+          if (foreignKind === 'outer-closed-slotted-capture-over-a') {
+            outerClosed.dispatch(gotB, true);
+          }
+          closedRoot.dispatch(gotB, true);
+        } else if (
+          foreignKind === 'slot-reassign-a-to-b-real' ||
+          foreignKind === 'slot-reassign-a-to-b-mock'
+        ) {
+          const { event: gotA } = makePtrEvent('gotpointercapture', p0Mid.x, p0Mid.y, 2, buttonB, {
+            pointerType: 'pen',
+          });
+          Object.defineProperty(gotA, 'target', { value: buttonB, configurable: true });
+          gotA.composedPath = () =>
             [
               buttonB,
-              slotB,
-              surfaceB,
+              slotA,
+              surfaceA,
               closedRoot,
               shadowHost,
               doc,
               winWithNode,
             ] as unknown as EventTarget[];
-          closedRoot.dispatch(gotB, true);
+          closedRoot.dispatch(gotA, true);
+          // State-preserving slot reassignment from A to B without losing capture.
+          buttonB.slot = 'b';
+          slotA.assignedList = [];
+          slotB.assignedList = [buttonB];
         } else if (foreignKind === 'reparented-child-capture') {
           const { event: gotChild } = makePtrEvent(
             'gotpointercapture',
@@ -22194,20 +22369,32 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         }
 
         armed = true;
-        const x = foreignKind === 'slotted-capture-over-a' ? p0Mid.x : 750;
-        const y = foreignKind === 'slotted-capture-over-a' ? p0Mid.y : 200;
-        const innerTarget =
-          foreignKind === 'slotted-button-b' || foreignKind === 'slotted-capture-over-a'
-            ? buttonB
-            : foreignKind === 'nested-closed-b'
-              ? nestedHost
-              : foreignKind === 'sibling-button'
-                ? siblingBtn
-                : movableChild;
+        const overA =
+          foreignKind === 'slotted-capture-over-a' ||
+          foreignKind === 'outer-closed-slotted-capture-over-a' ||
+          foreignKind === 'slot-reassign-a-to-b-real' ||
+          foreignKind === 'slot-reassign-a-to-b-mock';
+        const x = overA ? p0Mid.x : 750;
+        const y = overA ? p0Mid.y : 200;
+        const isSlottedB =
+          foreignKind === 'slotted-button-b' ||
+          foreignKind === 'slotted-capture-over-a' ||
+          foreignKind === 'outer-closed-slotted-capture-over-a' ||
+          foreignKind === 'slot-reassign-a-to-b-real' ||
+          foreignKind === 'slot-reassign-a-to-b-mock';
+        const innerTarget = isSlottedB
+          ? buttonB
+          : foreignKind === 'nested-closed-b'
+            ? nestedHost
+            : foreignKind === 'sibling-button'
+              ? siblingBtn
+              : movableChild;
         const outerTarget =
-          foreignKind === 'slotted-button-b' || foreignKind === 'slotted-capture-over-a'
-            ? buttonB
-            : shadowHost;
+          foreignKind === 'outer-closed-slotted-capture-over-a'
+            ? outerHost
+            : isSlottedB
+              ? buttonB
+              : shadowHost;
         const { event: evB } = makePtrEvent(evType, x, y, 2, innerTarget, {
           pointerType: 'pen',
           buttons: 0,
@@ -22216,15 +22403,30 @@ it('handles stopped pinch, off-surface pan, stopped drag threshold, stopped leav
         evB.composedPath = () =>
           (outerTarget === buttonB
             ? [buttonB, shadowHost, doc, winWithNode]
-            : [shadowHost, doc, winWithNode]) as unknown as EventTarget[];
+            : [outerTarget, doc, winWithNode]) as unknown as EventTarget[];
         winWithNode.dispatch(evB, true);
         doc.dispatch(evB, true);
         expect(hoverDuringDoc, `foreign-frame1-in-doc-${evType}-${foreignKind}`).toBe('n1');
         Object.defineProperty(evB, 'target', { value: innerTarget, configurable: true });
         evB.composedPath = () =>
-          (foreignKind === 'slotted-button-b' || foreignKind === 'slotted-capture-over-a'
-            ? [buttonB, slotB, surfaceB, closedRoot, shadowHost, doc, winWithNode]
+          (isSlottedB
+            ? foreignKind === 'outer-closed-slotted-capture-over-a'
+              ? [
+                  buttonB,
+                  slotB,
+                  surfaceB,
+                  closedRoot,
+                  shadowHost,
+                  outerClosed,
+                  outerHost,
+                  doc,
+                  winWithNode,
+                ]
+              : [buttonB, slotB, surfaceB, closedRoot, shadowHost, doc, winWithNode]
             : [innerTarget, closedRoot, shadowHost, doc, winWithNode]) as unknown as EventTarget[];
+        if (foreignKind === 'outer-closed-slotted-capture-over-a') {
+          outerClosed.dispatch(evB, true);
+        }
         closedRoot.dispatch(evB, true);
         expect(harnessA.ctrl.hoveredId, `foreign-after-root-${evType}-${foreignKind}`).toBe('n1');
       } finally {
