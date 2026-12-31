@@ -2901,128 +2901,154 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return;
       }
     }
-    const rect = surface.getBoundingClientRect();
-    const valid = usable(rect);
-    index = contacts.indexOf(c);
-    if (index < 0) {
-      return;
-    }
-    if (contacts.length > 1) {
-      if (!prunePendingSiblings(c)) {
+    const movePress = press;
+    const { clientX: ex, clientY: ey } = event;
+    let rect: DOMRect;
+    let superseded: boolean;
+    let oldX: number;
+    let oldY: number;
+    let sx: number;
+    let sy: number;
+    let samples: PointerEvent[] | undefined;
+    try {
+      rect = surface.getBoundingClientRect();
+      const valid = usable(rect);
+      index = contacts.indexOf(c);
+      if (index < 0) {
+        return;
+      }
+      if (contacts.length > 1) {
+        if (!prunePendingSiblings(c)) {
+          return;
+        }
+        index = contacts.indexOf(c);
+        if (index < 0) {
+          return;
+        }
+      }
+      if (prior && c.exceededMoveSeq === prior.moveSeq) {
+        c.exceededMoveSeq = 0;
+      } else if (c.exceededMoveSeq) {
+        c.exceededRadius = true;
+        c.exceededMoveSeq = 0;
+      }
+      settlePendingMove(prior?.moveSeq, rect);
+      if (disposed) {
         return;
       }
       index = contacts.indexOf(c);
       if (index < 0) {
         return;
       }
-    }
-    if (prior && c.exceededMoveSeq === prior.moveSeq) {
-      c.exceededMoveSeq = 0;
-    } else if (c.exceededMoveSeq) {
-      c.exceededRadius = true;
-      c.exceededMoveSeq = 0;
-    }
-    settlePendingMove(prior?.moveSeq, rect);
-    if (disposed) {
-      return;
-    }
-    index = contacts.indexOf(c);
-    if (index < 0) {
-      return;
-    }
-    let superseded = prior !== undefined && c.lastMoveSeq !== prior.moveSeq;
-    const oldX = c.x,
-      oldY = c.y,
-      hadBase = c.valid;
-    const { clientX: ex, clientY: ey } = event;
-    if (!superseded) {
-      if (valid && !hadBase) {
-        rebaseContacts(c, ex, ey);
-      } else {
-        c.x = ex;
-        c.y = ey;
-        c.valid = valid;
-      }
-    }
-    if (!valid || !hadBase || index > 1) {
-      if (!superseded && contacts.length === 1) {
-        panX = c.x;
-        panY = c.y;
-        if (
-          event.defaultPrevented &&
-          event.pointerType !== 'touch' &&
-          pointer &&
-          pointer.hoverSample === sample
-        ) {
-          if (pointer.hoverRevision !== intent) {
-            pointer.rejectMotion();
-          } else {
-            pointer.clearHover();
-          }
+      superseded = prior !== undefined && c.lastMoveSeq !== prior.moveSeq;
+      oldX = c.x;
+      oldY = c.y;
+      const hadBase = c.valid;
+      if (!superseded) {
+        if (valid && !hadBase) {
+          rebaseContacts(c, ex, ey);
+        } else {
+          c.x = ex;
+          c.y = ey;
+          c.valid = valid;
         }
       }
-      if (superseded) {
-        flushPendingMove(c);
-      }
-      return;
-    }
-    updateScale(rect, true);
-    index = contacts.indexOf(c);
-    if (index < 0 || index > 1) {
-      return;
-    }
-    superseded ||= prior !== undefined && c.lastMoveSeq !== prior.moveSeq;
-    const sx = scaleX,
-      sy = scaleY;
-    if (contacts.length === 1) {
-      const samples =
-        (!superseded && c.action) || (!dragging && !c.action?.blocksTap && !exceedsRadius(ex, ey))
-          ? event.getCoalescedEvents?.()
-          : undefined;
-      if (contacts.length !== 1 || contacts[0] !== c) {
-        return;
-      }
-      const movedNested =
-        superseded ||
-        c.x !== ex ||
-        c.y !== ey ||
-        (prior !== undefined && c.lastMoveSeq !== prior.moveSeq);
-      if ((c.exceededRadius || prior?.exceededRadius) && !dragging) {
-        press = null;
-        dragging = true;
-      }
-      if (!dragging) {
-        // A short trip across a target boundary and back still cancels a tap,
-        // even when a nested move already replaced the latest position.
-        if (!c.action) {
-          trackTravel(ex, ey, rect);
-        }
-        if (samples && !dragging && contacts[0] === c) {
-          for (const { clientX, clientY } of samples) {
-            if (clientX !== ex || clientY !== ey) {
-              trackTravel(clientX, clientY, rect);
-              if (dragging || contacts[0] !== c) {
-                break;
-              }
+      if (!valid || !hadBase || index > 1) {
+        if (!superseded && contacts.length === 1) {
+          panX = c.x;
+          panY = c.y;
+          if (
+            event.defaultPrevented &&
+            event.pointerType !== 'touch' &&
+            pointer &&
+            pointer.hoverSample === sample
+          ) {
+            if (pointer.hoverRevision !== intent) {
+              pointer.rejectMotion();
+            } else {
+              pointer.clearHover();
             }
           }
         }
-        if (c.action && !dragging && contacts[0] === c) {
-          trackTravel(ex, ey, rect);
+        if (superseded) {
+          flushPendingMove(c);
         }
-        if (movedNested || contacts.length !== 1 || contacts[0] !== c || c.x !== ex || c.y !== ey) {
-          if (movedNested && contacts[0] === c) {
-            flushPendingMove(c);
-          }
-          if (!movedNested && contacts[0] === undefined && currentHover(intent, sample)) {
-            reportHover(event, true, false, intent, sample);
-          }
-          return;
-        }
-      } else if (movedNested) {
-        flushPendingMove(c);
         return;
       }
+      updateScale(rect, true);
+      index = contacts.indexOf(c);
+      if (index < 0 || index > 1) {
+        return;
+      }
+      superseded ||= prior !== undefined && c.lastMoveSeq !== prior.moveSeq;
+      sx = scaleX;
+      sy = scaleY;
+      if (contacts.length === 1) {
+        samples =
+          (!superseded && c.action) || (!dragging && !c.action?.blocksTap && !exceedsRadius(ex, ey))
+            ? event.getCoalescedEvents?.()
+            : undefined;
+        if (contacts.length !== 1 || contacts[0] !== c) {
+          return;
+        }
+        const movedNested =
+          superseded ||
+          c.x !== ex ||
+          c.y !== ey ||
+          (prior !== undefined && c.lastMoveSeq !== prior.moveSeq);
+        if ((c.exceededRadius || prior?.exceededRadius) && !dragging) {
+          press = null;
+          dragging = true;
+        }
+        if (!dragging) {
+          // A short trip across a target boundary and back still cancels a tap,
+          // even when a nested move already replaced the latest position.
+          if (!c.action) {
+            trackTravel(ex, ey, rect);
+          }
+          if (samples && !dragging && contacts[0] === c) {
+            for (const { clientX, clientY } of samples) {
+              if (clientX !== ex || clientY !== ey) {
+                trackTravel(clientX, clientY, rect);
+                if (dragging || contacts[0] !== c) {
+                  break;
+                }
+              }
+            }
+          }
+          if (c.action && !dragging && contacts[0] === c) {
+            trackTravel(ex, ey, rect);
+          }
+          if (
+            movedNested ||
+            contacts.length !== 1 ||
+            contacts[0] !== c ||
+            c.x !== ex ||
+            c.y !== ey
+          ) {
+            if (movedNested && contacts[0] === c) {
+              flushPendingMove(c);
+            }
+            if (!movedNested && contacts[0] === undefined && currentHover(intent, sample)) {
+              reportHover(event, true, false, intent, sample);
+            }
+            return;
+          }
+        } else if (movedNested) {
+          flushPendingMove(c);
+          return;
+        }
+      }
+    } catch (error) {
+      if (!disposed && contacts.includes(c)) {
+        if (press === movePress) {
+          press = null;
+        }
+        c.pendingMoveSeq = -1;
+      }
+      throw error;
+    }
+    if (contacts.length === 1) {
       // A consumed move also retires the captured location below
       // the drag threshold, even if a newer host hover skips reporting.
       const rejectedToken =
@@ -3271,6 +3297,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (disposed || !pointer) {
       return;
     }
+    const rejected = blocked || event.defaultPrevented || !acceptsSurfacePointer(event, view);
+    if (disposed) {
+      return;
+    }
     const mouseUp = event.pointerType !== 'touch' && event.buttons === 0;
     const sameToken =
       hadContact &&
@@ -3283,17 +3313,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         pointer.hoverSample === sample &&
         (preMotion === undefined || pointer.motionSeq === preMotion)
       ) {
-        if ((blocked || event.defaultPrevented) && (rememberedRelease || hadContact)) {
+        if (rejected && (rememberedRelease || hadContact)) {
           if (contacts[0] === undefined && (currentHover(intent, sample, preMotion) || sameToken)) {
             pointer.clearHover(undefined, undefined, false);
           } else {
             pointer.rejectMotion();
           }
-        } else if (
-          !(blocked || event.defaultPrevented) &&
-          hadContact &&
-          contacts[0] === undefined
-        ) {
+        } else if (!rejected && hadContact && contacts[0] === undefined) {
           if (currentHover(intent, sample, preMotion) || sameToken) {
             pointer.hover(event, false, false, false);
           } else {
@@ -3304,7 +3330,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     if (currentHover(intent, sample, preMotion)) {
-      if (blocked || event.defaultPrevented) {
+      if (rejected) {
         if (mouseUp) {
           pointer.clearHover();
         }
@@ -3316,7 +3342,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       (preMotion === undefined || pointer.motionSeq === preMotion)
     ) {
       const sameGen = preGen !== undefined && pointer.hoverRevision - pointer.hoverToken === preGen;
-      if (blocked || event.defaultPrevented) {
+      if (rejected) {
         if (mouseUp && (sameGen || rememberedRelease || hadContact)) {
           if (sameToken) {
             pointer.clearHover();
@@ -3491,16 +3517,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 }
               },
               () => {
-                settleReleaseHover(
-                  event,
-                  intent,
-                  sample,
-                  !acceptsSurfacePointer(event, view),
-                  preMotion,
-                  preGen,
-                  false,
-                  true,
-                );
+                settleReleaseHover(event, intent, sample, false, preMotion, preGen, false, true);
               },
             ),
         );
@@ -3725,7 +3742,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     try {
       end(settledLive, false, true, false);
     } catch (error) {
-      abortUp(owner, action, blocked, rememberedRelease, false);
+      abortUp(owner, action, contact.cancelling || blocked, rememberedRelease, false);
       throw error;
     }
     unclassified ||= contact.pendingMoveSeq !== 0;
@@ -3733,10 +3750,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     if (contact.cancelling) {
-      if (action && owner === pointer?.gestureToken) {
-        pointer!.interrupt();
-      }
-      settleReleaseHover(event, intent, sample, true, preMotion, preGen, rememberedRelease, true);
+      runBoth(
+        () => {
+          if (!disposed && action && owner === pointer?.gestureToken) {
+            pointer!.interrupt();
+          }
+        },
+        () => {
+          settleReleaseHover(
+            event,
+            intent,
+            sample,
+            true,
+            preMotion,
+            preGen,
+            rememberedRelease,
+            true,
+          );
+        },
+      );
       return;
     }
     if (owner !== pointer?.gestureToken) {
@@ -3753,9 +3785,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     if (settledLive !== index) {
-      if (action) {
-        pointer!.interrupt();
-      }
+      runBoth(
+        () => {
+          if (!disposed && action && owner === pointer?.gestureToken) {
+            pointer!.interrupt();
+          }
+        },
+        () => {
+          settleReleaseHover(
+            event,
+            intent,
+            sample,
+            blocked,
+            preMotion,
+            preGen,
+            rememberedRelease,
+            true,
+          );
+        },
+      );
       return;
     }
     let lostFocus: boolean;
@@ -4553,6 +4601,29 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                   }
                 }
               }
+              if (!disposed && pointerType !== 'touch') {
+                const tracked = contacts.length <= 1;
+                if (contacts.length === 0) {
+                  (cancelHover ??= new WeakMap()).set(event, {
+                    contact: undefined,
+                    id,
+                    moveSeq: 0,
+                    hoverRevision,
+                    hoverSample,
+                    motionSeq,
+                    generation,
+                    hadContact: true,
+                    tracked,
+                  });
+                }
+                if (tracked) {
+                  try {
+                    pointer.trackEvent(event, hoverSample);
+                  } catch {
+                    // Preserve the original failure from the capture move probe.
+                  }
+                }
+              }
               throw error;
             }
             tapRect = checkedTapRect;
@@ -4582,6 +4653,29 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                     pointer.interrupt();
                   } catch {
                     // Preserve the original failure from the capture move probe.
+                  }
+                }
+                if (!disposed && pointerType !== 'touch') {
+                  const tracked = contacts.length <= 1;
+                  if (contacts.length === 0) {
+                    (cancelHover ??= new WeakMap()).set(event, {
+                      contact: undefined,
+                      id,
+                      moveSeq: 0,
+                      hoverRevision,
+                      hoverSample,
+                      motionSeq,
+                      generation,
+                      hadContact: true,
+                      tracked,
+                    });
+                  }
+                  if (tracked) {
+                    try {
+                      pointer.trackEvent(event, hoverSample);
+                    } catch {
+                      // Preserve the original failure from the capture move probe.
+                    }
                   }
                 }
                 throw error;
@@ -4676,6 +4770,27 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               if (!disposed && pointer.gestureToken === token) {
                 try {
                   pointer.interrupt();
+                } catch {
+                  // Preserve the original failure from the capture move probe.
+                }
+              }
+              if (
+                !disposed &&
+                !pointer.active &&
+                contacts.length === 0 &&
+                !ending &&
+                event.buttons === 0
+              ) {
+                try {
+                  recordIdleCapture(
+                    1,
+                    event,
+                    hoverRevision,
+                    hoverSample,
+                    motionSeq,
+                    generation,
+                    pointer.gestureToken,
+                  );
                 } catch {
                   // Preserve the original failure from the capture move probe.
                 }

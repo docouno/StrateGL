@@ -434,6 +434,18 @@ export function attachRuntimeInput(
     return disposed || owner !== generation || intent !== hover.revision || sample !== hoverSample;
   }
 
+  function finishBlockedRefresh(owner: number, intent: number, sample: number): void {
+    if (
+      !activeEvent &&
+      !pointerKnown &&
+      !isHoverStale(owner, intent, sample) &&
+      options.view() &&
+      !isHoverStale(owner, intent, sample)
+    ) {
+      publishHover(null, sample);
+    }
+  }
+
   function refreshHover(): void {
     const blocked = syncActiveEvent();
     const intent = hover.revision;
@@ -449,7 +461,15 @@ export function attachRuntimeInput(
       return;
     }
     hover.pending = true;
+    if (syncActiveEvent()) {
+      finishBlockedRefresh(owner, intent, sample);
+      return;
+    }
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
+      if (syncActiveEvent()) {
+        finishBlockedRefresh(owner, intent, sample);
+        return;
+      }
       if (
         !isHoverStale(owner, intent, sample) &&
         options.view() &&
@@ -460,6 +480,10 @@ export function attachRuntimeInput(
       return;
     }
     const { x, y } = local;
+    if (syncActiveEvent()) {
+      finishBlockedRefresh(owner, intent, sample);
+      return;
+    }
     if (
       isHoverStale(owner, intent, sample) ||
       !options.canPick() ||
@@ -468,12 +492,20 @@ export function attachRuntimeInput(
       // Keep the last proposal so a transient resize stays silent.
       return;
     }
+    if (syncActiveEvent()) {
+      finishBlockedRefresh(owner, intent, sample);
+      return;
+    }
     const hit = resolve('displayed', x, y, needsHover);
     if (
       isHoverStale(owner, intent, sample) ||
       !options.canResolve() ||
       isHoverStale(owner, intent, sample)
     ) {
+      return;
+    }
+    if (syncActiveEvent()) {
+      finishBlockedRefresh(owner, intent, sample);
       return;
     }
     if (hit) {
@@ -1025,11 +1057,12 @@ export function attachRuntimeInput(
     }
     const afterView = hover.revision;
     const settleLatePrevent = (suppressError: boolean, cancelPlacement = true): void => {
-      if (sample === hoverSample && afterMotion === motionSeq) {
+      const currentSample = sample === hoverSample && afterMotion === motionSeq;
+      if (currentSample) {
         pointerKnown = false;
         clearTrackedEvent();
       }
-      if (disposed) {
+      if (disposed || !currentSample) {
         return;
       }
       const stillActive = cancelPlacement && active && gesture === placement.token;
@@ -1060,23 +1093,36 @@ export function attachRuntimeInput(
     };
     let sampled: PickResult | undefined;
     let enteredHover = false;
+    let coalescedStale = false;
     try {
       if (active) {
         if (watchPrevent && event) {
           sampled = watchEvent(event, sample, () => {
             const samples =
               !held && event.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
-            if (event.defaultPrevented) {
+            if (
+              disposed ||
+              generation !== beforeGeneration ||
+              !isCurrentPointer(sample) ||
+              motionSeq !== afterMotion ||
+              !options.view() ||
+              disposed ||
+              generation !== beforeGeneration ||
+              !isCurrentPointer(sample) ||
+              motionSeq !== afterMotion
+            ) {
+              coalescedStale = true;
+              return undefined;
+            }
+            if (gesture !== placement.token || event.defaultPrevented) {
               return undefined;
             }
             enteredHover = true;
             return placement.hover(x, y, true, samples, () => !event.defaultPrevented);
           });
         } else {
-          const samples =
-            !held && event?.type === 'pointermove' ? event.getCoalescedEvents?.() : undefined;
           enteredHover = true;
-          sampled = placement.hover(x, y, true, samples);
+          sampled = placement.hover(x, y, true, undefined);
         }
       }
     } catch (error) {
@@ -1089,6 +1135,9 @@ export function attachRuntimeInput(
       settleLatePrevent(false);
       return;
     }
+    if (coalescedStale) {
+      return;
+    }
     if (keepHover || !isCurrentHoverIntent(hoverToken, sample) || afterView !== hover.revision) {
       return;
     }
@@ -1097,6 +1146,7 @@ export function attachRuntimeInput(
         if (
           options.canResolve() &&
           !disposed &&
+          !(watchPrevent && event?.defaultPrevented) &&
           afterView === hover.revision &&
           sample === hoverSample &&
           afterMotion === motionSeq
@@ -1255,6 +1305,16 @@ export function attachRuntimeInput(
     },
   });
 
+  function lateBlockedPrepare(owner: number): null | undefined {
+    return !pointerKnown &&
+      owner === generation &&
+      preparedHoverRevision === hover.revision &&
+      preparedHoverSample === hoverSample &&
+      (hover.pending || needsHover(null))
+      ? null
+      : undefined;
+  }
+
   return {
     placement,
     get trackingPress() {
@@ -1337,6 +1397,9 @@ export function attachRuntimeInput(
       }
       const owner = generation;
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
+        if (syncActiveEvent()) {
+          return lateBlockedPrepare(owner);
+        }
         return owner === generation &&
           preparedHoverRevision === hover.revision &&
           preparedHoverSample === hoverSample &&
@@ -1345,6 +1408,9 @@ export function attachRuntimeInput(
           : undefined;
       }
       const { x, y } = local;
+      if (syncActiveEvent()) {
+        return lateBlockedPrepare(owner);
+      }
       if (
         owner !== generation ||
         preparedHoverRevision !== hover.revision ||
@@ -1356,6 +1422,9 @@ export function attachRuntimeInput(
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
       const hit = resolve('candidate', x, y, needsHit, detail);
+      if (syncActiveEvent()) {
+        return lateBlockedPrepare(owner);
+      }
       return owner === generation &&
         preparedHoverRevision === hover.revision &&
         preparedHoverSample === hoverSample &&
