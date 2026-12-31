@@ -1389,3 +1389,71 @@ it('supports external delegating InteractionController wrappers with focus and s
     handle.dispose();
   }
 });
+
+it('syncs shadow-root Escape capture when an unfocused surface is reparented into a ShadowRoot and focused', () => {
+  const { controller } = fixture();
+  class MockShadowRoot extends EventTarget {
+    readonly mode = 'closed';
+    readonly host: Element;
+    activeElement: Element | null = null;
+    constructor(host: Element) {
+      super();
+      this.host = host;
+    }
+  }
+  const view = Object.assign(new EventTarget(), {
+    Document: class {},
+    DocumentFragment: class {},
+    ShadowRoot: MockShadowRoot,
+    HTMLElement: Element,
+    Element,
+    HTMLDetailsElement: class {},
+    HTMLLabelElement: class {},
+    AbortController,
+  });
+  const doc = Object.assign(new EventTarget(), {
+    defaultView: view,
+    createElement: () => new Element(),
+  });
+  const element = new Element();
+  Object.defineProperty(element, 'ownerDocument', { value: doc, configurable: true });
+  let rootNode: unknown = doc;
+  element.getRootNode = () => rootNode as Element;
+  const surface = element as unknown as HTMLElement;
+  const cancelPlacement = vi.fn(() => true);
+  const handle = attachRuntimeAccessibility(
+    surface,
+    { controller, camera },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    cancelPlacement,
+  );
+  try {
+    const shadowHost = new Element();
+    Object.defineProperty(shadowHost, 'ownerDocument', { value: doc, configurable: true });
+    shadowHost.getRootNode = () => doc as unknown as Element;
+    const shadowRoot = new MockShadowRoot(shadowHost);
+    // Reparent while unfocused, then focus surface so syncEscapeShadowRoots attaches on shadowRoot.
+    rootNode = shadowRoot;
+    shadowRoot.activeElement = element;
+    element.dispatchEvent(new Event('focus'));
+
+    const escapeEv = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+      key: 'Escape',
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      repeat: false,
+      composedPath: () => [element, shadowRoot],
+    });
+    Object.defineProperty(escapeEv, 'target', { value: element, configurable: true });
+    shadowRoot.dispatchEvent(escapeEv);
+    expect(cancelPlacement).toHaveBeenCalledTimes(1);
+    expect(escapeEv.defaultPrevented).toBe(true);
+  } finally {
+    handle.dispose();
+  }
+});

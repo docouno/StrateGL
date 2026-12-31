@@ -327,8 +327,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   };
   let shadowCaptures: Map<number, ShadowCaptureEntry> | undefined;
   let foreignHostCaptures: Map<number, WeakRef<Node>> | undefined;
-  let lastClosedGotCapture: WeakRef<Event> | undefined;
-  let lastClearedLostCapture: WeakRef<Event> | undefined;
+  let seenClosedGotCapture: WeakSet<Event> | undefined;
+  let seenClearedLostCapture: WeakSet<Event> | undefined;
   let focusLossSeq = 0;
   let handledBlur: WeakSet<Event> | undefined;
   let handledVisibility: WeakSet<Event> | undefined;
@@ -1479,6 +1479,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             }
             if (path[0] instanceof view.Node) {
               effectiveTarget = path[0];
+              let targetRoot =
+                typeof effectiveTarget.getRootNode === 'function'
+                  ? effectiveTarget.getRootNode()
+                  : null;
+              while (
+                targetRoot instanceof view.ShadowRoot &&
+                !isAncestorRootOfSurface(targetRoot)
+              ) {
+                effectiveTarget = targetRoot.host;
+                targetRoot =
+                  typeof effectiveTarget.getRootNode === 'function'
+                    ? effectiveTarget.getRootNode()
+                    : null;
+              }
             }
           }
         }
@@ -1551,7 +1565,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           const inside =
             hit !== null &&
             ((typeof surface.contains === 'function' && surface.contains(hit)) ||
-              nodeInSurface(hit));
+              nodeInSurface(hit) ||
+              (canBeSlottedIntoSurfaceRoot(hit, surfaceRoot) &&
+                classifySlottedInRoot(hit, surfaceRoot) === 'own'));
           return inside ? 'tentative' : 'defer';
         }
         return 'tentative';
@@ -1769,7 +1785,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (!root) {
       return;
     }
-    lastClosedGotCapture = new WeakRef(event);
+    (seenClosedGotCapture ??= new WeakSet()).add(event);
     const ptr = event as PointerEvent;
     const target = ptr.target;
     if (!target || typeof view.Node !== 'function' || !(target instanceof view.Node)) {
@@ -4843,7 +4859,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       (event: PointerEvent): void => {
         const id = event.pointerId;
         if (!explicitCancel) {
-          lastClearedLostCapture = new WeakRef(event);
+          (seenClearedLostCapture ??= new WeakSet()).add(event);
           clearForeignCapture(id, event.target);
         }
         const hoverRevision = pointer.hoverRevision;
@@ -5300,22 +5316,23 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     view.addEventListener(
       'gotpointercapture',
       (event) => {
-        if (lastClosedGotCapture?.deref() === event) {
-          lastClosedGotCapture = undefined;
+        if (seenClosedGotCapture?.delete(event)) {
+          return;
+        }
+        shadowCaptures?.delete(event.pointerId);
+        foreignHostCaptures?.delete(event.pointerId);
+        if (typeof view.Node !== 'function') {
           return;
         }
         const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
         const target =
           path && path.length > 0 && path[0] instanceof view.Node ? path[0] : event.target;
         if (
-          target &&
-          typeof view.Node === 'function' &&
           target instanceof view.Node &&
           isSurfaceShadowHost(target) &&
           !mountedSurfaces.has(target as HTMLElement) &&
           contactIndex(event.pointerId) < 0
         ) {
-          shadowCaptures?.delete(event.pointerId);
           (foreignHostCaptures ??= new Map()).set(event.pointerId, new WeakRef(target));
         }
       },
@@ -5324,8 +5341,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     view.addEventListener(
       'lostpointercapture',
       (event) => {
-        if (lastClearedLostCapture?.deref() === event) {
-          lastClearedLostCapture = undefined;
+        if (seenClearedLostCapture?.delete(event)) {
           return;
         }
         clearForeignCapture(event.pointerId, event.target);
@@ -5525,8 +5541,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       deferEventRef = undefined;
       shadowCaptures?.clear();
       foreignHostCaptures?.clear();
-      lastClosedGotCapture = undefined;
-      lastClearedLostCapture = undefined;
+      seenClosedGotCapture = undefined;
+      seenClearedLostCapture = undefined;
       abort.abort();
       for (const entry of shadowRoots) {
         const root = entry.ref.deref();

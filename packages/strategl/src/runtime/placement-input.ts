@@ -213,6 +213,7 @@ interface Gesture {
   revoked?: boolean;
   releaseFailed?: { readonly reason: PlacementReason; readonly target: NodeSlot | null };
   releaseInitial?: Destination;
+  releaseEventActive?: (() => boolean) | undefined;
   choiceRadius?: ChoiceRadius;
   revokedX?: number | undefined;
   revokedY?: number | undefined;
@@ -982,10 +983,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     );
   }
 
-  function accept(s: Gesture, fresh?: SurfaceSample | null, eventActive?: () => boolean): void {
+  function accept(
+    s: Gesture,
+    fresh?: SurfaceSample | null,
+    eventActive = s.releaseEventActive,
+  ): void {
     const intent = s.intent!;
     const target = intent.target;
     if (s.phase !== 'released' || !target) {
+      return;
+    }
+    if (!releaseValid(s, eventActive)) {
+      finish(s, 'cancelled');
       return;
     }
     if (s.shown !== intent || !host.previewsReady()) {
@@ -1177,6 +1186,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return;
     }
     s.phase = 'released';
+    s.releaseEventActive = eventActive;
     accept(s, !sampled.notified ? sampled.over : undefined, eventActive);
   }
 
@@ -1225,6 +1235,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           if (!stillStep()) {
             return;
           }
+        }
+        if (eventActive && !eventActive()) {
+          finish(s, 'cancelled');
+          return;
         }
         const previousAuthorizing = authorizing;
         authorizing = releasing ? undefined : s;
@@ -1282,6 +1296,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         }
         const next = locate(s, over, stillStep);
         if (!stillStep()) {
+          return;
+        }
+        if (eventActive && !eventActive()) {
+          finish(s, 'cancelled');
           return;
         }
         if (
@@ -2182,6 +2200,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (
         s &&
         current(s) &&
+        (!s.releaseEventActive || s.releaseEventActive()) &&
         participantVisible(input, s, camera, view, detail, () => current(s), true)
       ) {
         if (s.revoked) {

@@ -370,6 +370,16 @@ it('prices both arrows, preserves a displayed proposal by value and publishes ex
   expect(events).toEqual([{ nodeId: 'n0', from: a, target: b.slot, reason: null, swap: swapped }]);
   expect(policy).toHaveBeenCalledWith(swapped, 'swap');
   expect(frame(16)).toBe(16);
+  for (const [, overlay] of renderer.setOverlay.mock.calls) {
+    if (overlay) {
+      for (const line of overlay.polylines) {
+        if (Array.isArray(line.color)) {
+          expect(line.color[0]).toBe(line.color[1]);
+          expect(line.color[1]).toBe(line.color[2]);
+        }
+      }
+    }
+  }
   expect(frame(16)).toBe(16);
   expect(policy).toHaveBeenCalledTimes(1);
   expect(chunks.size).toBe(2);
@@ -23839,6 +23849,42 @@ it('classifies non-captured slotted children and open-to-closed shadow captures 
         doc.dispatch(sibMove, true);
         doc.removeEventListener('pointermove', onSibDoc);
         expect(sibDocHover).toBe('n2');
+        // Complete propagation & re-prime hover on canvasA so Section 5 tests without leaked tentativeBlocked.
+        Object.defineProperty(sibMove, 'target', { value: outerSibling, configurable: true });
+        sibMove.composedPath = () => [
+          outerSibling,
+          slotA,
+          surfaceA,
+          innerClosed,
+          innerHost,
+          outerOpen,
+          outerHost,
+          doc,
+          win,
+        ];
+        innerClosed.dispatch(sibMove, true);
+        Object.defineProperty(sibMove, 'eventPhase', { value: 3, configurable: true });
+        surfaceA.dispatch(sibMove);
+        camera.panBy(-1, 0);
+        innerClosed.hitTarget = canvasA;
+        const resetEv = makeEv('pointermove', p0.x, p0.y, 1, initOuterTarget, initOuterPath);
+        win.dispatch(resetEv, true);
+        doc.dispatch(resetEv, true);
+        Object.defineProperty(resetEv, 'target', { value: canvasA, configurable: true });
+        resetEv.composedPath = () => [
+          canvasA,
+          surfaceA,
+          innerClosed,
+          innerHost,
+          outerOpen,
+          outerHost,
+          doc,
+          win,
+        ];
+        innerClosed.dispatch(resetEv, true);
+        Object.defineProperty(resetEv, 'eventPhase', { value: 3, configurable: true });
+        surfaceA.dispatch(resetEv);
+        expect(controller.hoveredId).toBe('n1');
       }
 
       // 5. Foreign shadow capture clears stale foreignHostCaptures so post-detach canvasA works.
@@ -23872,24 +23918,479 @@ it('classifies non-captured slotted children and open-to-closed shadow captures 
       doc.dispatch(postDetachEv, true);
       doc.removeEventListener('pointermove', onPostDetach);
       expect(postDetachDocHover, `post-detach-not-dropped-${topology}`).toBe('n2');
+      // Finish postDetachEv & restore camera/hover cleanly before Section 6.
+      Object.defineProperty(postDetachEv, 'target', { value: canvasA, configurable: true });
+      postDetachEv.composedPath = () =>
+        topology === 'outer-open-inner-closed'
+          ? [canvasA, surfaceA, innerClosed, innerHost, outerOpen, outerHost, doc, win]
+          : [canvasA, surfaceA, innerClosed, innerHost, doc, win];
+      innerClosed.dispatch(postDetachEv, true);
+      Object.defineProperty(postDetachEv, 'eventPhase', { value: 3, configurable: true });
+      surfaceA.dispatch(postDetachEv);
+      camera.panBy(-1, 0);
+
+      // 6. Custom element with its own open shadow root inside outerOpen -> innerClosed:
+      //    unwinds non-ancestor widgetOpen to widgetHost so slot="a" is mode-1 own and slot="b" is 'miss'.
+      if (topology === 'outer-open-inner-closed') {
+        const widgetOwn = new SlotMockEl();
+        widgetOwn.slot = 'a';
+        widgetOwn.ownerDocument = doc;
+        widgetOwn.parentNode = innerHost;
+        widgetOwn.rootOverride = outerOpen;
+        const widgetOwnOpen = new SlotMockRoot(widgetOwn, 'open');
+        widgetOwn.shadowRoot = widgetOwnOpen;
+        const widgetOwnInner = new SlotMockEl();
+        widgetOwnInner.ownerDocument = doc;
+        widgetOwnInner.rootOverride = widgetOwnOpen;
+        slotA.assignedList = [hudA, outerSibling, widgetOwn];
+
+        const widgetForeign = new SlotMockEl();
+        widgetForeign.slot = 'b';
+        widgetForeign.ownerDocument = doc;
+        widgetForeign.parentNode = innerHost;
+        widgetForeign.rootOverride = outerOpen;
+        const widgetForeignOpen = new SlotMockRoot(widgetForeign, 'open');
+        widgetForeign.shadowRoot = widgetForeignOpen;
+        const widgetForeignInner = new SlotMockEl();
+        widgetForeignInner.ownerDocument = doc;
+        widgetForeignInner.rootOverride = widgetForeignOpen;
+        slotB.assignedList = [btnB, widgetForeign];
+
+        // Prime hover on n1 at p0.
+        innerClosed.hitTarget = canvasA;
+        const primeW = makeEv('pointermove', p0.x, p0.y, 1, initOuterTarget, initOuterPath);
+        win.dispatch(primeW, true);
+        doc.dispatch(primeW, true);
+        Object.defineProperty(primeW, 'target', { value: canvasA, configurable: true });
+        primeW.composedPath = () => [
+          canvasA,
+          surfaceA,
+          innerClosed,
+          innerHost,
+          outerOpen,
+          outerHost,
+          doc,
+          win,
+        ];
+        innerClosed.dispatch(primeW, true);
+        Object.defineProperty(primeW, 'eventPhase', { value: 3, configurable: true });
+        surfaceA.dispatch(primeW);
+        expect(controller.hoveredId).toBe('n1');
+
+        // Own slotted widget with open shadow root -> mode 1 blocks premature swap hover.
+        let widgetOwnHover: string | null | undefined;
+        const onWidgetOwn = (e: Event) => {
+          e.preventDefault();
+          expect(runtime.editor!.swap('n0', 'n1', swapRev++)).toMatchObject({ ok: true });
+          step();
+          widgetOwnHover = controller.hoveredId;
+        };
+        doc.addEventListener('pointermove', onWidgetOwn, { capture: true });
+        const widgetOwnEv = makeEv('pointermove', p0.x, p0.y, 1, outerHost, [
+          widgetOwnInner,
+          widgetOwnOpen,
+          widgetOwn,
+          innerHost,
+          outerOpen,
+          outerHost,
+          doc,
+          win,
+        ]);
+        win.dispatch(widgetOwnEv, true);
+        doc.dispatch(widgetOwnEv, true);
+        doc.removeEventListener('pointermove', onWidgetOwn);
+        expect(widgetOwnHover).toBe('n1');
+        Object.defineProperty(widgetOwnEv, 'target', { value: widgetOwnInner, configurable: true });
+        widgetOwnEv.composedPath = () => [
+          widgetOwnInner,
+          widgetOwnOpen,
+          widgetOwn,
+          slotA,
+          surfaceA,
+          innerClosed,
+          innerHost,
+          outerOpen,
+          outerHost,
+          doc,
+          win,
+        ];
+        innerClosed.dispatch(widgetOwnEv, true);
+        Object.defineProperty(widgetOwnEv, 'eventPhase', { value: 3, configurable: true });
+        surfaceA.dispatch(widgetOwnEv);
+
+        // Foreign slotted widget with open shadow root + stopPropagation() -> 'miss', no hover stall.
+        innerClosed.hitTarget = canvasA;
+        const primeWF = makeEv('pointermove', p0.x, p0.y, 1, initOuterTarget, initOuterPath);
+        win.dispatch(primeWF, true);
+        doc.dispatch(primeWF, true);
+        Object.defineProperty(primeWF, 'target', { value: canvasA, configurable: true });
+        primeWF.composedPath = () => [
+          canvasA,
+          surfaceA,
+          innerClosed,
+          innerHost,
+          outerOpen,
+          outerHost,
+          doc,
+          win,
+        ];
+        innerClosed.dispatch(primeWF, true);
+        Object.defineProperty(primeWF, 'eventPhase', { value: 3, configurable: true });
+        surfaceA.dispatch(primeWF);
+        expect(controller.hoveredId).toBe('n0');
+
+        const onWidgetForeign = (e: Event) => {
+          e.preventDefault();
+          e.stopPropagation();
+          controller.setHover('n2', 'pointer');
+          camera.panBy(1, 0);
+          step();
+        };
+        doc.addEventListener('pointermove', onWidgetForeign, { capture: true });
+        const widgetForeignEv = makeEv('pointermove', p1.x, p1.y, 1, outerHost, [
+          widgetForeignInner,
+          widgetForeignOpen,
+          widgetForeign,
+          innerHost,
+          outerOpen,
+          outerHost,
+          doc,
+          win,
+        ]);
+        win.dispatch(widgetForeignEv, true);
+        doc.dispatch(widgetForeignEv, true);
+        doc.removeEventListener('pointermove', onWidgetForeign);
+        camera.panBy(-1, 0);
+        innerClosed.hitTarget = canvasA;
+        step();
+        expect(controller.hoveredId).toBe('n0');
+      }
+
+      // 7. Non-host window-bubble gotpointercapture clears stale foreignHostCaptures, nested
+      //    gotpointercapture inside innerClosed does not clobber WeakSet tracking, and missing
+      //    view.Node does not throw.
+      {
+        const lightBtn = new SlotMockEl();
+        lightBtn.ownerDocument = doc;
+        // Re-prime hover on canvasA.
+        innerClosed.hitTarget = canvasA;
+        const prime7 = makeEv('pointermove', p0.x, p0.y, 1, initOuterTarget, initOuterPath);
+        win.dispatch(prime7, true);
+        doc.dispatch(prime7, true);
+        Object.defineProperty(prime7, 'target', { value: canvasA, configurable: true });
+        prime7.composedPath = () =>
+          topology === 'outer-open-inner-closed'
+            ? [canvasA, surfaceA, innerClosed, innerHost, outerOpen, outerHost, doc, win]
+            : [canvasA, surfaceA, innerClosed, innerHost, doc, win];
+        innerClosed.dispatch(prime7, true);
+        Object.defineProperty(prime7, 'eventPhase', { value: 3, configurable: true });
+        surfaceA.dispatch(prime7);
+
+        // (a) Host acquires pointer 11, then non-host lightBtn acquires pointer 11 at window bubble.
+        win.dispatch(
+          makeEv('gotpointercapture', p0.x, p0.y, 11, initOuterTarget, [initOuterTarget, doc, win]),
+          false,
+        );
+        win.dispatch(
+          makeEv('gotpointercapture', p0.x, p0.y, 11, lightBtn, [lightBtn, doc, win]),
+          false,
+        );
+        let nonHostHover: string | null | undefined;
+        const onNonHost = (e: Event) => {
+          e.preventDefault();
+          controller.setHover('n2', 'pointer');
+          camera.panBy(1, 0);
+          step();
+          nonHostHover = controller.hoveredId;
+        };
+        doc.addEventListener('pointermove', onNonHost, { capture: true });
+        const ev11 = makeEv('pointermove', p0.x, p0.y, 11, initOuterTarget, initOuterPath);
+        win.dispatch(ev11, true);
+        doc.dispatch(ev11, true);
+        doc.removeEventListener('pointermove', onNonHost);
+        expect(nonHostHover, `non-host-clears-host-cap-${topology}`).toBe('n2');
+        Object.defineProperty(ev11, 'target', { value: canvasA, configurable: true });
+        ev11.composedPath = () =>
+          topology === 'outer-open-inner-closed'
+            ? [canvasA, surfaceA, innerClosed, innerHost, outerOpen, outerHost, doc, win]
+            : [canvasA, surfaceA, innerClosed, innerHost, doc, win];
+        innerClosed.dispatch(ev11, true);
+        Object.defineProperty(ev11, 'eventPhase', { value: 3, configurable: true });
+        surfaceA.dispatch(ev11);
+        camera.panBy(-1, 0);
+
+        // (b) Nested gotpointercapture inside innerClosed: ev2 runs and bubbles before ev1 bubbles.
+        const evGot1 = makeEv('gotpointercapture', p0.x, p0.y, 12, canvasA, [
+          canvasA,
+          surfaceA,
+          innerClosed,
+          innerHost,
+          doc,
+          win,
+        ]);
+        const evGot2 = makeEv('gotpointercapture', p0.x, p0.y, 13, canvasA, [
+          canvasA,
+          surfaceA,
+          innerClosed,
+          innerHost,
+          doc,
+          win,
+        ]);
+        innerClosed.dispatch(evGot1, true);
+        innerClosed.dispatch(evGot2, true);
+        Object.defineProperty(evGot2, 'target', { value: initOuterTarget, configurable: true });
+        evGot2.composedPath = () => initOuterPath;
+        win.dispatch(evGot2, false);
+        Object.defineProperty(evGot1, 'target', { value: initOuterTarget, configurable: true });
+        evGot1.composedPath = () => initOuterPath;
+        win.dispatch(evGot1, false);
+        // Pointer 12 must NOT have poisoned foreignHostCaptures with initOuterTarget.
+        let nestedCapHover: string | null | undefined;
+        const onNestedCap = (e: Event) => {
+          e.preventDefault();
+          controller.setHover('n2', 'pointer');
+          camera.panBy(1, 0);
+          step();
+          nestedCapHover = controller.hoveredId;
+        };
+        doc.addEventListener('pointermove', onNestedCap, { capture: true });
+        const ev12 = makeEv('pointermove', p0.x, p0.y, 12, initOuterTarget, initOuterPath);
+        win.dispatch(ev12, true);
+        doc.dispatch(ev12, true);
+        doc.removeEventListener('pointermove', onNestedCap);
+        expect(nestedCapHover, `nested-gotcap-weakset-${topology}`).toBe('n2');
+
+        // (c) Synthetic defaultView without Node constructor must not throw on gotpointercapture.
+        const savedNode = win.Node;
+        (win as unknown as { Node?: unknown }).Node = undefined;
+        try {
+          expect(() =>
+            win.dispatch(
+              makeEv('gotpointercapture', p0.x, p0.y, 14, lightBtn, [lightBtn, doc, win]),
+              false,
+            ),
+          ).not.toThrow();
+        } finally {
+          win.Node = savedNode;
+        }
+      }
+    } finally {
+      adapter.dispose();
+    }
+  }
+
+  // 8. outerClosed -> innerClosed: elementFromPoint returning an own slotted hudA (assignedSlot === null)
+  //    must still classify as mode-1 'tentative' so prevented swap preserves Frame 1 hover.
+  {
+    const doc = new SlotMockDoc();
+    const win = new SlotMockWin();
+    doc.defaultView = win;
+    const outerHost = new SlotMockEl();
+    outerHost.ownerDocument = doc;
+    const outerClosed = new SlotMockRoot(outerHost, 'closed');
+    const innerHost = new SlotMockEl();
+    innerHost.ownerDocument = doc;
+    innerHost.rootOverride = outerClosed;
+    const innerClosed = new SlotMockRoot(innerHost, 'closed');
+    const surfaceA = new SlotMockEl();
+    surfaceA.ownerDocument = doc;
+    surfaceA.rootOverride = innerClosed;
+    const canvasA = new SlotMockEl();
+    canvasA.ownerDocument = doc;
+    canvasA.parentNode = surfaceA;
+    canvasA.rootOverride = innerClosed;
+    const slotA = new SlotMockEl();
+    slotA.tagName = 'SLOT';
+    slotA.name = 'a';
+    slotA.ownerDocument = doc;
+    slotA.parentNode = surfaceA;
+    slotA.rootOverride = innerClosed;
+    innerClosed.slots = [slotA];
+    const hudA = new SlotMockEl();
+    hudA.slot = 'a';
+    hudA.ownerDocument = doc;
+    hudA.parentNode = innerHost;
+    hudA.rootOverride = outerClosed;
+    slotA.assignedList = [hudA];
+
+    const scene = prepareScene(packScene(graph), world, 'outer-closed-efp-slotted-own', {
+      placement: {
+        baseKey: 'outer-closed-efp-slotted-own',
+        canMove: () => true,
+        canSwap: () => true,
+      },
+    });
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      {
+        interaction: undefined,
+        snapshot: scene.snapshot,
+        validatedTargets: scene.targets,
+        invalidate() {},
+      },
+      () => true,
+      () => true,
+      (id, settle, hidden) => adapter.recordHover(id, settle, hidden),
+    );
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => adapter.placement.active,
+      begin: (id) => adapter.placement.begin(id),
+      cancel: () => adapter.placement.cancel(),
+      publish(_b, draft, accepted) {
+        const staged = scene.prepareMove(draft);
+        staged.commit({ installSceneChunk() {}, setChunk() {}, setOverlay() {} } as never);
+        presentation.prepareMove(staged.geometry)();
+        draft.commit();
+        adapter.commitMove(accepted);
+      },
+    });
+    runtime.install();
+    const adapter = attachRuntimeInput(
+      surfaceA as unknown as HTMLElement,
+      camera,
+      {
+        canvas: canvasA as unknown as HTMLCanvasElement,
+        controller,
+        placement: {
+          scene: () => scene,
+          regions: () => undefined,
+          directDetail: () => 'full',
+          previewsReady: () => true,
+          checkMove: runtime.checkMove,
+          preview: { revision: 0 },
+          checkSwap: runtime.checkSwap,
+          swap: runtime.swap,
+          move: runtime.move,
+          invalidate() {},
+        },
+        size: () => ({ width: 600, height: 600 }),
+        scale: () => ({ x: 1, y: 1 }),
+        zoomAt() {},
+        view: () => camera,
+        presentedView: () => camera,
+        frameId: () => 1,
+        shapeRevision: () => 1,
+        canResolve: () => true,
+        canPick: () => true,
+        previews: {
+          contains: () => false,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_s, x, y, needsHit) {
+          return pickScene(scene, camera, x, y, 'full', needsHit);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    const step = () => {
+      const hit = adapter.prepareHover(camera, 'full', false);
+      if (hit !== undefined) {
+        presentation.prepare(undefined, hit);
+        presentation.commit();
+      }
+      adapter.commitHover();
+    };
+    const b0 = controller.getTarget('n0')!.bounds;
+    const p0 = camera.project((b0.minU + b0.maxU) / 2, (b0.minV + b0.maxV) / 2, 0, { x: 0, y: 0 });
+    const makeEv = (x: number, y: number, target: SlotMockEl, path: EventTarget[]) => {
+      const ev = Object.assign(new Event('pointermove', { cancelable: true, bubbles: true }), {
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: 0,
+        clientX: x,
+        clientY: y,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        composedPath: () => path,
+        getCoalescedEvents: () => [],
+      });
+      Object.defineProperty(ev, 'target', { value: target, configurable: true });
+      return ev;
+    };
+    try {
+      innerClosed.hitTarget = canvasA;
+      const initEv = makeEv(p0.x, p0.y, outerHost, [outerHost, doc, win]);
+      win.dispatch(initEv, true);
+      doc.dispatch(initEv, true);
+      Object.defineProperty(initEv, 'target', { value: canvasA, configurable: true });
+      initEv.composedPath = () => [
+        canvasA,
+        surfaceA,
+        innerClosed,
+        innerHost,
+        outerClosed,
+        outerHost,
+        doc,
+        win,
+      ];
+      outerClosed.dispatch(initEv, true);
+      innerClosed.dispatch(initEv, true);
+      Object.defineProperty(initEv, 'eventPhase', { value: 3, configurable: true });
+      surfaceA.dispatch(initEv);
+      expect(controller.hoveredId).toBe('n0');
+
+      // Now elementFromPoint returns slotted own hudA while window sees outerHost (isHost === true).
+      innerClosed.hitTarget = hudA;
+      let docHover: string | null | undefined;
+      const onDoc = (e: Event) => {
+        e.preventDefault();
+        expect(runtime.editor!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+        step();
+        docHover = controller.hoveredId;
+      };
+      doc.addEventListener('pointermove', onDoc, { capture: true });
+      const ev = makeEv(p0.x, p0.y, outerHost, [outerHost, doc, win]);
+      win.dispatch(ev, true);
+      doc.dispatch(ev, true);
+      doc.removeEventListener('pointermove', onDoc);
+      expect(docHover).toBe('n0');
     } finally {
       adapter.dispose();
     }
   }
 });
 
-it('honors pointerup defaultPrevented across DeferredRelease and direct drag-release in canMove', () => {
-  for (const mode of ['deferred-release', 'direct-drag-release'] as const) {
-    const { host, press, captureRelease, editor, input, events } = exchangeInput();
+it('honors pointerup defaultPrevented across DeferredRelease, direct drag-release, deferred next-frame release, and travel sample', () => {
+  for (const mode of [
+    'deferred-release',
+    'direct-drag-release',
+    'deferred-next-frame-release',
+    'deferred-next-frame-late-prevent',
+    'travel-sample-prevented',
+  ] as const) {
+    const { host, press, captureRelease, editor, input, frame, events, renderer, camera } =
+      exchangeInput();
     let prevented = false;
+    let canMoveCalls = 0;
     let onCanMove: (() => void) | undefined;
     host.canMove = () => {
+      canMoveCalls++;
       onCanMove?.();
       return true;
     };
     const p = press(210, 210)!;
     expect(input.active).toBe(true);
     events.length = 0;
+    canMoveCalls = 0;
 
     if (mode === 'deferred-release') {
       onCanMove = () => {
@@ -23900,16 +24401,40 @@ it('honors pointerup defaultPrevented across DeferredRelease and direct drag-rel
         prevented = true;
       };
       p.move(260, 210, true);
-    } else {
+    } else if (mode === 'direct-drag-release') {
       onCanMove = () => {
         onCanMove = undefined;
         prevented = true;
       };
       p.release(330, 330, true, captureRelease(p, 330, 330), 'remember', false, () => !prevented);
+    } else if (mode === 'deferred-next-frame-release') {
+      // Free-slot release before any preview frame enters s.phase = 'released';
+      // late preventDefault() before the next frame must suppress the marker and cancel without commit.
+      p.release(330, 330, true, captureRelease(p, 330, 330), 'remember', false, () => !prevented);
+      expect(input.active).toBe(true);
+      prevented = true;
+      expect(frame()).toBe(0);
+    } else if (mode === 'deferred-next-frame-late-prevent') {
+      // Late preventDefault() between commit() and flush() -> accept() must still cancel without commit.
+      p.release(330, 330, true, captureRelease(p, 330, 330), 'remember', false, () => !prevented);
+      expect(input.active).toBe(true);
+      input.prepare(renderer, camera, undefined, Infinity, 'full');
+      input.commit();
+      prevented = true;
+      input.flush();
+    } else {
+      const adm = captureRelease(p, 330, 330);
+      host.onSample = () => {
+        prevented = true;
+      };
+      p.release(330, 330, true, adm, 'remember', false, () => !prevented);
+      expect(canMoveCalls).toBe(0);
     }
 
     expect(editor.revision).toBe(0);
     expect(input.active).toBe(false);
-    expect(events.some((e) => e !== null && e !== 'change' && e.reason === null)).toBe(false);
+    if (mode !== 'deferred-next-frame-release' && mode !== 'deferred-next-frame-late-prevent') {
+      expect(events.some((e) => e !== null && e !== 'change' && e.reason === null)).toBe(false);
+    }
   }
 });

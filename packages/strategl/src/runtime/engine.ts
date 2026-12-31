@@ -634,13 +634,15 @@ export function installEngine(
       !disposed &&
       backend?.state === 'ready' &&
       presentation === activePresentation &&
-      sample.frameId === frameId
+      sample.frameId === frameId &&
+      (continuous || deferredContinueFrameId === frameId)
     ) {
       if (frameStatus !== 'idle' || deferredSurfaceFrame) {
         deferredContinueFrameId = null;
         continuous = true;
-      } else if (shown && activePresentation.draining) {
-        deferredContinueFrameId = frameId;
+      } else if (!preparing) {
+        continuous = false;
+        deferredContinueFrameId = shown && activePresentation.draining ? frameId : null;
       }
     }
   }
