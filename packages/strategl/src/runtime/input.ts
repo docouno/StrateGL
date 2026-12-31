@@ -434,16 +434,27 @@ export function attachRuntimeInput(
     return disposed || owner !== generation || intent !== hover.revision || sample !== hoverSample;
   }
 
-  function finishBlockedRefresh(owner: number, intent: number, sample: number): void {
-    if (
+  function trackedOwnsHover(): boolean {
+    return (
       !activeEvent &&
       !pointerKnown &&
-      !isHoverStale(owner, intent, sample) &&
-      options.view() &&
-      !isHoverStale(owner, intent, sample)
-    ) {
-      publishHover(null, sample);
+      sampleEventId === hoverSample &&
+      sampleEventMode === 0 &&
+      hover.revision - generation === sampleEventToken
+    );
+  }
+
+  function finishBlockedRefresh(owner: number, intent: number, sample: number): void {
+    if (isHoverStale(owner, intent, sample)) {
+      return;
     }
+    if (trackedOwnsHover()) {
+      if (options.view() && !isHoverStale(owner, intent, sample) && trackedOwnsHover()) {
+        publishHover(null, sample);
+      }
+      return;
+    }
+    hover.pending = settledHoverSample !== hoverSample;
   }
 
   function refreshHover(): void {
@@ -1305,12 +1316,12 @@ export function attachRuntimeInput(
     },
   });
 
-  function lateBlockedPrepare(owner: number): null | undefined {
-    return !pointerKnown &&
+  function lateBlockedPrepare(owner: number, visibilityChanged: boolean): null | undefined {
+    return trackedOwnsHover() &&
       owner === generation &&
       preparedHoverRevision === hover.revision &&
       preparedHoverSample === hoverSample &&
-      (hover.pending || needsHover(null))
+      (hover.pending || visibilityChanged || needsHover(null))
       ? null
       : undefined;
   }
@@ -1398,7 +1409,7 @@ export function attachRuntimeInput(
       const owner = generation;
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
         if (syncActiveEvent()) {
-          return lateBlockedPrepare(owner);
+          return lateBlockedPrepare(owner, visibilityChanged);
         }
         return owner === generation &&
           preparedHoverRevision === hover.revision &&
@@ -1409,7 +1420,7 @@ export function attachRuntimeInput(
       }
       const { x, y } = local;
       if (syncActiveEvent()) {
-        return lateBlockedPrepare(owner);
+        return lateBlockedPrepare(owner, visibilityChanged);
       }
       if (
         owner !== generation ||
@@ -1423,7 +1434,7 @@ export function attachRuntimeInput(
       const needsHit = visibilityChanged ? undefined : needsHover;
       const hit = resolve('candidate', x, y, needsHit, detail);
       if (syncActiveEvent()) {
-        return lateBlockedPrepare(owner);
+        return lateBlockedPrepare(owner, visibilityChanged);
       }
       return owner === generation &&
         preparedHoverRevision === hover.revision &&
