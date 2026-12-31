@@ -3527,6 +3527,115 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
     }
   }
 
+  // 5d. Controlled explicit-LOD suppressed hover (displayedHover === null): a silent coordinate
+  //     update while !pointerKnown does not strand displayedHover === null when a live pointermove
+  //     later lands on the visible hovered node.
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, requestFrame, draw, tick, setHitTarget } = makeHarness();
+    const restoreProposals: Array<string | null> = [];
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      lod: { maxInstances: 500 },
+      interaction: {
+        hover: 'n1',
+        onHoverChange(event) {
+          restoreProposals.push(event.next?.id ?? null);
+        },
+      },
+    });
+    const hasHoverChunk = () =>
+      (draw.mock.calls.at(-1)?.[0]?.chunks ?? []).some((id) => id.startsWith('highlight:'));
+    try {
+      tick();
+      expect(hasHoverChunk()).toBe(true);
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const b1 = engine.interaction.getTarget('n1')!.bounds;
+      const p1 = {
+        x: cam.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam.centerV) * cam.zoom,
+      };
+      const makePtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 9,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        return ev;
+      };
+      // Pan n1 off-screen so controlled hover becomes suppressed (displayedHover === null).
+      engine.panBy(4000, 0);
+      tick();
+      expect(hasHoverChunk()).toBe(false);
+      // Sync while suppressed clears proposed -> undefined with !pointerKnown and hoverPending === false.
+      engine.interaction.sync({ hover: 'n1' });
+      // Pan n1 back on-screen; displayedHover remains null.
+      engine.panBy(-4000, 0);
+      tick();
+      expect(hasHoverChunk()).toBe(false);
+      restoreProposals.length = 0;
+      // Silent coordinate update on n1 while !pointerKnown via pointerdown focus listener calling sync({ hover: 'n1' }).
+      let syncedOnFocus = false;
+      const origFocus = surfaceEl.focus.bind(surfaceEl);
+      surfaceEl.focus = () => {
+        origFocus();
+        if (!syncedOnFocus) {
+          syncedOnFocus = true;
+          engine.interaction.sync({ hover: 'n1' });
+        }
+      };
+      const downSilent = makePtr('pointerdown', p1.x, p1.y, 1);
+      a11yDoc.defaultView.dispatchEvent(downSilent);
+      surfaceEl.dispatchEvent(downSilent);
+      expect(syncedOnFocus).toBe(true);
+      expect(hasHoverChunk()).toBe(false);
+      // Releasing on visible n1 probes needsHover('n1') and must restore displayedHover without spurious onHoverChange.
+      const framesBefore = requestFrame.mock.calls.length;
+      const upLive = makePtr('pointerup', p1.x, p1.y, 0);
+      a11yDoc.defaultView.dispatchEvent(upLive);
+      surfaceEl.dispatchEvent(upLive);
+      expect(requestFrame.mock.calls.length).toBeGreaterThan(framesBefore);
+      tick();
+      expect(hasHoverChunk()).toBe(true);
+      expect(restoreProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBe('n1');
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
   // 6. Deferred onFrame preserves frameTimeMs continuity for dirtyInvalidate-only adaptive focus
   //    refocus and controlled selection callbacks, reports idle === false throughout drain while
   //    deferred continuity is active, and resets continuity once truly idle.

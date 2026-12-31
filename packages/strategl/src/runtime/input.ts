@@ -140,8 +140,8 @@ export function attachRuntimeInput(
   let preparedHoverRevision = -1;
   let preparedHoverSample = -1;
   let preparedHoverMotion = -1;
-  // 0: none, 1: exitSettled, 2: revokedExit, 3: liveExit, 4: hit, 5: restore, 6: sameHit
-  let preparedHoverKind: 0 | 1 | 2 | 3 | 4 | 5 | 6 = 0;
+  // 0: none, 1: exitSettled, 2: revokedExit, 3: liveExit, 4: hit, 5: sameHit
+  let preparedHoverKind: 0 | 1 | 2 | 3 | 4 | 5 = 0;
   let preparedHoverRevoked = false;
   let publishingSample = -1;
   let proposalSample = -1;
@@ -165,12 +165,21 @@ export function attachRuntimeInput(
     preparedHoverRevoked = false;
   }
 
+  function isPreparedCurrent(): boolean {
+    return (
+      preparedHoverRevision === hover.revision &&
+      preparedHoverSample === hoverSample &&
+      preparedHoverMotion === motionSeq
+    );
+  }
+
   function isActiveEventBlocking(): boolean {
     return Boolean(
       !disposed && activeEvent && activeEventSample === hoverSample && activeEvent.defaultPrevented,
     );
   }
 
+  // 0: live, 1: activeBlocking, 2: revokedPending, 3: revokedSettled, 4: tentativeBlocked
   function peekHoverBlock(): 0 | 1 | 2 | 3 | 4 {
     if (isActiveEventBlocking()) {
       return 1;
@@ -178,17 +187,24 @@ export function attachRuntimeInput(
     if (!pointerKnown) {
       return hover.pending ? 2 : 3;
     }
-    if (tentativeBlocked && sampleEventId === hoverSample) {
-      return 4;
-    }
-    if (
-      sampleEventId === hoverSample &&
-      sampleEventMode === 0 &&
-      sampleEventRef?.deref()?.defaultPrevented
-    ) {
-      const owned = hover.revision - generation === sampleEventToken;
-      const pending = owned ? needsHover(null) : settledHoverSample !== hoverSample;
-      return pending ? 2 : 3;
+    if (sampleEventId === hoverSample) {
+      const tracked = sampleEventRef?.deref();
+      if (tentativeBlocked) {
+        return tracked && navigation.isForeignEvent(tracked) ? 0 : 4;
+      }
+      if (tracked?.defaultPrevented) {
+        if (sampleEventMode === 0) {
+          const owned = hover.revision - generation === sampleEventToken;
+          const pending = owned ? needsHover(null) : settledHoverSample !== hoverSample;
+          return pending ? 2 : 3;
+        }
+        if (
+          !navigation.isForeignEvent(tracked) &&
+          (sampleEventMode === 1 || hover.revision - generation !== sampleEventToken)
+        ) {
+          return 4;
+        }
+      }
     }
     return 0;
   }
@@ -206,12 +222,7 @@ export function attachRuntimeInput(
       }
       return true;
     }
-    if (
-      preparedHoverRevision === hover.revision &&
-      preparedHoverSample === hoverSample &&
-      preparedHoverMotion === motionSeq &&
-      preparedHoverKind >= 4
-    ) {
+    if (preparedHoverRevision === hover.revision && preparedHoverKind >= 4) {
       preparedHoverRevoked = true;
     }
     settledHoverSample = hoverSample;
@@ -523,7 +534,11 @@ export function attachRuntimeInput(
   }
 
   function needsHover(id: string | null): boolean {
-    return proposed !== id || (!controller.hoverControlled && controller.hoveredId !== id);
+    return (
+      proposed !== id ||
+      (!controller.hoverControlled && controller.hoveredId !== id) ||
+      (id !== null && id === controller.hoveredId && native.displayedHover() !== id)
+    );
   }
 
   function clearProposal(): void {
@@ -562,6 +577,9 @@ export function attachRuntimeInput(
   function publishHover(hit: PickResult | null, sample: number): void {
     const id = targetId(hit);
     if (!needsHover(id)) {
+      if (id === null && preparedHoverRevision === hover.revision && preparedHoverKind >= 4) {
+        preparedHoverRevoked = true;
+      }
       settledHoverSample = sample;
       syncProposal(sample);
       hover.pending = settledHoverSample !== hoverSample;
@@ -1649,9 +1667,7 @@ export function attachRuntimeInput(
     }
     if (
       owner === generation &&
-      preparedHoverRevision === hover.revision &&
-      preparedHoverSample === hoverSample &&
-      preparedHoverMotion === motionSeq &&
+      isPreparedCurrent() &&
       hover.pending &&
       (visibilityChanged || needsHover(null))
     ) {
@@ -1687,41 +1703,23 @@ export function attachRuntimeInput(
         return true;
       }
       const staged = preparedHoverKind >= 2;
-      if (preparedHoverRevision !== hover.revision) {
-        return !staged;
-      }
       const block = peekHoverBlock();
       if (block === 0) {
-        return true;
+        return !staged || preparedHoverRevision === hover.revision;
       }
-      if (block === 1 || preparedHoverSample !== hoverSample || preparedHoverMotion !== motionSeq) {
-        return !staged && !preparedHoverRevoked && (preparedHoverKind === 1 || !hover.pending);
+      if (staged) {
+        return preparedHoverKind === 2 && block === 2 && isPreparedCurrent();
       }
-      if (block === 4) {
-        return preparedHoverKind <= 2;
+      if (block === 1) {
+        return preparedHoverKind === 1 || !hover.pending;
       }
-      if (preparedHoverKind === 1 || preparedHoverKind === 2) {
-        return true;
+      if (preparedHoverRevision !== hover.revision) {
+        return block !== 2;
       }
-      if (preparedHoverKind === 3) {
-        return block === 2;
+      if (preparedHoverSample !== hoverSample || preparedHoverMotion !== motionSeq) {
+        return block !== 2 && !hover.pending;
       }
-      if (block === 2) {
-        return false;
-      }
-      if (preparedHoverKind === 4 || preparedHoverKind === 5 || preparedHoverRevoked) {
-        return false;
-      }
-      if (
-        pointerKnown &&
-        sampleEventId === hoverSample &&
-        sampleEventMode === 0 &&
-        hover.revision - generation === sampleEventToken &&
-        sampleEventRef?.deref()?.defaultPrevented
-      ) {
-        return preparedHoverKind === 0;
-      }
-      return true;
+      return preparedHoverKind === 1 || block !== 2;
     },
     recordHover(id, settle, hidden) {
       // Frames, native events and callbacks share the last proposal.
@@ -1736,11 +1734,7 @@ export function attachRuntimeInput(
       } else if (id === undefined) {
         clearProposal();
       } else if (settle === 'frame-propose') {
-        const stalePrepared =
-          preparedHoverKind >= 2 &&
-          (preparedHoverRevision !== hover.revision ||
-            preparedHoverSample !== hoverSample ||
-            preparedHoverMotion !== motionSeq);
+        const stalePrepared = preparedHoverKind >= 2 && !isPreparedCurrent();
         proposalSample = preparedHoverSample !== -1 ? preparedHoverSample : hoverSample;
         proposalTarget = id;
         proposalPreserved = false;
@@ -1748,15 +1742,14 @@ export function attachRuntimeInput(
           settledHoverSample = -1;
         }
       } else if (settle === 'frame') {
-        const stalePrepared =
-          preparedHoverKind >= 2 &&
-          (preparedHoverRevision !== hover.revision ||
-            preparedHoverSample !== hoverSample ||
-            preparedHoverMotion !== motionSeq);
+        const stalePrepared = preparedHoverKind >= 2 && !isPreparedCurrent();
         if (!preserveProposal(id)) {
           clearProposal();
         }
-        if (stalePrepared && (pointerKnown || id !== null)) {
+        if (
+          stalePrepared &&
+          (pointerKnown || (id !== null && (preparedHoverKind === 4 || preparedHoverRevoked)))
+        ) {
           settledHoverSample = -1;
         }
       } else if (settle === 'propose') {
@@ -1831,9 +1824,7 @@ export function attachRuntimeInput(
         }
         if (
           owner === generation &&
-          preparedHoverRevision === hover.revision &&
-          preparedHoverSample === hoverSample &&
-          preparedHoverMotion === motionSeq &&
+          isPreparedCurrent() &&
           (visibilityChanged || needsHover(null))
         ) {
           preparedHoverKind = 3;
@@ -1849,12 +1840,7 @@ export function attachRuntimeInput(
       if (!pointerKnown) {
         return lateRevokedPrepare(owner, visibilityChanged);
       }
-      if (
-        owner !== generation ||
-        preparedHoverRevision !== hover.revision ||
-        preparedHoverSample !== hoverSample ||
-        preparedHoverMotion !== motionSeq
-      ) {
+      if (owner !== generation || !isPreparedCurrent()) {
         return undefined;
       }
       // Recheck the pointer when the controlled target becomes hidden or returns,
@@ -1867,21 +1853,13 @@ export function attachRuntimeInput(
       if (!pointerKnown) {
         return lateRevokedPrepare(owner, visibilityChanged);
       }
-      if (
-        owner === generation &&
-        preparedHoverRevision === hover.revision &&
-        preparedHoverSample === hoverSample &&
-        preparedHoverMotion === motionSeq &&
-        hit
-      ) {
+      if (owner === generation && isPreparedCurrent() && hit) {
         if (hit.kind === 'background') {
           preparedHoverKind = 3;
         } else if (hit.id !== controller.hoveredId) {
           preparedHoverKind = 4;
-        } else if (native.displayedHover() !== hit.id) {
-          preparedHoverKind = 5;
         } else {
-          preparedHoverKind = 6;
+          preparedHoverKind = 5;
         }
         return hit;
       }
@@ -1893,9 +1871,7 @@ export function attachRuntimeInput(
         const sample = preparedHoverSample;
         const motion = preparedHoverMotion;
         const kind = preparedHoverKind;
-        const sameFrame =
-          revision === hover.revision && sample === hoverSample && motion === motionSeq;
-        if (!disposed && sameFrame) {
+        if (!disposed) {
           syncActiveEvent();
         }
         const revoked = preparedHoverRevoked;
@@ -1903,17 +1879,12 @@ export function attachRuntimeInput(
         if (disposed) {
           return;
         }
+        if (isActiveEventBlocking() || (tentativeBlocked && sampleEventId === hoverSample)) {
+          return;
+        }
         const exit = kind >= 1 && kind <= 3;
         const hitStaged = kind === 4;
-        if (
-          sameFrame &&
-          revision === hover.revision &&
-          sample === hoverSample &&
-          motion === motionSeq
-        ) {
-          if (isActiveEventBlocking() || (tentativeBlocked && sampleEventId === hoverSample)) {
-            return;
-          }
+        if (revision === hover.revision && sample === hoverSample && motion === motionSeq) {
           if (!exit && !pointerKnown && (hover.pending || hitStaged || revoked)) {
             if (armBlockedExit()) {
               wakeBlockedHover();
@@ -1935,7 +1906,7 @@ export function attachRuntimeInput(
             wakeBlockedHover();
           }
         } else if (
-          settledHoverSample !== hoverSample &&
+          (settledHoverSample !== hoverSample || (pointerKnown && proposed === undefined)) &&
           (pointerKnown || (sample !== hoverSample && hover.pending))
         ) {
           hover.pending = true;

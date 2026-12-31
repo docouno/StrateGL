@@ -30617,7 +30617,7 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       hStage.step(false);
       expect(hStage.controller.hoveredId).toBeNull();
 
-      // Background exit stays intact pre-draw under mid-frame revocation.
+      // Owning pre-draw revocation of a staged live background exit aborts pre-draw; if already committed, commitHover() still settles cleanly.
       hStage.dispatchSurface('pointermove', hStage.p1.x, hStage.p1.y, 0, 188);
       hStage.setCanPickHook(() => false);
       hStage.dispatchSurface('pointermove', 50, 50, 0, 188);
@@ -30636,7 +30636,7 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       expect(bgStageHit?.kind).toBe('background');
       mBgIntact.preventDefault();
       hStage.win.dispatchPhase(mBgIntact, false);
-      expect(hStage.adapter.hoverPreparedIntact).toBe(true);
+      expect(hStage.adapter.hoverPreparedIntact).toBe(false);
       hStage.presentation.prepare(undefined, bgStageHit);
       hStage.presentation.commit();
       stageWakes = 0;
@@ -30686,7 +30686,7 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       hStage.adapter.dispose();
     }
 
-    // Controlled visibility recheck confirming the already-hovered target stays intact under non-owning revocation.
+    // Controlled visibility recheck confirming the already-hovered target aborts pre-draw under non-owning revocation; if already committed, commitHover() stays quiet.
     const hCtrlIntact = makeHarness(false, false, () => {});
     let ctrlIntactWakes = 0;
     hCtrlIntact.setInvalidateHook(() => {
@@ -30712,7 +30712,7 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       expect(recheckHit && recheckHit.kind !== 'background' ? recheckHit.id : null).toBe('n1');
       mRecheck.preventDefault();
       hCtrlIntact.win.dispatchPhase(mRecheck, false);
-      expect(hCtrlIntact.adapter.hoverPreparedIntact).toBe(true);
+      expect(hCtrlIntact.adapter.hoverPreparedIntact).toBe(false);
       hCtrlIntact.presentation.prepare(undefined, recheckHit);
       hCtrlIntact.presentation.commit();
       ctrlIntactWakes = 0;
@@ -30888,6 +30888,20 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
         expect(hArmCapPrev.runtime.editor!.begin('n0')).toEqual({ ok: true });
         hArmCapPrev.dispatchSurface('pointermove', hArmCapPrev.p1.x, hArmCapPrev.p1.y, 0, 194);
         hArmCapPrev.step();
+        // Revoke pointerKnown while keeping the active swap intact, then set an explicit settled host hover.
+        const mArmRev = hArmCapPrev.makeEv(
+          'pointermove',
+          hArmCapPrev.p1.x + 1,
+          hArmCapPrev.p1.y,
+          hArmCapPrev.surface,
+          [hArmCapPrev.surface, hArmCapPrev.doc, hArmCapPrev.win],
+          0,
+          194,
+        );
+        mArmRev.preventDefault();
+        hArmCapPrev.win.dispatchPhase(mArmRev, true);
+        hArmCapPrev.controller.setHover('n1', 'keyboard');
+        expect(hArmCapPrev.adapter.hoverPending).toBe(false);
         const mCapPrev = hArmCapPrev.makeEv(
           'pointermove',
           hArmCapPrev.p0.x,
@@ -30907,21 +30921,33 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
         hArmCapPrev.win.dispatchPhase(mCapPrev, true);
         hArmCapPrev.setRectHook(undefined);
         expect(preventedInRect).toBe(true);
+        expect(hArmCapPrev.adapter.hoverPending).toBe(false);
         hArmCapPrev.step(false);
-        expect(hArmCapPrev.controller.hoveredId).toBeNull();
+        expect(hArmCapPrev.controller.hoveredId).toBe('n1');
       } finally {
         hArmCapPrev.adapter.dispose();
       }
 
-      // captureMove !event.defaultPrevented guard for active-contact drag moves (pre-prevented move does not advance hoverSample).
+      // captureMove !event.defaultPrevented guard for active-contact drag moves (pre-prevented move does not re-enable pointerKnown).
       const hDragCapPrev = makeHarness(false, true);
       try {
         hDragCapPrev.dispatchSurface('pointerdown', hDragCapPrev.p0.x, hDragCapPrev.p0.y, 1, 194);
         hDragCapPrev.dispatchSurface('pointermove', hDragCapPrev.p1.x, hDragCapPrev.p1.y, 1, 194);
         hDragCapPrev.step();
-        hDragCapPrev.controller.setHover(null);
-        const staged = hDragCapPrev.adapter.prepareHover(hDragCapPrev.camera, 'full', false);
-        expect(staged && staged.kind !== 'background' ? staged.id : null).toBe('n1');
+        // Revoke pointerKnown while keeping the active drag contact intact, then set an explicit settled host hover.
+        const mDragRev = hDragCapPrev.makeEv(
+          'pointermove',
+          hDragCapPrev.p1.x + 1,
+          hDragCapPrev.p1.y,
+          hDragCapPrev.surface,
+          [hDragCapPrev.surface, hDragCapPrev.doc, hDragCapPrev.win],
+          1,
+          194,
+        );
+        mDragRev.preventDefault();
+        hDragCapPrev.win.dispatchPhase(mDragRev, true);
+        hDragCapPrev.controller.setHover('n1', 'keyboard');
+        expect(hDragCapPrev.adapter.hoverPending).toBe(false);
         const mDragPrev = hDragCapPrev.makeEv(
           'pointermove',
           hDragCapPrev.p0.x,
@@ -30933,10 +30959,9 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
         );
         mDragPrev.preventDefault();
         hDragCapPrev.win.dispatchPhase(mDragPrev, true);
-        expect(hDragCapPrev.adapter.hoverPreparedIntact).toBe(false);
-        hDragCapPrev.adapter.discardHover();
+        expect(hDragCapPrev.adapter.hoverPending).toBe(false);
         hDragCapPrev.step(false);
-        expect(hDragCapPrev.controller.hoveredId).toBeNull();
+        expect(hDragCapPrev.controller.hoveredId).toBe('n1');
       } finally {
         hDragCapPrev.adapter.dispose();
       }
@@ -31171,6 +31196,331 @@ it('clears bubble markers before untrackTentative, cancels tap on move throw, se
       expect(hMotAdv.controller.hoveredId).toBeNull();
     } finally {
       hMotAdv.adapter.dispose();
+    }
+
+    // 36a. Closed-shadow peekHoverBlock() matches syncActiveEvent() for unbubbled mode-1/mode-2 defaultPrevented and foreign mounted surface events.
+    const hShPeek = makeHarness(true, false);
+    const hOther = makeHarness(false, false);
+    try {
+      // Mode 1 (tentative) owning & non-owning unbubbled defaultPrevented abort pre-draw.
+      for (const nonOwning of [false, true]) {
+        hShPeek.setCanPickHook(() => false);
+        hShPeek.dispatchSurface(
+          'pointermove',
+          hShPeek.p1.x,
+          hShPeek.p1.y,
+          0,
+          nonOwning ? 203 : 202,
+        );
+        hShPeek.setCanPickHook(undefined);
+        const evTent = hShPeek.makeEv(
+          'pointermove',
+          hShPeek.p1.x,
+          hShPeek.p1.y,
+          hShPeek.hostEl,
+          [hShPeek.hostEl, hShPeek.doc, hShPeek.win],
+          0,
+          nonOwning ? 203 : 202,
+        );
+        hShPeek.win.dispatchPhase(evTent, true);
+        if (nonOwning) {
+          hShPeek.controller.setHover(null);
+        }
+        const hitTent = hShPeek.adapter.prepareHover(hShPeek.camera, 'full', false);
+        expect(hitTent && hitTent.kind !== 'background' ? hitTent.id : null).toBe('n1');
+        expect(hShPeek.adapter.hoverPreparedIntact).toBe(true);
+        evTent.preventDefault();
+        expect(hShPeek.adapter.hoverPreparedIntact).toBe(false);
+        hShPeek.adapter.discardHover();
+      }
+
+      // Mode 2 (defer via sibling hit): owning stays intact, non-owning aborts pre-draw.
+      const shSib = new hShPeek.MockEl();
+      shSib.ownerDocument = hShPeek.doc;
+      shSib.parentNode = hShPeek.shadow;
+      shSib.root = hShPeek.shadow;
+      for (const nonOwning of [false, true]) {
+        hShPeek.shadow!.hit = hShPeek.surface;
+        hShPeek.setCanPickHook(() => false);
+        hShPeek.dispatchSurface(
+          'pointermove',
+          hShPeek.p1.x,
+          hShPeek.p1.y,
+          0,
+          nonOwning ? 205 : 204,
+        );
+        hShPeek.setCanPickHook(undefined);
+        const evDef = hShPeek.makeEv(
+          'pointermove',
+          hShPeek.p1.x,
+          hShPeek.p1.y,
+          hShPeek.hostEl,
+          [hShPeek.hostEl, hShPeek.doc, hShPeek.win],
+          0,
+          nonOwning ? 205 : 204,
+        );
+        hShPeek.shadow!.hit = shSib;
+        hShPeek.win.dispatchPhase(evDef, true);
+        hShPeek.shadow!.hit = hShPeek.surface;
+        if (nonOwning) {
+          hShPeek.controller.setHover(null);
+        }
+        const hitDef = hShPeek.adapter.prepareHover(hShPeek.camera, 'full', false);
+        expect(hitDef && hitDef.kind !== 'background' ? hitDef.id : null).toBe('n1');
+        expect(hShPeek.adapter.hoverPreparedIntact).toBe(true);
+        evDef.preventDefault();
+        expect(hShPeek.adapter.hoverPreparedIntact).toBe(!nonOwning);
+        hShPeek.adapter.discardHover();
+      }
+
+      // Foreign mounted surface event stays intact both before and after tentativeBlocked latches.
+      hShPeek.shadow!.hit = hShPeek.surface;
+      for (const latched of [false, true]) {
+        hOther.adapter.reset(true);
+        const pid = latched ? 207 : 206;
+        hShPeek.setCanPickHook(() => false);
+        hShPeek.dispatchSurface('pointermove', hShPeek.p1.x, hShPeek.p1.y, 0, pid);
+        hShPeek.setCanPickHook(undefined);
+        const evFor = hShPeek.makeEv(
+          'pointermove',
+          hShPeek.p1.x,
+          hShPeek.p1.y,
+          hShPeek.hostEl,
+          [hShPeek.hostEl, hShPeek.doc, hShPeek.win],
+          0,
+          pid,
+        );
+        hShPeek.win.dispatchPhase(evFor, true);
+        const hitFor = hShPeek.adapter.prepareHover(hShPeek.camera, 'full', false);
+        expect(hitFor && hitFor.kind !== 'background' ? hitFor.id : null).toBe('n1');
+        expect(hShPeek.adapter.hoverPreparedIntact).toBe(true);
+        const claimForeign = () => {
+          hOther.dispatchSurface('pointerdown', 10, 10, 1, pid);
+          hOther.win.dispatchPhase(evFor, true);
+        };
+        if (latched) {
+          evFor.preventDefault();
+          expect(hShPeek.adapter.hoverPreparedIntact).toBe(false);
+          hShPeek.adapter.flush(true);
+          expect(hShPeek.adapter.hoverPreparedIntact).toBe(false);
+          claimForeign();
+          expect(hShPeek.adapter.hoverPreparedIntact).toBe(true);
+        } else {
+          claimForeign();
+          evFor.preventDefault();
+          expect(hShPeek.adapter.hoverPreparedIntact).toBe(true);
+        }
+        hShPeek.adapter.discardHover();
+      }
+    } finally {
+      hOther.adapter.dispose();
+      hShPeek.adapter.dispose();
+    }
+
+    // 36b. Owning liveExit pre-draw revocation aborts submission and retry prepareHover() stages revoked null (not background hit).
+    const hLiveBgOwn = makeHarness(false, false);
+    try {
+      hLiveBgOwn.dispatchSurface('pointermove', hLiveBgOwn.p1.x, hLiveBgOwn.p1.y, 0, 208);
+      expect(hLiveBgOwn.controller.hoveredId).toBe('n1');
+      hLiveBgOwn.setCanPickHook(() => false);
+      hLiveBgOwn.dispatchSurface('pointermove', 50, 50, 0, 208);
+      hLiveBgOwn.setCanPickHook(undefined);
+      const mBgOwn = hLiveBgOwn.makeEv(
+        'pointermove',
+        50,
+        50,
+        hLiveBgOwn.surface,
+        [hLiveBgOwn.surface, hLiveBgOwn.doc, hLiveBgOwn.win],
+        0,
+        208,
+      );
+      hLiveBgOwn.win.dispatchPhase(mBgOwn, true);
+      const bgOwnHit = hLiveBgOwn.adapter.prepareHover(hLiveBgOwn.camera, 'full', false);
+      expect(bgOwnHit?.kind).toBe('background');
+      expect(hLiveBgOwn.adapter.hoverPreparedIntact).toBe(true);
+      mBgOwn.preventDefault();
+      expect(hLiveBgOwn.adapter.hoverPreparedIntact).toBe(false);
+      hLiveBgOwn.adapter.discardHover();
+      const retryHit = hLiveBgOwn.adapter.prepareHover(hLiveBgOwn.camera, 'full', false);
+      expect(retryHit).toBeNull();
+      expect(hLiveBgOwn.adapter.hoverPreparedIntact).toBe(true);
+      hLiveBgOwn.presentation.prepare(undefined, retryHit);
+      hLiveBgOwn.presentation.commit();
+      hLiveBgOwn.adapter.commitHover();
+      expect(hLiveBgOwn.controller.hoveredId).toBeNull();
+    } finally {
+      hLiveBgOwn.adapter.dispose();
+    }
+
+    // 36c. Controlled sameHit with declined proposed === null aborts pre-draw under non-owning revocation, keeping proposed === null so a later pointerleave stays silent.
+    const sameDeclCalls: (string | null)[] = [];
+    const hSameDecl = makeHarness(false, false, (id) => {
+      sameDeclCalls.push(id);
+    });
+    try {
+      hSameDecl.dispatchSurface('pointermove', hSameDecl.p1.x, hSameDecl.p1.y, 0, 209);
+      hSameDecl.presentation.flush();
+      hSameDecl.controller.sync({ hover: 'n1' });
+      // Propose exit to background and decline it so proposed === null, hoverPending === false, hoveredId === 'n1'.
+      hSameDecl.dispatchSurface('pointermove', 50, 50, 0, 209);
+      hSameDecl.presentation.flush();
+      expect(hSameDecl.adapter.hoverPending).toBe(false);
+      const mSameNonOwn = hSameDecl.makeEv(
+        'pointermove',
+        50,
+        50,
+        hSameDecl.surface,
+        [hSameDecl.surface, hSameDecl.doc, hSameDecl.win],
+        0,
+        209,
+      );
+      hSameDecl.win.dispatchPhase(mSameNonOwn, true);
+      // No-op sync while settled bumps hover.revision (making mSameNonOwn non-owning) while preserving proposed === null.
+      hSameDecl.controller.sync({ hover: 'n1' });
+      // Pan n1 under the settled pointer at (50, 50) so prepareHover() stages kind = 5 (sameHit).
+      hSameDecl.camera.panBy(50 - hSameDecl.p1.x, 50 - hSameDecl.p1.y);
+      const sameDeclHit = hSameDecl.adapter.prepareHover(hSameDecl.camera, 'full', false);
+      expect(sameDeclHit && sameDeclHit.kind !== 'background' ? sameDeclHit.id : null).toBe('n1');
+      expect(hSameDecl.adapter.hoverPreparedIntact).toBe(true);
+      mSameNonOwn.preventDefault();
+      hSameDecl.win.dispatchPhase(mSameNonOwn, false);
+      expect(hSameDecl.adapter.hoverPreparedIntact).toBe(false);
+      hSameDecl.adapter.discardHover();
+      expect(hSameDecl.adapter.prepareHover(hSameDecl.camera, 'full', false)).toBeUndefined();
+      hSameDecl.adapter.commitHover();
+      sameDeclCalls.length = 0;
+      hSameDecl.dispatchSurface('pointerleave', 50, 50, 0, 209);
+      hSameDecl.presentation.flush();
+      expect(sameDeclCalls).toEqual([]);
+      expect(hSameDecl.controller.hoveredId).toBe('n1');
+    } finally {
+      hSameDecl.adapter.dispose();
+    }
+
+    // 36d. Unbubbled defaultPrevented with kind === 0 trips hoverPreparedIntact across revision mismatch and wakes in commitHover(); Branch 3 also wakes when pointerKnown && proposed === undefined.
+    const hKind0 = makeHarness(false, false, () => {});
+    let kind0Wakes = 0;
+    hKind0.setInvalidateHook(() => {
+      kind0Wakes++;
+    });
+    try {
+      hKind0.dispatchSurface('pointermove', hKind0.p1.x, hKind0.p1.y, 0, 210);
+      hKind0.presentation.flush();
+      hKind0.controller.sync({ hover: 'n1' });
+      hKind0.setCanPickHook(() => false);
+      hKind0.dispatchSurface('pointermove', hKind0.p1.x + 1, hKind0.p1.y, 0, 210);
+      hKind0.setCanPickHook(undefined);
+      const mKind0 = hKind0.makeEv(
+        'pointermove',
+        hKind0.p1.x + 1,
+        hKind0.p1.y,
+        hKind0.surface,
+        [hKind0.surface, hKind0.doc, hKind0.win],
+        0,
+        210,
+      );
+      hKind0.win.dispatchPhase(mKind0, true);
+      // prepareHover hits n1 with needsHover('n1') === false -> returns undefined (preparedHoverKind = 0).
+      expect(hKind0.adapter.prepareHover(hKind0.camera, 'full', false)).toBeUndefined();
+      expect(hKind0.adapter.hoverPreparedIntact).toBe(true);
+      // Bump hover.revision with no-op sync while unsettled, then prevent mKind0 without bubbling.
+      hKind0.controller.sync({ hover: 'n1' });
+      mKind0.preventDefault();
+      expect(hKind0.adapter.hoverPreparedIntact).toBe(false);
+      // Even if commitHover() runs without aborting, unconditional syncActiveEvent() revokes pointer and wakes idle.
+      kind0Wakes = 0;
+      hKind0.adapter.commitHover();
+      expect(kind0Wakes).toBe(1);
+      hKind0.step(false);
+
+      // Branch 3 wakeup when prepareHover() aborts on revision bump and sync settled sample with proposed === undefined.
+      hKind0.dispatchSurface('pointermove', hKind0.p1.x, hKind0.p1.y, 0, 211);
+      hKind0.presentation.flush();
+      hKind0.controller.sync({ hover: 'n1' });
+      hKind0.adapter.recordHover('n1', 'ack', true);
+      let hidInResolve = false;
+      hKind0.setResolveHook((source) => {
+        if (source === 'candidate' && !hidInResolve) {
+          hidInResolve = true;
+          hKind0.controller.sync({ hover: 'n1' });
+          hKind0.adapter.recordHover('n1', 'sync', true);
+        }
+      });
+      expect(hKind0.adapter.prepareHover(hKind0.camera, 'full', false)).toBeUndefined();
+      hKind0.setResolveHook(undefined);
+      expect(hidInResolve).toBe(true);
+      expect(hKind0.adapter.hoverPending).toBe(true);
+      kind0Wakes = 0;
+      hKind0.adapter.commitHover();
+      expect(kind0Wakes).toBe(1);
+    } finally {
+      hKind0.adapter.dispose();
+    }
+
+    // 36e. Non-owning stale sameHit in recordHover('frame') does not forge an exit clearing host hover, while owning armBlockedExit() after a sample advance marks preparedHoverRevoked.
+    const hStaleSame = makeHarness(false, false, () => {});
+    try {
+      hStaleSame.dispatchSurface('pointermove', hStaleSame.p1.x, hStaleSame.p1.y, 0, 212);
+      hStaleSame.presentation.flush();
+      hStaleSame.controller.sync({ hover: 'n1' });
+      hStaleSame.adapter.recordHover('n1', 'ack', true);
+      const hitSame = hStaleSame.adapter.prepareHover(hStaleSame.camera, 'full', true);
+      expect(hitSame && hitSame.kind !== 'background' ? hitSame.id : null).toBe('n1');
+      // Non-owning revocation + sample advance (pointerKnown -> false, settledHoverSample === hoverSample).
+      const mNonOwnAdv = hStaleSame.makeEv(
+        'pointermove',
+        hStaleSame.p1.x + 1,
+        hStaleSame.p1.y,
+        hStaleSame.surface,
+        [hStaleSame.surface, hStaleSame.doc, hStaleSame.win],
+        0,
+        212,
+      );
+      hStaleSame.win.dispatchPhase(mNonOwnAdv, true);
+      hStaleSame.controller.sync({ hover: 'n1' });
+      mNonOwnAdv.preventDefault();
+      hStaleSame.win.dispatchPhase(mNonOwnAdv, false);
+      hStaleSame.adapter.recordHover('n1', 'frame', false);
+      expect(hStaleSame.adapter.hoverPending).toBe(false);
+      hStaleSame.adapter.discardHover();
+      hStaleSame.step(false);
+      expect(hStaleSame.controller.hoveredId).toBe('n1');
+
+      // Owning revocation after a same-revision sample advance (captureMove) sets preparedHoverRevoked on staged kind >= 4.
+      const hOwnAdv = makeHarness(false, true, () => {});
+      try {
+        hOwnAdv.dispatchSurface('pointermove', hOwnAdv.p1.x, hOwnAdv.p1.y, 0, 213);
+        hOwnAdv.presentation.flush();
+        hOwnAdv.controller.sync({ hover: 'n1' });
+        hOwnAdv.dispatchSurface('pointerdown', hOwnAdv.p0.x, hOwnAdv.p0.y, 1, 213);
+        hOwnAdv.dispatchSurface('pointermove', hOwnAdv.p1.x, hOwnAdv.p1.y, 1, 213);
+        hOwnAdv.step();
+        // Record declined exit (proposed = null) while keeping active swap (tracksMove = true) on p1.
+        hOwnAdv.adapter.recordHover(null, 'ack', false);
+        const hitOwnAdv = hOwnAdv.adapter.prepareHover(hOwnAdv.camera, 'full', false);
+        expect(hitOwnAdv && hitOwnAdv.kind !== 'background' ? hitOwnAdv.id : null).toBe('n1');
+        // Capture-phase drag move advances hoverSample without changing hover.revision.
+        const mCapAdv = hOwnAdv.makeEv(
+          'pointermove',
+          hOwnAdv.p1.x + 1,
+          hOwnAdv.p1.y,
+          hOwnAdv.surface,
+          [hOwnAdv.surface, hOwnAdv.doc, hOwnAdv.win],
+          1,
+          213,
+        );
+        hOwnAdv.win.dispatchPhase(mCapAdv, true);
+        mCapAdv.preventDefault();
+        hOwnAdv.adapter.flush(true);
+        // armBlockedExit() set preparedHoverRevoked = true across the sample advance, so recordHover('frame') keeps hoverPending armed.
+        hOwnAdv.adapter.recordHover('n1', 'frame', false);
+        expect(hOwnAdv.adapter.hoverPending).toBe(true);
+        hOwnAdv.adapter.discardHover();
+      } finally {
+        hOwnAdv.adapter.dispose();
+      }
+    } finally {
+      hStaleSame.adapter.dispose();
     }
   }
 });
