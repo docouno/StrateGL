@@ -1708,7 +1708,8 @@ export function installEngine(
       theme === frameTheme &&
       monochrome === frameMonochrome &&
       reduce === frameReduced &&
-      !framePatched
+      !framePatched &&
+      (!input || input.hoverPreparedIntact)
     );
   }
 

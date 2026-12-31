@@ -2173,7 +2173,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         proposingSwap === s ||
         authorizing === s ||
         (moving === s && (s.phase === 'choice' || !!s.intent?.swap));
-      if (!nested && !s.choice && !activeSwap(s)) {
+      if (
+        !nested &&
+        ((!s.choice && !activeSwap(s)) || (s.phase === 'armed' && event.buttons !== 0))
+      ) {
         return;
       }
       runMotion(

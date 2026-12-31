@@ -88,6 +88,7 @@ vi.mock('../src/runtime/input.js', () => ({
     },
     detach() {},
     reset() {},
+    hoverPreparedIntact: true,
     prepareHover() {},
     commitHover() {},
     discardHover() {},
@@ -971,7 +972,14 @@ function graphSurface(customHost?: HTMLElement) {
   const count = (ids: readonly string[]) =>
     ids.reduce((sum, id) => sum + base.instanceCount(id), 0);
   let rows = 0;
-  const draw = vi.fn(({ chunks }: RenderFrame, blend?: webgl.DetailBlend) => {
+  const draw = vi.fn<
+    (
+      frame: RenderFrame,
+      blend?: webgl.DetailBlend,
+      text?: unknown,
+      canSubmit?: () => boolean,
+    ) => boolean
+  >(({ chunks }, blend) => {
     rows = count(chunks);
     if (blend) {
       const highlights = count(blend.highlights);
@@ -3268,6 +3276,96 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       // Consecutive frame scheduled by the deferred input flush preserves frameTimeMs continuity.
       tick();
       expect(engine.getStats().frameTimeMs).toBe(16);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      inputSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 5b. Pre-draw hover revocation aborts submission via hoverPreparedIntact without flashing a
+  //     staged entity hover or emitting a spurious controlled onHoverChange(target).
+  {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    const inputSpy = vi
+      .spyOn(runtimeInput, 'attachRuntimeInput')
+      .mockImplementationOnce(realInput.attachRuntimeInput);
+    const { a11yDoc, hostEl, host, draw, tick, setHitTarget } = makeHarness();
+    const baseDraw = draw.getMockImplementation()!;
+    const hoverProposals: Array<string | null> = [];
+    const snap = makeSnapshot(2);
+    const engine = mount(host, {
+      scene: snap,
+      viewMode: 'plan',
+      interaction: {
+        hover: null,
+        onHoverChange(event) {
+          hoverProposals.push(event.next?.id ?? null);
+        },
+      },
+    });
+    try {
+      tick();
+      const surfaceEl = hostEl.children[0] as unknown as MountA11yElement;
+      const canvasEl = surfaceEl.children.find(
+        (c) => (c as unknown as MountA11yElement).tagName === 'CANVAS',
+      ) as unknown as MountA11yElement | undefined;
+      setHitTarget(canvasEl ?? surfaceEl);
+      const cam = engine.getPresentedCamera()!;
+      const b1 = engine.interaction.getTarget('n1')!.bounds;
+      const p1 = {
+        x: cam.widthCss / 2 + ((b1.minU + b1.maxU) / 2 - cam.centerU) * cam.zoom,
+        y: cam.heightCss / 2 + ((b1.minV + b1.maxV) / 2 - cam.centerV) * cam.zoom,
+      };
+      const makePtr = (type: string, x: number, y: number, buttons: number) => {
+        const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+          pointerId: 7,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          getCoalescedEvents: () => [],
+          composedPath: () => [
+            canvasEl ?? surfaceEl,
+            surfaceEl,
+            hostEl,
+            a11yDoc,
+            a11yDoc.defaultView,
+          ],
+        });
+        Object.defineProperty(ev, 'target', { value: canvasEl ?? surfaceEl, configurable: true });
+        return ev;
+      };
+      // Start on background, then pan n1 under the pointer so Frame 2 stages n1 via prepareHover().
+      const down = makePtr('pointerdown', 10, 10, 1);
+      a11yDoc.defaultView.dispatchEvent(down);
+      surfaceEl.dispatchEvent(down);
+      expect(hoverProposals).toEqual([]);
+      engine.panBy(10 - p1.x, 10 - p1.y);
+      let abortedPreDraw = false;
+      draw.mockImplementationOnce((frame, blend, text, canSubmit) => {
+        const upRevoke = makePtr('pointerup', 10, 10, 2);
+        upRevoke.preventDefault();
+        a11yDoc.defaultView.dispatchEvent(upRevoke);
+        abortedPreDraw = canSubmit?.() === false;
+        return abortedPreDraw ? false : baseDraw(frame, blend, text, canSubmit);
+      });
+      tick();
+      expect(abortedPreDraw).toBe(true);
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBeNull();
+      tick();
+      expect(hoverProposals).toEqual([]);
+      expect(engine.interaction.hoveredId).toBeNull();
       expect(engine.getStats().idle).toBe(true);
     } finally {
       attachSpy.mockRestore();

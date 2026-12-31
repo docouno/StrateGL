@@ -234,7 +234,7 @@ interface PointerNavigation<Press> {
   wakeBlockedHover(): void;
   untrackEvent(event: PointerEvent): void;
   untrackTentative(event: PointerEvent): boolean;
-  watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T;
+  watchEvent<T>(event: PointerEvent, sample: number, run: () => T, token?: number | null): T;
   watchEventSample(sample: number): void;
   rememberPosition(x: number, y: number, event?: PointerEvent): void;
   rejectMotion(x?: number, y?: number): number;
@@ -3173,8 +3173,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           const moveOwner = pointer?.gestureToken;
           const activeAction = c.action;
           try {
-            pointer!.watchEvent(event, sample ?? pointer!.hoverSample, () =>
-              activeAction.move(c.x, c.y, dragging, samples, () => !event.defaultPrevented),
+            pointer!.watchEvent(
+              event,
+              sample ?? pointer!.hoverSample,
+              () => activeAction.move(c.x, c.y, dragging, samples, () => !event.defaultPrevented),
+              intent !== undefined && moveGen !== undefined ? intent - moveGen : null,
             );
           } catch (error) {
             if (
@@ -3873,8 +3876,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const checkOwner = pointer?.gestureToken;
       const checkAction = contact.action;
       try {
-        pointer!.watchEvent(event, sample ?? pointer!.hoverSample, () =>
-          checkAction.checkRelease(x, y, rect),
+        pointer!.watchEvent(
+          event,
+          sample ?? pointer!.hoverSample,
+          () => checkAction.checkRelease(x, y, rect),
+          intent !== undefined && preGen !== undefined ? intent - preGen : null,
         );
       } catch (error) {
         abortUp(checkOwner, checkAction, blocked, rememberedRelease, true);
@@ -4092,24 +4098,28 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           : undefined;
         let releasedSample: number | undefined;
         try {
-          releasedSample = pointer!.watchEvent(event, sample ?? pointer!.hoverSample, () =>
-            action.release(
-              x,
-              y,
-              postTravel,
-              captured?.admission,
-              hoverMode,
-              unclassified,
-              () => !event.defaultPrevented,
-              choiceRadius,
-              (remembered) => {
-                if (remembered !== undefined) {
-                  sample = remembered;
-                  pointer!.watchEventSample(remembered);
-                }
-                preMotion = pointer!.motionSeq;
-              },
-            ),
+          releasedSample = pointer!.watchEvent(
+            event,
+            sample ?? pointer!.hoverSample,
+            () =>
+              action.release(
+                x,
+                y,
+                postTravel,
+                captured?.admission,
+                hoverMode,
+                unclassified,
+                () => !event.defaultPrevented,
+                choiceRadius,
+                (remembered) => {
+                  if (remembered !== undefined) {
+                    sample = remembered;
+                    pointer!.watchEventSample(remembered);
+                  }
+                  preMotion = pointer!.motionSeq;
+                },
+              ),
+            intent !== undefined && preGen !== undefined ? intent - preGen : null,
           );
         } catch (error) {
           try {
@@ -4499,13 +4509,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         armedPrior !== undefined &&
         (contacts.length > 0 ||
           armedLastSeq !== armedPrior.seq ||
-          armedPrior.token !== pointer?.gestureToken)
+          armedPrior.token !== pointer?.gestureToken ||
+          event.buttons !== 0 ||
+          event.defaultPrevented ||
+          (pointer !== undefined &&
+            pointer.hoverToken !== armedPrior.hoverRevision - armedPrior.generation))
       ) {
         return 'skip';
       }
       const prior = cancelHover?.get(event);
       if (!prior) {
         if (!armedPrior && pointer) {
+          if (contacts.length === 0 && event.buttons !== 0) {
+            return 'skip';
+          }
           if (idleKind === 1 && idleEventRef?.deref() === event) {
             if (
               pointer.gestureToken !== idleToken ||
@@ -4552,6 +4569,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         : 'skip';
     },
     (event, sample) => {
+      const armedPrior = armedMoves?.get(event);
+      if (armedPrior && pointer) {
+        armedPrior.hoverSample = sample;
+        armedPrior.motionSeq = pointer.motionSeq;
+        return;
+      }
       const prior = cancelHover?.get(event);
       if (
         prior &&
@@ -4980,6 +5003,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           pointer.active &&
           pointerType === 'mouse'
         ) {
+          if (event.buttons !== 0) {
+            pointer.captureMove(event, id, pointerType, () => 'skip');
+            return;
+          }
           const token = pointer.gestureToken;
           let initialRect: DOMRect | undefined;
           if (pointer.tracksMove) {
@@ -5068,6 +5095,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             () =>
               armedHit === 'hit' &&
               event.buttons === 0 &&
+              !event.defaultPrevented &&
               pointer.hoverToken === hoverRevision - generation
                 ? 'remember'
                 : 'skip',
@@ -5247,8 +5275,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             const initialRect = surface.getBoundingClientRect();
             captureReleaseTap(event, contact, record, initialRect);
             if (pointer.gestureToken === pre.token && contacts.includes(contact)) {
-              record.admission = pointer.watchEvent(event, hoverSample, () =>
-                captureAction.captureRelease(event, pre, initialRect),
+              record.admission = pointer.watchEvent(
+                event,
+                hoverSample,
+                () => captureAction.captureRelease(event, pre, initialRect),
+                hoverRevision - generation,
               );
             }
           } catch (error) {
