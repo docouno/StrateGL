@@ -132,7 +132,7 @@ function markerPage(id: string) {
         const chevron = direction(camera, next, other);
         lines.push(
           { ...style, segments: chevron, width: width + 2, color: [1, 1, 1, 1] },
-          { ...style, segments: chevron, color: [0.06, 0.08, 0.11, 1] },
+          { ...style, segments: chevron, color: [0.08, 0.08, 0.08, 1] },
         );
         count += (2 * chevron.length) / SEGMENT_STRIDE;
       }

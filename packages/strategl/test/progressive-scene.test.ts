@@ -3751,4 +3751,321 @@ it('defers onFrame until accessibility finishes publishing after a reentrant swa
       engine.dispose();
     }
   }
+
+  // 10. Nested renderFrame hitting !confirmSurfaceSize() (deferredSurfaceFrame) preserves
+  //     frameTimeMs continuity across ResizeObserver delivery for both direct and deferred onFrame.
+  for (const deferredMode of [false, true] as const) {
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    let nowMs = 0;
+    const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      requestAnimationFrame: requestFrame,
+      cancelAnimationFrame() {},
+      Document: MountA11yDoc,
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      Node: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const size = { width: 800, height: 600 };
+    let currentSize = true;
+    let triggerResize!: (width: number, height: number) => void;
+    vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+      triggerResize = resize;
+      resize(size.width, size.height);
+      return {
+        readSize: () => size,
+        readInputScale: () => null,
+        sizeIsCurrent: () => currentSize,
+        writeBackingSize: (_, out) => Object.assign(out, size),
+      };
+    });
+    const base = renderer();
+    const batch = (
+      apply: () => void,
+      _onlyIfMutated?: boolean,
+      publish?: (online: boolean) => void,
+    ) => {
+      const before = base.pages.size;
+      apply();
+      publish?.(true);
+      return before - base.pages.size;
+    };
+    vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce(() => ({
+      ...base,
+      batchSceneChunks: batch,
+      commitSceneChunks: batch,
+      visitPages() {
+        throw new Error('Progressive graphs have no ground labels');
+      },
+      error: null,
+      gpuRenderer: null,
+      chunkUploads: 0,
+      previewChunkUploads: 0,
+      attributeUploadBytes: 0,
+      setTemplate() {},
+      setMaterialAtlas() {},
+      patchInstances() {},
+      resizeDrawingBuffer() {
+        return false;
+      },
+      hasBindings: () => false,
+      didEnterResolve: () => false,
+      interruptDraw() {},
+      dispose() {},
+      draw: () => true,
+      submittedInstances: 0,
+    }));
+    const tick = (deltaMs = 16) => {
+      nowMs += deltaMs;
+      requestFrame.mock.calls.at(-1)![0]();
+    };
+    const frameTimes: Array<{ frameId: number; frameTimeMs: number | null }> = [];
+    const engine = mount(hostEl as unknown as HTMLElement, {
+      scene: makeSnapshot(),
+      placement: {
+        baseKey: `deferred-surface-frame-${String(deferredMode)}`,
+        canMove: () => true,
+        canSwap: () => true,
+      },
+      onFrame(frameId) {
+        frameTimes.push({ frameId, frameTimeMs: engine.getStats().frameTimeMs });
+        if (frameId === 2) {
+          engine.panBy(1, 0);
+          currentSize = false;
+          // Nested renderFrame clears frameStatus to 'idle' and sets deferredSurfaceFrame = true.
+          tick(8);
+        }
+      },
+    });
+    try {
+      tick(16);
+      if (deferredMode) {
+        engine.interaction.setFocus('n0');
+        let ran = false;
+        const unsub = engine.interaction.subscribe(() => {
+          if (ran) {
+            return;
+          }
+          ran = true;
+          unsub();
+          expect(engine.placement!.swap('n0', 'n1', 0)).toMatchObject({ ok: true });
+          tick(16);
+        });
+        engine.interaction.select('n0');
+      } else {
+        engine.panBy(1, 0);
+        tick(16);
+      }
+      expect(engine.getStats().idle).toBe(false);
+      // Deliver confirmed size via ResizeObserver; frame 3 runs immediately and keeps continuity.
+      currentSize = true;
+      nowMs += 8;
+      triggerResize(800, 600);
+      expect(frameTimes).toEqual([
+        { frameId: 1, frameTimeMs: null },
+        { frameId: 2, frameTimeMs: null },
+        { frameId: 3, frameTimeMs: 16 },
+      ]);
+      expect(engine.getStats().idle).toBe(true);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
+
+  // 11. DeferredPostFrame does not retain replaced WorldPack / scene bindings across post-draw
+  //     setWorldPack (deferredPackFlush) or same-snapshot style setScene.
+  {
+    v8.setFlagsFromString('--expose_gc');
+    const runGc = vm.runInNewContext('gc') as () => void;
+    const attachSpy = vi
+      .spyOn(a11y, 'attachRuntimeAccessibility')
+      .mockImplementationOnce(realA11y.attachRuntimeAccessibility);
+    let nowMs = 0;
+    const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+    const a11yDoc = new MountA11yDoc();
+    a11yDoc.defaultView = Object.assign(new EventTarget(), {
+      requestAnimationFrame: requestFrame,
+      cancelAnimationFrame() {},
+      Document: MountA11yDoc,
+      DocumentFragment: class {},
+      ShadowRoot: class {},
+      HTMLElement: MountA11yElement,
+      Element: MountA11yElement,
+      Node: MountA11yElement,
+      HTMLDetailsElement: class {},
+      HTMLLabelElement: class {},
+      AbortController,
+      AbortSignal,
+      ResizeObserver: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      performance: { now: () => nowMs },
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+      getComputedStyle: () => ({
+        direction: 'ltr',
+        writingMode: 'horizontal-tb',
+        display: 'block',
+        transform: 'none',
+        scale: 'none',
+        width: '800px',
+        height: '600px',
+      }),
+    });
+    const hostEl = new MountA11yElement(a11yDoc);
+    const size = { width: 800, height: 600 };
+    vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+      resize(size.width, size.height);
+      return {
+        readSize: () => size,
+        readInputScale: () => null,
+        sizeIsCurrent: () => true,
+        writeBackingSize: (_, out) => Object.assign(out, size),
+      };
+    });
+    const base = renderer();
+    let switchPackOnContextCheck = false;
+    const engineRef: { current?: ReturnType<typeof mount> } = {};
+    const batch = (
+      apply: () => void,
+      _onlyIfMutated?: boolean,
+      publish?: (online: boolean) => void,
+    ) => {
+      const before = base.pages.size;
+      apply();
+      publish?.(true);
+      return before - base.pages.size;
+    };
+    const pack2 = structuredClone(Prisms);
+    const pack3 = structuredClone(Prisms);
+    vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockImplementationOnce(() => ({
+      ...base,
+      get contextLost() {
+        if (switchPackOnContextCheck) {
+          switchPackOnContextCheck = false;
+          engineRef.current!.setWorldPack(pack2);
+        }
+        return false;
+      },
+      batchSceneChunks: batch,
+      commitSceneChunks: batch,
+      visitPages() {
+        throw new Error('Progressive graphs have no ground labels');
+      },
+      error: null,
+      gpuRenderer: null,
+      chunkUploads: 0,
+      previewChunkUploads: 0,
+      attributeUploadBytes: 0,
+      setTemplate() {},
+      setMaterialAtlas() {},
+      patchInstances() {},
+      resizeDrawingBuffer() {
+        return false;
+      },
+      hasBindings: () => false,
+      didEnterResolve: () => false,
+      interruptDraw() {},
+      dispose() {},
+      draw: () => true,
+      submittedInstances: 0,
+    }));
+    const tick = (deltaMs = 16) => {
+      nowMs += deltaMs;
+      requestFrame.mock.calls.at(-1)![0]();
+    };
+    const snap = makeSnapshot();
+    let pack1Ref!: WeakRef<object>;
+    let describeArmed = false;
+    const onFrameIds: number[] = [];
+    const mountWithPack1 = () => {
+      const pack1 = structuredClone(Prisms);
+      pack1Ref = new WeakRef(pack1);
+      return mount(hostEl as unknown as HTMLElement, {
+        scene: snap,
+        worldPack: pack1,
+        accessibility: {
+          describeTarget(target) {
+            if (describeArmed) {
+              describeArmed = false;
+              tick(16);
+              // Same-snapshot style setScene (!changingPack && !resetInput) must clear deferred binding.
+              engineRef.current!.setScene(snap, {
+                containerAccents: new Map([['root', '#22aa66']]),
+              });
+            }
+            return target.id;
+          },
+        },
+        onFrame(frameId) {
+          onFrameIds.push(frameId);
+        },
+      });
+    };
+    const engine = mountWithPack1();
+    engineRef.current = engine;
+    try {
+      // Trigger post-draw online setWorldPack(pack2) while committedPresentation.publishing === true
+      // so deferredPackFlush leaves only runDeferredInputFlush queued without storing pack1/binding1.
+      switchPackOnContextCheck = true;
+      tick(16);
+      engine.setWorldPack(pack3);
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        runGc();
+      }
+      expect(pack1Ref.deref()).toBeUndefined();
+
+      // Same-snapshot style setScene inside drain must drop the deferred onFrame for the superseded binding.
+      tick(16);
+      const beforeStyle = onFrameIds.length;
+      engine.panBy(1, 0);
+      describeArmed = true;
+      engine.interaction.setFocus('n0');
+      expect(onFrameIds.length).toBe(beforeStyle);
+    } finally {
+      attachSpy.mockRestore();
+      engine.dispose();
+    }
+  }
 });

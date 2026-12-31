@@ -180,6 +180,7 @@ interface DeferredRelease {
   readonly admission: ReleaseAdmission;
   readonly unclassified: boolean;
   readonly initial: Destination;
+  readonly eventActive: (() => boolean) | undefined;
 }
 
 interface Gesture {
@@ -1149,7 +1150,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     const before = s.intent;
     let sampled: ReturnType<typeof travel>;
     try {
-      sampled = travel(s, x, y, dragging, true, initial);
+      sampled = travel(s, x, y, dragging, true, initial, eventActive);
     } catch (error) {
       fail(s, error);
     }
@@ -1345,6 +1346,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         deferred.admission,
         deferred.unclassified,
         deferred.initial,
+        deferred.eventActive,
       );
       return;
     }
@@ -1794,7 +1796,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
               finish(s, 'cancelled');
               return remembered;
             }
-            pendingRelease = { gesture: s, x, y, dragging, admission, unclassified, initial };
+            pendingRelease = {
+              gesture: s,
+              x,
+              y,
+              dragging,
+              admission,
+              unclassified,
+              initial,
+              eventActive,
+            };
           }
           return remembered;
         }

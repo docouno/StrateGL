@@ -1470,10 +1470,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               ? 'hit'
               : 'miss';
         }
+        let effectiveTarget: Node = target;
         if (node.mode !== 'closed') {
           const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
-          if (path && path.length > 0 && !path.includes(closedHost)) {
-            return 'miss';
+          if (path && path.length > 0) {
+            if (!path.includes(closedHost)) {
+              return 'miss';
+            }
+            if (path[0] instanceof view.Node) {
+              effectiveTarget = path[0];
+            }
           }
         }
         if (hasOtherSurfaceCapture(view, event.pointerId, surface)) {
@@ -1522,7 +1528,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
           ancestor = host.getRootNode();
         }
-        if (!isHost) {
+        if (!isHost || effectiveTarget !== closedHost) {
+          if (
+            surfaceRoot instanceof view.ShadowRoot &&
+            canBeSlottedIntoSurfaceRoot(effectiveTarget, surfaceRoot)
+          ) {
+            const live = classifySlottedInRoot(effectiveTarget, surfaceRoot);
+            if (live === 'own') {
+              return 'tentative';
+            }
+            if (live === 'foreign') {
+              return 'miss';
+            }
+          }
           return 'defer';
         }
         if (
@@ -1762,8 +1780,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       (typeof surface.contains === 'function' && surface.contains(target)) ||
       nodeInSurface(target) ||
       Boolean(path && path.includes(surface));
+    foreignHostCaptures?.delete(ptr.pointerId);
     if (inSurface) {
-      foreignHostCaptures?.delete(ptr.pointerId);
       if (target !== surface) {
         (shadowCaptures ??= new Map()).set(
           ptr.pointerId,
@@ -5286,7 +5304,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           lastClosedGotCapture = undefined;
           return;
         }
-        const target = event.target;
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : undefined;
+        const target =
+          path && path.length > 0 && path[0] instanceof view.Node ? path[0] : event.target;
         if (
           target &&
           typeof view.Node === 'function' &&

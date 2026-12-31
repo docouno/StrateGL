@@ -601,20 +601,17 @@ export function installEngine(
 
   function beginDeferredPostFrame(
     frameId: number,
-    binding: SceneBinding,
-    committedInput: NonNullable<typeof input>,
     committedPresentation: NonNullable<typeof presentation>,
-    notify: EngineOptions['onFrame'],
   ): DeferredPostFrame {
     if (deferredPostFrame?.frameId !== frameId) {
       clearDeferredPostFrame();
       deferredPostFrame = {
         frameId,
         count: 0,
-        binding,
-        input: committedInput,
+        binding: undefined,
+        input: undefined,
         presentation: committedPresentation,
-        notify,
+        notify: undefined,
       };
     }
     deferredPostFrame.count++;
@@ -639,7 +636,8 @@ export function installEngine(
       presentation === activePresentation &&
       sample.frameId === frameId
     ) {
-      if (frameStatus !== 'idle') {
+      if (frameStatus !== 'idle' || deferredSurfaceFrame) {
+        deferredContinueFrameId = null;
         continuous = true;
       } else if (shown && activePresentation.draining) {
         deferredContinueFrameId = frameId;
@@ -2354,13 +2352,9 @@ export function installEngine(
       try {
         if (notify && scene === binding && presentedView() && sample.frameId === frameId) {
           if (presentation === committedPresentation && committedPresentation.publishing) {
-            const pending = beginDeferredPostFrame(
-              frameId,
-              binding,
-              committedInput,
-              committedPresentation,
-              notify,
-            );
+            const pending = beginDeferredPostFrame(frameId, committedPresentation);
+            pending.binding = binding;
+            pending.notify = notify;
             deferPostFrame(pending, runDeferredOnFrame, committedPresentation);
           } else {
             notify(frameId);
@@ -2374,13 +2368,8 @@ export function installEngine(
         // A different installation has a separate input queue.
         if (input === committedInput && presentedView() && sample.frameId === frameId) {
           if (presentation === committedPresentation && committedPresentation.publishing) {
-            const pending = beginDeferredPostFrame(
-              frameId,
-              binding,
-              committedInput,
-              committedPresentation,
-              notify,
-            );
+            const pending = beginDeferredPostFrame(frameId, committedPresentation);
+            pending.input = committedInput;
             deferPostFrame(pending, runDeferredInputFlush, committedPresentation);
           } else {
             committedInput.flush();
@@ -2458,8 +2447,15 @@ export function installEngine(
       pendingFrameFlush = prevPendingFrameFlush;
       if (!prevPreparing) {
         const wasContinuous = continuous && sample.frameId !== startFrameId;
-        continuous = wasContinuous && frameStatus !== 'idle';
-        if (wasContinuous && !continuous && !disposed && presentation?.draining) {
+        continuous = wasContinuous && (frameStatus !== 'idle' || deferredSurfaceFrame);
+        if (
+          wasContinuous &&
+          !continuous &&
+          !disposed &&
+          shown &&
+          backend?.state === 'ready' &&
+          presentation?.draining
+        ) {
           deferredContinueFrameId = sample.frameId;
         }
       }
@@ -3033,88 +3029,94 @@ export function installEngine(
         installed = placement.install();
         pendingInstall = installed ? { editor: installed, deliver: deliverInstalled } : undefined;
       }
-      if (next.drawing && replacingSnapshot) {
-        camera.setViewMode('plan');
-        resizeAnchor = null;
-        sample.edgeHighlight = null;
-      }
-      if (replacingSnapshot || replacingPlacement) {
-        if (hadShownLabels) {
-          attachment!.canvas.style.visibility = 'hidden';
+      try {
+        if (next.drawing && replacingSnapshot) {
+          camera.setViewMode('plan');
+          resizeAnchor = null;
+          sample.edgeHighlight = null;
         }
-        placer?.clearShown();
-        hadShownLabels = false;
-      } else {
-        placer?.rebind(next.labels);
-      }
-      dynamicText?.retain(replacingSnapshot ? undefined : next.labels?.cache.has);
-      world = next.world;
-      lodFrame = undefined;
-      if (changingPack) {
-        if (deferredPostFrame && deferredPostFrame.binding === previous) {
+        if (replacingSnapshot || replacingPlacement) {
+          if (hadShownLabels) {
+            attachment!.canvas.style.visibility = 'hidden';
+          }
+          placer?.clearShown();
+          hadShownLabels = false;
+        } else {
+          placer?.rebind(next.labels);
+        }
+        dynamicText?.retain(replacingSnapshot ? undefined : next.labels?.cache.has);
+        world = next.world;
+        lodFrame = undefined;
+        if (deferredPostFrame && deferredPostFrame.binding !== next) {
           deferredPostFrame.binding = undefined;
           deferredPostFrame.notify = undefined;
         }
-        worldPack = getWorldPackSnapshot(next.world);
-        preservePress(previous!);
-        if (presented.mode === 'isometric' || next.overview) {
-          shapeRevision++;
+        if (changingPack) {
+          worldPack = getWorldPackSnapshot(next.world);
+          preservePress(previous!);
+          if (presented.mode === 'isometric' || next.overview) {
+            shapeRevision++;
+          }
+          previewsDirty = true;
+        } else if (resetInput) {
+          discardPresentation();
+          regions = undefined;
+          selection = undefined;
+          directDetail = 'full';
+          presentation!.reset(!!next.overview, !replacingSnapshot);
+          if (replacingSnapshot) {
+            fit = fit?.automatic ? autoFit(next.bounds) : null;
+          }
         }
-        previewsDirty = true;
-      } else if (resetInput) {
-        discardPresentation();
-        regions = undefined;
-        selection = undefined;
-        directDetail = 'full';
-        presentation!.reset(!!next.overview, !replacingSnapshot);
-        if (replacingSnapshot) {
-          fit = fit?.automatic ? autoFit(next.bounds) : null;
-        }
-      }
-      const publish = presentation!.publishScene;
-      renderer.commitSceneChunks(
-        () => {
-          if (replacingPlacement || changingPack) {
-            input?.placement.release(renderer);
-          }
-          if (changingPack) {
-            previews!.clear();
-          }
-          highlights?.dispose();
-          highlights = undefined;
-          if (!changingPack) {
-            const edge = residentRoute;
-            residentRoute = undefined;
-            requested = undefined;
-            edge?.release(renderer);
-          }
-          previous?.release(renderer);
-          if (changingPack) {
-            for (const id of previous!.world.templates.keys()) {
-              renderer.setTemplate(id, null);
+        const publish = presentation!.publishScene;
+        renderer.commitSceneChunks(
+          () => {
+            if (replacingPlacement || changingPack) {
+              input?.placement.release(renderer);
             }
-            registerPack(renderer, next.world);
-          }
-          next.install(renderer);
-          if (current()) {
-            bindInteraction();
-          }
-        },
-        false,
-        (online) => {
-          if (
-            !bound ||
-            (changingPack &&
-              installingEditor !== undefined &&
-              placement.editor === installingEditor)
-          ) {
-            return;
-          }
-          publishPendingScene(next, publish, online);
-        },
-      );
-      if (!changingPack) {
-        deliverInstalled();
+            if (changingPack) {
+              previews!.clear();
+            }
+            highlights?.dispose();
+            highlights = undefined;
+            if (!changingPack) {
+              const edge = residentRoute;
+              residentRoute = undefined;
+              requested = undefined;
+              edge?.release(renderer);
+            }
+            previous?.release(renderer);
+            if (changingPack) {
+              for (const id of previous!.world.templates.keys()) {
+                renderer.setTemplate(id, null);
+              }
+              registerPack(renderer, next.world);
+            }
+            next.install(renderer);
+            if (current()) {
+              bindInteraction();
+            }
+          },
+          false,
+          (online) => {
+            if (
+              !bound ||
+              (changingPack &&
+                installingEditor !== undefined &&
+                placement.editor === installingEditor)
+            ) {
+              return;
+            }
+            publishPendingScene(next, publish, online);
+          },
+        );
+        if (!changingPack) {
+          deliverInstalled();
+        }
+      } finally {
+        if (installed && pendingInstall?.editor === installed) {
+          pendingInstall = undefined;
+        }
       }
     });
     return delivered ? installed : null;

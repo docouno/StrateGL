@@ -557,6 +557,7 @@ function createAccessibility(
     if (cancelPlacement) {
       view.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
       doc.addEventListener('keydown', captureEscape, { ...listenerOptions, capture: true });
+      surface.addEventListener('focus', syncEscapeShadowRoots, listenerOptions);
       syncEscapeShadowRoots();
     }
     surface.addEventListener('blur', resetIntent, listenerOptions);
