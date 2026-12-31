@@ -42,6 +42,7 @@ interface RuntimeInputOptions {
     beforeInvalidate?: (zoom: number) => void,
   ): void;
   view(this: void): CameraView | null;
+  displayedView?(this: void): CameraView | null;
   presentedView(this: void): CameraView | null;
   frameId(this: void): number;
   shapeRevision(this: void): number;
@@ -156,44 +157,57 @@ export function attachRuntimeInput(
     );
   }
 
-  function revokeBlockedPointer(owned: boolean, armOwned: boolean): void {
+  function revokeBlockedPointer(owned: boolean, armOwned: boolean): boolean {
     pointerKnown = false;
     tentativeBlocked = false;
     if (owned) {
       if (armOwned) {
         settledHoverSample = -1;
         hover.pending = true;
+        return true;
       }
     } else {
       hover.pending = settledHoverSample !== hoverSample;
     }
+    return false;
   }
 
-  function trackEvent(event: PointerEvent, sample: number, mode: 0 | 1 | 2 = 0): void {
-    if (event.type !== 'pointerdown') {
-      if (sample !== hoverSample) {
-        return;
+  function wakeBlockedHover(): void {
+    if (!disposed && !pointerKnown && hover.pending && needsHover(null)) {
+      options.placement.invalidate();
+    }
+  }
+
+  function trackEvent(
+    event: PointerEvent,
+    sample: number,
+    mode: 0 | 1 | 2 = 0,
+    token?: number,
+  ): void {
+    if (disposed || event.type === 'pointerdown' || sample !== hoverSample) {
+      return;
+    }
+    const prev = sampleEventRef?.deref();
+    let armed = false;
+    if (prev !== event) {
+      if (sampleEventId === hoverSample && sampleEventMode === 0 && prev?.defaultPrevented) {
+        const owned = hover.revision - generation === sampleEventToken;
+        armed = revokeBlockedPointer(owned, pointerKnown);
       }
-      const prev = sampleEventRef?.deref();
-      if (prev !== event) {
-        if (
-          sampleEventId === hoverSample &&
-          (tentativeBlocked || (sampleEventMode === 0 && prev?.defaultPrevented))
-        ) {
-          const owned = hover.revision - generation === sampleEventToken;
-          revokeBlockedPointer(
-            owned,
-            pointerKnown && sampleEventMode === 0 && Boolean(prev?.defaultPrevented),
-          );
-        }
-        tentativeBlocked = false;
-        sampleEventToken = hover.revision - generation;
-      } else if (mode === 0) {
-        tentativeBlocked = false;
-      }
-      sampleEventRef = new WeakRef(event);
-      sampleEventId = sample;
-      sampleEventMode = mode;
+      tentativeBlocked = false;
+      sampleEventToken = token ?? hover.revision - generation;
+    } else if (mode === 0) {
+      tentativeBlocked = false;
+    }
+    sampleEventRef = new WeakRef(event);
+    sampleEventId = sample;
+    sampleEventMode = mode;
+    if (mode === 0 && event.defaultPrevented) {
+      const owned = hover.revision - generation === sampleEventToken;
+      armed = revokeBlockedPointer(owned, pointerKnown) || armed;
+    }
+    if (armed) {
+      wakeBlockedHover();
     }
   }
 
@@ -205,17 +219,18 @@ export function attachRuntimeInput(
     tentativeBlocked = false;
   }
 
-  function confirmEvent(event: PointerEvent): void {
+  function confirmEvent(event: PointerEvent): boolean {
     if (sampleEventRef?.deref() === event) {
       sampleEventMode = 0;
       if (sampleEventId === hoverSample && (tentativeBlocked || event.defaultPrevented)) {
         const owned = hover.revision - generation === sampleEventToken;
-        revokeBlockedPointer(owned, pointerKnown && event.defaultPrevented);
+        const armed = revokeBlockedPointer(owned, pointerKnown && event.defaultPrevented);
         clearTrackedEvent();
-      } else {
-        tentativeBlocked = false;
+        return armed;
       }
+      tentativeBlocked = false;
     }
+    return false;
   }
 
   function untrackEvent(event: PointerEvent): void {
@@ -338,7 +353,9 @@ export function attachRuntimeInput(
   }
 
   function ownsPoint(clientX: number, clientY: number, rect: DOMRectReadOnly): boolean {
+    const displayed = (options.displayedView ?? options.presentedView)();
     if (
+      !displayed ||
       rect.width <= 0 ||
       rect.height <= 0 ||
       clientX < rect.left ||
@@ -348,13 +365,14 @@ export function attachRuntimeInput(
     ) {
       return false;
     }
-    const localX = ((clientX - rect.left) * camera.widthCss) / rect.width;
-    const localY = ((clientY - rect.top) * camera.heightCss) / rect.height;
+    const { widthCss, heightCss } = displayed;
+    const localX = ((clientX - rect.left) * widthCss) / rect.width;
+    const localY = ((clientY - rect.top) * heightCss) / rect.height;
     return (
       localX >= 0 &&
       localY >= 0 &&
-      localX < camera.widthCss &&
-      localY < camera.heightCss &&
+      localX < widthCss &&
+      localY < heightCss &&
       !options.previews.contains(localX, localY, false) &&
       surfaceOwnsPoint(clientX, clientY)
     );
@@ -597,6 +615,9 @@ export function attachRuntimeInput(
     onSample?: (sample: number) => void,
     trackedEvent?: PointerEvent,
   ): number {
+    if (disposed) {
+      return hoverSample;
+    }
     // The pending-capture check and the surface can see the same move.
     // A host hover set between them already owns this sample.
     if (event) {
@@ -639,14 +660,14 @@ export function attachRuntimeInput(
     pointerY = y;
     hover.pending = true;
     const sample = hoverSample;
+    const motion = motionSeq;
+    const ownerGeneration = generation;
+    onSample?.(sample);
     if (event) {
       trackEvent(event, sample);
     } else {
       clearTrackedEvent();
     }
-    const motion = motionSeq;
-    const ownerGeneration = generation;
-    onSample?.(sample);
     if (event) {
       acceptsHover(event, sample, motion, ownerGeneration);
     }
@@ -1067,7 +1088,11 @@ export function attachRuntimeInput(
         generation === beforeGeneration &&
         isCurrentPointer(sample) &&
         motionSeq === afterMotion &&
-        Boolean(options.view());
+        Boolean(options.view()) &&
+        !disposed &&
+        generation === beforeGeneration &&
+        isCurrentPointer(sample) &&
+        motionSeq === afterMotion;
     } finally {
       if (watchPrevent && event) {
         activeEvent = prevEvent;
@@ -1123,21 +1148,33 @@ export function attachRuntimeInput(
       if (disposed || !currentSample) {
         return;
       }
-      const stillActive = cancelPlacement && active && gesture === placement.token;
+      const stillActive = (): boolean =>
+        !disposed && cancelPlacement && active && gesture === placement.token;
       const cleanup = (): void => {
         if (keepHover || !isCurrentHoverIntent(hoverToken, sample)) {
           hover.pending = settledHoverSample !== hoverSample;
-          if (stillActive) {
+          if (stillActive()) {
             placement.hover(x, y, false);
           }
-        } else if (!options.view()) {
+          return;
+        }
+        const liveView = options.view();
+        if (disposed || sample !== hoverSample || afterMotion !== motionSeq) {
+          return;
+        }
+        if (keepHover || !isCurrentHoverIntent(hoverToken, sample)) {
+          hover.pending = settledHoverSample !== hoverSample;
+          if (stillActive()) {
+            placement.hover(x, y, false);
+          }
+        } else if (!liveView) {
           settledHoverSample = -1;
           hover.pending = true;
-          if (stillActive) {
+          if (stillActive()) {
             placement.hover(x, y, false);
           }
         } else {
-          exitHover(stillActive, hoverToken, sample, x, y);
+          exitHover(stillActive(), hoverToken, sample, x, y);
         }
       };
       if (suppressError) {
@@ -1247,20 +1284,35 @@ export function attachRuntimeInput(
       return motionSeq;
     },
     keys,
-    canNavigate: () => options.view() !== null,
+    canNavigate: () => !disposed && options.view() !== null,
     size: options.size,
     scale: options.scale,
     zoomAt: options.zoomAt,
     ...(options.pinchAt ? { pinchAt: options.pinchAt } : {}),
     allowsPoint,
     startTap,
-    interrupt: placement.cancel,
-    missMove: placement.missMove,
-    snapshotRelease: placement.snapshotRelease,
-    snapshotFrame: placement.snapshotFrame,
-    capturePress: placement.capturePress,
-    captureSource: placement.captureSource,
+    interrupt: () => {
+      if (!disposed) {
+        placement.cancel();
+      }
+    },
+    missMove: () => {
+      if (!disposed) {
+        placement.missMove();
+      }
+    },
+    snapshotRelease: () => (disposed ? null : placement.snapshotRelease()),
+    snapshotFrame: () => (disposed ? null : placement.snapshotFrame()),
+    capturePress: (...args) => !disposed && placement.capturePress(...args),
+    captureSource: (...args) => {
+      if (!disposed) {
+        placement.captureSource(...args);
+      }
+    },
     captureTap(event, rect) {
+      if (disposed) {
+        return;
+      }
       const owner = generation;
       const hits = (capturedTapHits ??= new WeakMap());
       const displayed = options.presentedView();
@@ -1283,8 +1335,19 @@ export function attachRuntimeInput(
         id: targetId(hit),
       });
     },
-    captureMove: placement.captureMove,
-    guardMotion: placement.guardMotion,
+    captureMove: (...args) => {
+      if (!disposed) {
+        placement.captureMove(...args);
+      }
+    },
+    guardMotion(handle, rememberMode, onRemember) {
+      const guarded = placement.guardMotion(handle, rememberMode, onRemember);
+      return (event) => {
+        if (!disposed) {
+          guarded(event);
+        }
+      };
+    },
     get active() {
       return placement.active;
     },
@@ -1350,9 +1413,43 @@ export function attachRuntimeInput(
       updateHover(event, held, NaN, NaN, notifyPlacement, keepHover),
     trackEvent,
     confirmEvent,
+    wakeBlockedHover,
     untrackEvent,
     untrackTentative,
-    watchEvent,
+    watchEvent<T>(event: PointerEvent, sample: number, run: () => T): T {
+      let failed = false;
+      try {
+        return watchEvent(event, sample, run);
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        if (
+          !disposed &&
+          !isActiveEventBlocking() &&
+          event.defaultPrevented &&
+          sampleEventRef?.deref() === event &&
+          sampleEventId === hoverSample &&
+          sampleEventMode === 0
+        ) {
+          const owned = hover.revision - generation === sampleEventToken;
+          if (pointerKnown) {
+            revokeBlockedPointer(owned, true);
+          }
+          if (owned) {
+            if (failed) {
+              try {
+                wakeBlockedHover();
+              } catch {
+                // Preserve the original failure from the watched callback.
+              }
+            } else {
+              wakeBlockedHover();
+            }
+          }
+        }
+      }
+    },
     watchEventSample(sample: number) {
       if (activeEvent) {
         activeEventSample = sample;
@@ -1369,6 +1466,11 @@ export function attachRuntimeInput(
   });
 
   function lateBlockedPrepare(owner: number, visibilityChanged: boolean): null | undefined {
+    if (isActiveEventBlocking() || (tentativeBlocked && sampleEventId === hoverSample)) {
+      preparedHoverRevision = -1;
+      preparedHoverSample = -1;
+      return undefined;
+    }
     return trackedOwnsHover() &&
       owner === generation &&
       preparedHoverRevision === hover.revision &&
@@ -1389,7 +1491,13 @@ export function attachRuntimeInput(
         settledHoverSample !== hoverSample ||
         (pointerKnown &&
           !(tentativeBlocked && sampleEventId === hoverSample) &&
-          proposed === undefined)
+          (proposed === undefined ||
+            (!isActiveEventBlocking() &&
+              sampleEventId === hoverSample &&
+              sampleEventMode === 0 &&
+              hover.revision - generation === sampleEventToken &&
+              Boolean(sampleEventRef?.deref()?.defaultPrevented) &&
+              needsHover(null))))
       );
     },
     recordHover(id, settle, hidden) {
@@ -1449,18 +1557,22 @@ export function attachRuntimeInput(
       hover.pending = settledHoverSample !== hoverSample;
     },
     prepareHover(candidate, detail, visibilityChanged) {
+      preparedHoverRevision = -1;
+      preparedHoverSample = -1;
       const blocked = syncActiveEvent();
-      preparedHoverRevision = hover.revision;
-      preparedHoverSample = hoverSample;
       if (!pointerKnown) {
         if (isActiveEventBlocking()) {
           return undefined;
         }
+        preparedHoverRevision = hover.revision;
+        preparedHoverSample = hoverSample;
         return hover.pending && (visibilityChanged || needsHover(null)) ? null : undefined;
       }
       if (blocked) {
         return undefined;
       }
+      preparedHoverRevision = hover.revision;
+      preparedHoverSample = hoverSample;
       const owner = generation;
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
         if (syncActiveEvent()) {

@@ -3493,6 +3493,7 @@ export function installEngine(
           zoomAt: zoomFromPointer,
           pinchAt: pinchFromPointer,
           view: presentedView,
+          displayedView: () => (shown && backend?.state === 'ready' ? presented : null),
           presentedView: () =>
             shown && shownShape === shapeRevision && backend?.state === 'ready' ? presented : null,
           frameId: () => sample.frameId,
