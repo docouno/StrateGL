@@ -313,11 +313,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let deferMotion = 0;
   let deferGen = 0;
   let deferToken = 0;
-  type ForeignShadowCapture = {
+  type ShadowCaptureEntry = {
     readonly holder: WeakRef<Node>;
     readonly root: WeakRef<ShadowRoot>;
   };
-  let foreignShadowCaptures: Map<number, ForeignShadowCapture> | undefined;
+  let foreignShadowCaptures: Map<number, ShadowCaptureEntry> | undefined;
+  let ownChildCaptures: Map<number, ShadowCaptureEntry> | undefined;
   let foreignHostCaptures: Map<number, WeakRef<Node>> | undefined;
   let lastClosedGotCapture: WeakRef<Event> | undefined;
   let lastClearedLostCapture: WeakRef<Event> | undefined;
@@ -1089,13 +1090,40 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     return false;
   }
 
-  function isLiveShadowCapture(entry: ForeignShadowCapture): boolean {
+  function isLiveShadowCapture(entry: ShadowCaptureEntry): boolean {
     const root = entry.root.deref();
     if (!root || !findShadowRoot(root)?.trackPointer || !isAncestorRootOfSurface(root)) {
       return false;
     }
     const holder = entry.holder.deref();
     return Boolean(holder && (holder as HTMLElement).isConnected && holderInRoot(holder, root));
+  }
+
+  function isLiveOwnChildCapture(entry: ShadowCaptureEntry): boolean {
+    const root = entry.root.deref();
+    if (!root || !findShadowRoot(root)?.trackPointer || !isAncestorRootOfSurface(root)) {
+      return false;
+    }
+    const holder = entry.holder.deref();
+    return Boolean(holder && (holder as HTMLElement).isConnected);
+  }
+
+  function mountedSurfaceAt(hit: Node | null, stopRoot: Node): HTMLElement | null {
+    let current: Node | null = hit;
+    while (current && current !== stopRoot) {
+      if (current === surface) {
+        return surface;
+      }
+      if (mountedSurfaces.has(current as HTMLElement)) {
+        return current as HTMLElement;
+      }
+      if (current instanceof view.Element && current.assignedSlot) {
+        current = current.assignedSlot;
+      } else {
+        current = current instanceof view.ShadowRoot ? current.host : current.parentNode;
+      }
+    }
+    return null;
   }
 
   function isAncestorShadowHost(target: EventTarget | null, holder: Node): boolean {
@@ -1143,6 +1171,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         foreignShadowCaptures!.delete(id);
       }
     }
+    const ownCap = ownChildCaptures?.get(id);
+    if (ownCap) {
+      const holder = ownCap.holder.deref();
+      if (
+        onDoc ||
+        !holder ||
+        !(holder as HTMLElement).isConnected ||
+        holder === target ||
+        isAncestorShadowHost(target, holder)
+      ) {
+        ownChildCaptures!.delete(id);
+      }
+    }
     const hostCap = foreignHostCaptures?.get(id);
     if (hostCap) {
       const holder = hostCap.deref();
@@ -1163,6 +1204,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       for (const [pid, entry] of foreignShadowCaptures) {
         if (!isLiveShadowCapture(entry)) {
           foreignShadowCaptures.delete(pid);
+        }
+      }
+    }
+    if (ownChildCaptures) {
+      for (const [pid, entry] of ownChildCaptures) {
+        if (!isLiveOwnChildCapture(entry)) {
+          ownChildCaptures.delete(pid);
         }
       }
     }
@@ -1216,34 +1264,24 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             return 'miss';
           }
         }
-        if (!isHost) {
+        if (hasOtherSurfaceCapture(view, event.pointerId, surface)) {
+          ownChildCaptures?.delete(event.pointerId);
           return 'defer-tentative';
         }
-        const pointInSurface = (): boolean => {
-          if (
-            surfaceRoot instanceof view.ShadowRoot &&
-            typeof surfaceRoot.elementFromPoint === 'function'
-          ) {
-            const hit = surfaceRoot.elementFromPoint(event.clientX, event.clientY);
-            return (
-              hit !== null &&
-              ((typeof surface.contains === 'function' && surface.contains(hit)) ||
-                nodeInSurface(hit))
-            );
+        const ownEntry = ownChildCaptures?.get(event.pointerId);
+        if (ownEntry) {
+          if (!isLiveOwnChildCapture(ownEntry)) {
+            ownChildCaptures!.delete(event.pointerId);
+          } else {
+            return isHost ? 'tentative' : 'defer-tentative';
           }
-          return true;
-        };
-        const pointOverSurfaceRect = (): boolean =>
-          containsPoint(event.clientX, event.clientY, surface.getBoundingClientRect());
-        if (hasOtherSurfaceCapture(view, event.pointerId, surface)) {
-          return pointInSurface() || pointOverSurfaceRect() ? 'defer-tentative' : 'defer';
         }
         const foreignEntry = foreignShadowCaptures?.get(event.pointerId);
         if (foreignEntry) {
           if (!isLiveShadowCapture(foreignEntry)) {
             foreignShadowCaptures!.delete(event.pointerId);
           } else if (mountedSurfaces.has(foreignEntry.holder.deref() as HTMLElement)) {
-            return pointInSurface() || pointOverSurfaceRect() ? 'defer-tentative' : 'defer';
+            return 'defer-tentative';
           } else {
             return 'miss';
           }
@@ -1272,11 +1310,23 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
           ancestor = host.getRootNode();
         }
-        return pointInSurface()
-          ? 'tentative'
-          : pointOverSurfaceRect()
-            ? 'defer-tentative'
-            : 'defer';
+        let hitOwner: HTMLElement | null = null;
+        if (
+          surfaceRoot instanceof view.ShadowRoot &&
+          typeof surfaceRoot.elementFromPoint === 'function'
+        ) {
+          hitOwner = mountedSurfaceAt(
+            surfaceRoot.elementFromPoint(event.clientX, event.clientY),
+            surfaceRoot,
+          );
+        }
+        if (hitOwner !== null && hitOwner !== surface) {
+          return 'defer';
+        }
+        if (!isHost) {
+          return 'defer-tentative';
+        }
+        return hitOwner === surface ? 'tentative' : 'defer-tentative';
       }
       node = node.host.getRootNode();
     }
@@ -1473,8 +1523,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (inSurface) {
       foreignShadowCaptures?.delete(ptr.pointerId);
       foreignHostCaptures?.delete(ptr.pointerId);
+      if (target !== surface) {
+        (ownChildCaptures ??= new Map()).set(ptr.pointerId, {
+          holder: new WeakRef(target),
+          root: rootRef,
+        });
+      } else {
+        ownChildCaptures?.delete(ptr.pointerId);
+      }
       return;
     }
+    ownChildCaptures?.delete(ptr.pointerId);
     (foreignShadowCaptures ??= new Map()).set(ptr.pointerId, {
       holder: new WeakRef(target),
       root: rootRef,
@@ -1485,12 +1544,18 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     ? (event: Event): void => {
         const ptr = event as PointerEvent;
         const entry = foreignShadowCaptures?.get(ptr.pointerId);
-        if (!entry) {
-          return;
+        if (entry) {
+          const holder = entry.holder.deref();
+          if (!holder || holder === ptr.target || isAncestorShadowHost(ptr.target, holder)) {
+            foreignShadowCaptures!.delete(ptr.pointerId);
+          }
         }
-        const holder = entry.holder.deref();
-        if (!holder || holder === ptr.target || isAncestorShadowHost(ptr.target, holder)) {
-          foreignShadowCaptures!.delete(ptr.pointerId);
+        const ownEntry = ownChildCaptures?.get(ptr.pointerId);
+        if (ownEntry) {
+          const holder = ownEntry.holder.deref();
+          if (!holder || holder === ptr.target || isAncestorShadowHost(ptr.target, holder)) {
+            ownChildCaptures!.delete(ptr.pointerId);
+          }
         }
       }
     : undefined;
@@ -1575,6 +1640,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         shadowRoots.length = 0;
         foreignShadowCaptures?.clear();
+        ownChildCaptures?.clear();
         foreignHostCaptures?.clear();
       }
       return;
@@ -1603,6 +1669,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     if (outermostClosed < 0) {
       foreignShadowCaptures?.clear();
+      ownChildCaptures?.clear();
       foreignHostCaptures?.clear();
     }
     for (let i = 0; i < next.length; i++) {
@@ -4989,6 +5056,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           !mountedSurfaces.has(target as HTMLElement) &&
           contactIndex(event.pointerId) < 0
         ) {
+          ownChildCaptures?.delete(event.pointerId);
           (foreignHostCaptures ??= new Map()).set(event.pointerId, new WeakRef(target));
         }
       },
@@ -5197,6 +5265,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       deferKind = 0;
       deferEventRef = undefined;
       foreignShadowCaptures?.clear();
+      ownChildCaptures?.clear();
       foreignHostCaptures?.clear();
       lastClosedGotCapture = undefined;
       lastClearedLostCapture = undefined;
