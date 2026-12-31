@@ -2683,6 +2683,67 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
+  function settleEndedMoveHover(
+    event: PointerEvent,
+    intent: number | undefined,
+    sample: number | undefined,
+    preMotion: number | undefined,
+    preGen: number | undefined,
+    allowEnding = false,
+    endingContact?: Contact,
+    held = false,
+  ): void {
+    if (
+      disposed ||
+      !pointer ||
+      contacts.length > 0 ||
+      event.pointerType === 'touch' ||
+      pointer.hoverSample !== sample ||
+      (preMotion !== undefined && pointer.motionSeq !== preMotion)
+    ) {
+      return;
+    }
+    const rejected = event.defaultPrevented || !acceptsSurfacePointer(event, view);
+    if (
+      disposed ||
+      contacts.length > 0 ||
+      pointer.hoverSample !== sample ||
+      (preMotion !== undefined && pointer.motionSeq !== preMotion)
+    ) {
+      return;
+    }
+    const sameToken =
+      preGen !== undefined && intent !== undefined && pointer.hoverToken === intent - preGen;
+    const sameIntent = pointer.hoverRevision === intent || sameToken;
+    if (rejected) {
+      if (sameIntent) {
+        pointer.clearHover(undefined, undefined, !pointer.active);
+      } else {
+        pointer.rejectMotion();
+      }
+      return;
+    }
+    if (
+      !pointer.active ||
+      (allowEnding &&
+        ending !== undefined &&
+        endingContact === ending &&
+        pointer.gestureToken === endingToken)
+    ) {
+      if (sameIntent) {
+        reportHover(event, held, false, pointer.hoverRevision, sample, preMotion);
+      } else {
+        reportHover(event, held, true, undefined, sample, preMotion);
+      }
+    } else if (held || event.buttons === 0) {
+      if (sameIntent) {
+        pointer.hover(event, held, false, false);
+      } else {
+        pointer.rememberPosition(event.clientX, event.clientY, event);
+      }
+    }
+  }
+
   function move(event: PointerEvent): void {
     pointer?.confirmEvent(event);
     const prior = cancelHover?.get(event);
@@ -2709,88 +2770,31 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         } else if (
           index < 0 &&
           (armedLastSeq === armedPrior.seq || armedLastSeq === 0) &&
-          pointer &&
-          contacts.length === 0 &&
-          event.pointerType !== 'touch' &&
-          event.buttons === 0 &&
-          pointer.hoverSample === armedPrior.hoverSample &&
-          pointer.motionSeq === armedPrior.motionSeq
+          event.buttons === 0
         ) {
-          const sameToken = pointer.hoverToken === armedPrior.hoverRevision - armedPrior.generation;
-          const sameIntent = pointer.hoverRevision === armedPrior.hoverRevision || sameToken;
-          if (event.defaultPrevented || !acceptsSurfacePointer(event, view)) {
-            if (sameIntent) {
-              pointer.clearHover(undefined, undefined, !pointer.active);
-            } else {
-              pointer.rejectMotion();
-            }
-          } else if (pointer.active) {
-            if (sameIntent) {
-              pointer.hover(event, false, false, false);
-            } else {
-              pointer.rememberPosition(event.clientX, event.clientY, event);
-            }
-          } else if (sameIntent) {
-            reportHover(
-              event,
-              false,
-              false,
-              pointer.hoverRevision,
-              armedPrior.hoverSample,
-              armedPrior.motionSeq,
-            );
-          } else {
-            reportHover(
-              event,
-              false,
-              true,
-              undefined,
-              armedPrior.hoverSample,
-              armedPrior.motionSeq,
-            );
-          }
+          settleEndedMoveHover(
+            event,
+            armedPrior.hoverRevision,
+            armedPrior.hoverSample,
+            armedPrior.motionSeq,
+            armedPrior.generation,
+          );
         }
         return;
       }
     }
     if (index < 0) {
       if (prior) {
-        if (
-          prior.hadContact &&
-          pointer &&
-          contacts.length === 0 &&
-          event.pointerType !== 'touch' &&
-          pointer.hoverSample === sample &&
-          pointer.motionSeq === preMotion
-        ) {
-          const rejected = event.defaultPrevented || !acceptsSurfacePointer(event, view);
-          if (
-            disposed ||
-            contacts.length > 0 ||
-            pointer.hoverSample !== sample ||
-            pointer.motionSeq !== preMotion
-          ) {
-            return;
-          }
-          if (rejected) {
-            if (
-              pointer.hoverRevision === intent ||
-              (prior.generation !== undefined &&
-                intent !== undefined &&
-                pointer.hoverToken === intent - prior.generation)
-            ) {
-              pointer.clearHover(undefined, undefined, !pointer.active);
-            } else {
-              pointer.rejectMotion();
-            }
-          } else if (
-            !pointer.active ||
-            (ending !== undefined &&
-              prior.contact === ending &&
-              pointer.gestureToken === endingToken)
-          ) {
-            reportHover(event, false, pointer.hoverRevision !== intent, intent, sample, preMotion);
-          }
+        if (prior.hadContact) {
+          settleEndedMoveHover(
+            event,
+            intent,
+            sample,
+            preMotion,
+            prior.generation,
+            true,
+            prior.contact,
+          );
         }
         return;
       }
@@ -2895,6 +2899,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     ) {
       return;
     }
+    const moveMotion = prior && prior.hoverSample === sample ? preMotion : pointer?.motionSeq;
+    const moveGen =
+      prior?.generation ?? (pointer ? pointer.hoverRevision - pointer.hoverToken : undefined);
     const evMoveSeq = prior ? (prior.pendingSeq ?? prior.moveSeq) : 0;
     if (evMoveSeq !== 0 && c.pendingMoveSeq === evMoveSeq) {
       c.pendingMoveSeq = 0;
@@ -2903,10 +2910,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       c.pendingMoveSeq = 0;
       press = null;
       if (c.action && !c.action.missMove()) {
+        settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
         return;
       }
       index = contacts.indexOf(c);
       if (index < 0) {
+        settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
         return;
       }
     }
@@ -2924,14 +2933,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const valid = usable(rect);
       index = contacts.indexOf(c);
       if (index < 0) {
+        settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
         return;
       }
       if (contacts.length > 1) {
         if (!prunePendingSiblings(c)) {
+          settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
           return;
         }
         index = contacts.indexOf(c);
         if (index < 0) {
+          settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
           return;
         }
       }
@@ -2947,6 +2959,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       index = contacts.indexOf(c);
       if (index < 0) {
+        settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
         return;
       }
       superseded = prior !== undefined && c.lastMoveSeq !== prior.moveSeq;
@@ -2987,6 +3000,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       updateScale(rect, true);
       index = contacts.indexOf(c);
       if (index < 0 || index > 1) {
+        if (index < 0 && !superseded) {
+          settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
+        }
         return;
       }
       superseded ||= prior !== undefined && c.lastMoveSeq !== prior.moveSeq;
@@ -2998,6 +3014,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             ? event.getCoalescedEvents?.()
             : undefined;
         if (contacts.length !== 1 || contacts[0] !== c) {
+          if (!superseded) {
+            settleEndedMoveHover(event, intent, sample, moveMotion, moveGen);
+          }
           return;
         }
         const movedNested =
@@ -3038,8 +3057,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             if (movedNested && contacts[0] === c) {
               flushPendingMove(c);
             }
-            if (!movedNested && contacts[0] === undefined && currentHover(intent, sample)) {
-              reportHover(event, true, false, intent, sample);
+            if (!movedNested && contacts[0] === undefined) {
+              settleEndedMoveHover(
+                event,
+                intent,
+                sample,
+                moveMotion,
+                moveGen,
+                false,
+                undefined,
+                true,
+              );
             }
             return;
           }
@@ -3054,6 +3082,35 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           press = null;
         }
         c.pendingMoveSeq = -1;
+      }
+      if (
+        !disposed &&
+        event.pointerType !== 'touch' &&
+        pointer &&
+        pointer.hoverSample === sample &&
+        (moveMotion === undefined || pointer.motionSeq === moveMotion)
+      ) {
+        try {
+          const rejected = event.defaultPrevented || !acceptsSurfacePointer(event, view);
+          if (
+            rejected &&
+            !disposed &&
+            pointer.hoverSample === sample &&
+            (moveMotion === undefined || pointer.motionSeq === moveMotion)
+          ) {
+            const sameToken =
+              moveGen !== undefined &&
+              intent !== undefined &&
+              pointer.hoverToken === intent - moveGen;
+            if (pointer.hoverRevision === intent || sameToken) {
+              pointer.clearHover(undefined, undefined, !pointer.active);
+            } else {
+              pointer.rejectMotion();
+            }
+          }
+        } catch {
+          // Preserve the original failure from move probes.
+        }
       }
       throw error;
     }
@@ -4590,6 +4647,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         const hoverSample = pointer.hoverSample;
         const motionSeq = pointer.motionSeq;
         const generation = hoverRevision - pointer.hoverToken;
+        const entryToken = pointer.gestureToken;
         const hadStart = startingId === id;
         const initialContact = hadStart
           ? undefined
@@ -4615,21 +4673,25 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             !disposed &&
             !hadStart &&
             initialContact === undefined &&
-            !pointer.active &&
             contacts.length === 0 &&
             !ending &&
             pointerType !== 'touch' &&
-            event.buttons === 0
+            event.buttons === 0 &&
+            (!pointer.active || pointer.gestureToken !== entryToken)
           ) {
-            recordIdleCapture(
-              1,
-              event,
-              hoverRevision,
-              hoverSample,
-              motionSeq,
-              generation,
-              pointer.gestureToken,
-            );
+            try {
+              recordIdleCapture(
+                1,
+                event,
+                hoverRevision,
+                hoverSample,
+                motionSeq,
+                generation,
+                entryToken,
+              );
+            } catch {
+              // Preserve the original failure from pending-down invalidation.
+            }
           }
         }
         if (disposed) {
@@ -4643,6 +4705,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             hoverRevision,
             hoverSample,
             motionSeq,
+            generation,
             hadContact: true,
           });
           interruptStart(id);
@@ -4779,7 +4842,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               hoverRevision,
               hoverSample,
               motionSeq,
-              generation: hoverRevision - pointer.hoverToken,
+              generation,
               hadContact: true,
               tracked: true,
             };
@@ -4804,7 +4867,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             );
           } else {
             contact.lastMoveSeq = mseq;
-            const generation = hoverRevision - pointer.hoverToken;
             const tracked = contact !== ending && contacts.length === 1 && pointerType !== 'touch';
             if (tracked) {
               pointer.trackEvent(event, hoverSample);
@@ -4909,7 +4971,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             hoverRevision,
             hoverSample,
             motionSeq,
-            generation: hoverRevision - pointer.hoverToken,
+            generation,
           };
           (armedMoves ??= new WeakMap()).set(event, record);
           const armedHit = classifySurfaceEvent(event);
@@ -4961,6 +5023,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             hoverRevision,
             hoverSample,
             motionSeq,
+            generation,
             hadContact: initialContact !== undefined,
           });
         }
@@ -5000,21 +5063,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             !disposed &&
             !hadStart &&
             initialContact === undefined &&
-            !pointer.active &&
             contacts.length === 0 &&
             !ending &&
             event.pointerType !== 'touch' &&
-            event.buttons === 0
+            event.buttons === 0 &&
+            (!pointer.active || pointer.gestureToken !== token)
           ) {
-            recordIdleCapture(
-              2,
-              event,
-              hoverRevision,
-              hoverSample,
-              motionSeq,
-              generation,
-              pointer.gestureToken,
-            );
+            try {
+              recordIdleCapture(2, event, hoverRevision, hoverSample, motionSeq, generation, token);
+            } catch {
+              // Preserve the original failure from pending-down invalidation.
+            }
           }
         }
         if (disposed) {
@@ -5410,8 +5469,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             !event.metaKey
           ) {
             if (contacts.length > 0) {
-              pruneLostPendingContacts();
-              if (disposed || pointer.active) {
+              try {
+                pruneLostPendingContacts();
+              } catch (error) {
+                if (!disposed && pointer.active) {
+                  (secondaryDown ??= new WeakSet()).add(event);
+                }
+                throw error;
+              }
+              if (disposed) {
+                return;
+              }
+              if (pointer.active) {
+                (secondaryDown ??= new WeakSet()).add(event);
                 return;
               }
             }
@@ -5490,8 +5560,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             !event.metaKey
           ) {
             if (contacts.length > 0) {
-              pruneLostPendingContacts();
-              if (disposed || pointer.active) {
+              try {
+                pruneLostPendingContacts();
+              } catch (error) {
+                if (!disposed && pointer.active) {
+                  (secondaryDown ??= new WeakSet()).add(event);
+                }
+                throw error;
+              }
+              if (disposed) {
+                return;
+              }
+              if (pointer.active) {
+                (secondaryDown ??= new WeakSet()).add(event);
                 return;
               }
             }

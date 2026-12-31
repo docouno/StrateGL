@@ -250,7 +250,18 @@ export function attachRuntimeInput(
       }
       if (tracked?.defaultPrevented) {
         if (sampleEventMode === 0) {
+          const wasKnown = pointerKnown;
           pointerKnown = false;
+          if (!activeEvent) {
+            if (hover.revision - generation === sampleEventToken) {
+              if (wasKnown) {
+                settledHoverSample = -1;
+                hover.pending = true;
+              }
+            } else {
+              hover.pending = settledHoverSample !== hoverSample;
+            }
+          }
           return true;
         }
         if (sampleEventMode === 1 || hover.revision - generation !== sampleEventToken) {
@@ -458,17 +469,21 @@ export function attachRuntimeInput(
   }
 
   function refreshHover(): void {
+    const wasKnown = pointerKnown;
     const blocked = syncActiveEvent();
     const intent = hover.revision;
     const owner = generation;
     const sample = hoverSample;
-    if (
-      disposed ||
-      !pointerKnown ||
-      blocked ||
-      !options.view() ||
-      isHoverStale(owner, intent, sample)
-    ) {
+    if (disposed) {
+      return;
+    }
+    if (blocked) {
+      if (wasKnown) {
+        finishBlockedRefresh(owner, intent, sample);
+      }
+      return;
+    }
+    if (!pointerKnown || !options.view() || isHoverStale(owner, intent, sample)) {
       return;
     }
     hover.pending = true;
@@ -481,12 +496,15 @@ export function attachRuntimeInput(
         finishBlockedRefresh(owner, intent, sample);
         return;
       }
-      if (
-        !isHoverStale(owner, intent, sample) &&
-        options.view() &&
-        !isHoverStale(owner, intent, sample)
-      ) {
-        publishHover(null, sample);
+      if (!isHoverStale(owner, intent, sample)) {
+        const currentView = options.view();
+        if (syncActiveEvent()) {
+          finishBlockedRefresh(owner, intent, sample);
+          return;
+        }
+        if (currentView && !isHoverStale(owner, intent, sample)) {
+          publishHover(null, sample);
+        }
       }
       return;
     }
@@ -495,28 +513,28 @@ export function attachRuntimeInput(
       finishBlockedRefresh(owner, intent, sample);
       return;
     }
-    if (
-      isHoverStale(owner, intent, sample) ||
-      !options.canPick() ||
-      isHoverStale(owner, intent, sample)
-    ) {
+    if (isHoverStale(owner, intent, sample)) {
+      return;
+    }
+    const pickable = options.canPick();
+    if (syncActiveEvent()) {
+      finishBlockedRefresh(owner, intent, sample);
+      return;
+    }
+    if (!pickable || isHoverStale(owner, intent, sample)) {
       // Keep the last proposal so a transient resize stays silent.
       return;
     }
-    if (syncActiveEvent()) {
-      finishBlockedRefresh(owner, intent, sample);
-      return;
-    }
     const hit = resolve('displayed', x, y, needsHover);
-    if (
-      isHoverStale(owner, intent, sample) ||
-      !options.canResolve() ||
-      isHoverStale(owner, intent, sample)
-    ) {
+    if (isHoverStale(owner, intent, sample)) {
       return;
     }
+    const resolvable = options.canResolve();
     if (syncActiveEvent()) {
       finishBlockedRefresh(owner, intent, sample);
+      return;
+    }
+    if (!resolvable || isHoverStale(owner, intent, sample)) {
       return;
     }
     if (hit) {
@@ -1253,6 +1271,7 @@ export function attachRuntimeInput(
       // Consumption revokes the location. Only the original hover
       // intent can still publish an exit for this sample.
       pointerKnown = false;
+      hover.pending = settledHoverSample !== hoverSample;
       clearTrackedEvent();
       if (x !== undefined && y !== undefined && placement.active) {
         placement.hover(x, y, false);
@@ -1321,7 +1340,7 @@ export function attachRuntimeInput(
       owner === generation &&
       preparedHoverRevision === hover.revision &&
       preparedHoverSample === hoverSample &&
-      (hover.pending || visibilityChanged || needsHover(null))
+      (visibilityChanged || needsHover(null))
       ? null
       : undefined;
   }
@@ -1401,6 +1420,9 @@ export function attachRuntimeInput(
       preparedHoverRevision = hover.revision;
       preparedHoverSample = hoverSample;
       if (!pointerKnown) {
+        if (blocked && !trackedOwnsHover()) {
+          return undefined;
+        }
         return hover.pending && (visibilityChanged || needsHover(null)) ? null : undefined;
       }
       if (blocked) {
