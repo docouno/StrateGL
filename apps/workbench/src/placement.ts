@@ -248,7 +248,7 @@ export function createPlacementDemo(
     selected,
     setEditing(enabled: boolean) {
       editing = enabled;
-      if (!enabled && active) {
+      if (!enabled) {
         editor?.cancel();
       }
     },

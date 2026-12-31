@@ -1203,7 +1203,21 @@ function createAccessibility(
     let node = surface.getRootNode();
     while (node instanceof view.ShadowRoot) {
       if (node.mode === 'closed' && path[0] === node.host) {
-        return !pathHasControl(path, view) && (keys?.accepts(event) ?? true);
+        const ancestors: EventTarget[] = [];
+        let current: Node | null = surface;
+        while (current) {
+          ancestors.push(current);
+          if (current instanceof view.Element && current.assignedSlot) {
+            current = current.assignedSlot;
+          } else {
+            current = current instanceof view.ShadowRoot ? current.host : current.parentNode;
+          }
+        }
+        return (
+          !pathHasControl(ancestors, view) &&
+          !pathHasControl(path, view) &&
+          (keys?.accepts(event) ?? true)
+        );
       }
       node = node.host.getRootNode();
     }

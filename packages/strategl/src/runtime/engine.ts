@@ -587,6 +587,7 @@ export function installEngine(
   };
   let deferredPostFrame: DeferredPostFrame | undefined;
   let deferredContinueFrameId: number | null = null;
+  let deferredPostFrameDepth = 0;
 
   function clearDeferredPostFrame(): void {
     if (deferredPostFrame) {
@@ -642,7 +643,10 @@ export function installEngine(
         continuous = true;
       } else if (!preparing) {
         continuous = false;
-        deferredContinueFrameId = shown && activePresentation.draining ? frameId : null;
+        deferredContinueFrameId =
+          shown && (activePresentation.draining || deferredPostFrame?.frameId === frameId)
+            ? frameId
+            : null;
       }
     }
   }
@@ -665,7 +669,12 @@ export function installEngine(
         sample.frameId === pending.frameId
       ) {
         notified = true;
-        activeNotify?.(pending.frameId);
+        deferredPostFrameDepth++;
+        try {
+          activeNotify?.(pending.frameId);
+        } finally {
+          deferredPostFrameDepth--;
+        }
       }
     } finally {
       endDeferredPostFrame(pending);
@@ -691,7 +700,12 @@ export function installEngine(
         sample.frameId === pending.frameId
       ) {
         flushed = true;
-        activeInput.flush();
+        deferredPostFrameDepth++;
+        try {
+          activeInput.flush();
+        } finally {
+          deferredPostFrameDepth--;
+        }
       }
     } finally {
       endDeferredPostFrame(pending);
@@ -3094,6 +3108,7 @@ export function installEngine(
               }
               registerPack(renderer, next.world);
             }
+            previous = null;
             next.install(renderer);
             if (current()) {
               bindInteraction();
@@ -4223,6 +4238,7 @@ export function installEngine(
           !deferredSurfaceFrame &&
           !preparing &&
           deferredPostFrame === undefined &&
+          deferredPostFrameDepth === 0 &&
           deferredContinueFrameId === null,
       });
     },

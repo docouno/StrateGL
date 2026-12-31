@@ -1444,6 +1444,35 @@ for (const [drawer, width, height, scroll] of [
   });
 }
 
+test('keeps Assets specimen list steady when previewing and committing a swap at 697×640', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 697, height: 640 });
+  await openApp(page, plan + '&drawer=assets');
+  const list = page.locator('.specimen-list');
+  const beforeBox = await list.boundingBox();
+  expect(beforeBox).not.toBeNull();
+  const { floor } = points(await frame(page));
+  await drag(page, floor(1, 1), floor(3, 1));
+  const feedback = page.locator('.panel > .placement-feedback [role="status"]');
+  await expect(feedback).toContainText('Swap · A → (3, 1)');
+  await expect(feedback).toContainText('B → (1, 1)');
+  const duringBox = await list.boundingBox();
+  expect(duringBox).toEqual(beforeBox);
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(feedback).toContainText('Swapped · A → (3, 1) Pinned');
+  await expect(feedback).toContainText('B → (1, 1) Automatic');
+  const places = await page.evaluate(() => ({
+    a: window.appTrace.readPlace!('A'),
+    b: window.appTrace.readPlace!('B'),
+  }));
+  expect(places).toEqual({
+    a: { slot: { explicitContainerId: 'Harbor', localU: 3, localV: 1 }, pinned: true },
+    b: { slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 }, pinned: false },
+  });
+});
+
 for (const drawer of ['Assets', 'Controls']) {
   test(`keeps the conflict and focused Reset visible with ${drawer} open`, async ({ page }) => {
     await page.setViewportSize({ width: 760, height: 240 });

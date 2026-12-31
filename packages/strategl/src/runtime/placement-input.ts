@@ -2200,7 +2200,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (
         s &&
         current(s) &&
-        (!s.releaseEventActive || s.releaseEventActive()) &&
+        (s.phase !== 'released' || (releaseValid(s, s.releaseEventActive) && current(s))) &&
         participantVisible(input, s, camera, view, detail, () => current(s), true)
       ) {
         if (s.revoked) {
@@ -2267,7 +2267,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!s) {
         return;
       }
-      if (!current(s)) {
+      if (
+        !current(s) ||
+        (s.phase === 'released' &&
+          resolving !== s &&
+          (!releaseValid(s, s.releaseEventActive) || !current(s)))
+      ) {
         finish(s, 'cancelled');
       } else if (s.revoked && resolving !== s) {
         s.revokedX = s.x;

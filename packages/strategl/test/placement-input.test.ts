@@ -63,6 +63,7 @@ function mountInput(
     onView: undefined as (() => void) | undefined,
     onSample: undefined as (() => void) | undefined,
     isExposed: undefined as ((x: number, y: number) => boolean) | undefined,
+    withinRadius: undefined as (() => boolean) | undefined,
     canPick: () => true,
     focus: () => true,
     onPreview: (p: PlacementPreview | null) => {
@@ -179,6 +180,7 @@ function mountInput(
           : null,
       sample: pick,
       owns: () => host.visible,
+      withinRadius: () => host.withinRadius?.() ?? true,
       remember: () => 0,
       preview(deliver) {
         deliver();
@@ -24369,13 +24371,16 @@ it('classifies non-captured slotted children and open-to-closed shadow captures 
   }
 });
 
-it('honors pointerup defaultPrevented across DeferredRelease, direct drag-release, deferred next-frame release, and travel sample', () => {
+it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, direct/deferred release, flush, and travel sample', () => {
   for (const mode of [
     'deferred-release',
     'direct-drag-release',
     'deferred-next-frame-release',
     'deferred-next-frame-late-prevent',
     'travel-sample-prevented',
+    'drag-release-sample-prevented',
+    'deferred-choice-scale-invalidated',
+    'deferred-choice-late-scale-flush',
   ] as const) {
     const { host, press, captureRelease, editor, input, frame, events, renderer, camera } =
       exchangeInput();
@@ -24387,6 +24392,47 @@ it('honors pointerup defaultPrevented across DeferredRelease, direct drag-releas
       onCanMove?.();
       return true;
     };
+
+    if (
+      mode === 'deferred-choice-scale-invalidated' ||
+      mode === 'deferred-choice-late-scale-flush'
+    ) {
+      if (mode === 'deferred-choice-late-scale-flush') {
+        frame(0);
+      }
+      expect(editor.begin('n0')).toEqual({ ok: true });
+      const c = press(330, 330)!;
+      expect(input.active).toBe(true);
+      let scaled = false;
+      host.withinRadius = () => !scaled;
+      c.release(333, 330, false, captureRelease(c, 333, 330), 'remember', false, undefined, {
+        dx: 3,
+        dy: 0,
+        width: 600,
+        height: 600,
+        scaleX: 1,
+        scaleY: 1,
+      });
+      expect(input.active).toBe(true);
+      events.length = 0;
+      if (mode === 'deferred-choice-scale-invalidated') {
+        scaled = true;
+        expect(frame()).toBe(0);
+      } else {
+        input.prepare(renderer, camera, undefined, Infinity, 'full');
+        input.commit();
+        scaled = true;
+        input.flush();
+      }
+      expect(editor.revision).toBe(0);
+      expect(input.active).toBe(false);
+      expect(events.some((e) => e !== null && e !== 'change' && e.reason === null)).toBe(false);
+      continue;
+    }
+
+    if (mode === 'deferred-next-frame-late-prevent') {
+      frame(0);
+    }
     const p = press(210, 210)!;
     expect(input.active).toBe(true);
     events.length = 0;
@@ -24412,16 +24458,27 @@ it('honors pointerup defaultPrevented across DeferredRelease, direct drag-releas
       // late preventDefault() before the next frame must suppress the marker and cancel without commit.
       p.release(330, 330, true, captureRelease(p, 330, 330), 'remember', false, () => !prevented);
       expect(input.active).toBe(true);
+      events.length = 0;
       prevented = true;
       expect(frame()).toBe(0);
     } else if (mode === 'deferred-next-frame-late-prevent') {
-      // Late preventDefault() between commit() and flush() -> accept() must still cancel without commit.
+      // Budget recovers from 0 to Infinity on the deferred frame, then late preventDefault() runs
+      // between commit() and flush(): flush() must cancel without emitting a valid preview.
       p.release(330, 330, true, captureRelease(p, 330, 330), 'remember', false, () => !prevented);
       expect(input.active).toBe(true);
+      events.length = 0;
       input.prepare(renderer, camera, undefined, Infinity, 'full');
       input.commit();
       prevented = true;
       input.flush();
+    } else if (mode === 'drag-release-sample-prevented') {
+      p.move(260, 210, true);
+      events.length = 0;
+      const adm = captureRelease(p, 330, 330);
+      host.onSample = () => {
+        prevented = true;
+      };
+      p.release(330, 330, true, adm, 'remember', false, () => !prevented);
     } else {
       const adm = captureRelease(p, 330, 330);
       host.onSample = () => {
@@ -24433,8 +24490,6 @@ it('honors pointerup defaultPrevented across DeferredRelease, direct drag-releas
 
     expect(editor.revision).toBe(0);
     expect(input.active).toBe(false);
-    if (mode !== 'deferred-next-frame-release' && mode !== 'deferred-next-frame-late-prevent') {
-      expect(events.some((e) => e !== null && e !== 'change' && e.reason === null)).toBe(false);
-    }
+    expect(events.some((e) => e !== null && e !== 'change' && e.reason === null)).toBe(false);
   }
 });

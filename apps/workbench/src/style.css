@@ -365,9 +365,10 @@ main:has(> .placement-panel) {
   gap: 10px;
   margin: 12px 0 16px;
 }
-/* Keep the panel clear of the same map points as a one-line hint
+/* Keep the panel and Assets list clear of layout shifts as a one-line hint
    becomes a pair of destinations under a stationary pointer. */
-.placement-panel .placement-feedback [role='status'] span {
+.placement-panel .placement-feedback [role='status'] span,
+.panel > .placement-feedback [role='status'] span {
   min-height: 2lh;
 }
 /* Keep the focus ring and the surrounding row clear of the scroll edge. */
