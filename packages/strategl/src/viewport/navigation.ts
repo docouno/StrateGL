@@ -1757,7 +1757,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           }
         }
       }
-      pointer.confirmEvent(ptr);
       return;
     }
     if (mayEnterDeeperRoot(root, target, path)) {
@@ -2205,6 +2204,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       pruneLostPendingContacts();
       if (disposed) {
         return;
+      }
+      if (pointer?.active) {
+        (secondaryDown ??= new WeakSet()).add(event);
       }
     }
     if (contactIndex(id) >= 0) {
@@ -2658,9 +2660,41 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     flushArmedMove();
+    if (
+      disposed ||
+      contacts.length > 0 ||
+      pointer.hoverSample !== capSample ||
+      pointer.motionSeq !== capMotion
+    ) {
+      return;
+    }
+    const postGen = pointer.hoverRevision - pointer.hoverToken === capGen;
+    const postIntent = postGen
+      ? pointer.hoverRevision === capRev
+      : pointer.hoverToken === capRev - capGen;
+    if (pointer.gestureToken !== capToken) {
+      if (blocked || event.defaultPrevented) {
+        if (postIntent) {
+          pointer.clearHover(undefined, undefined, !pointer.active);
+        } else {
+          pointer.rejectMotion();
+        }
+      } else if (pointer.active) {
+        if (postIntent) {
+          pointer.hover(event, false, false, false);
+        } else {
+          pointer.rememberPosition(event.clientX, event.clientY, event);
+        }
+      } else if (postIntent) {
+        reportHover(event, false, false, pointer.hoverRevision, capSample, capMotion);
+      } else {
+        reportHover(event, false, true, undefined, capSample, capMotion);
+      }
+      return;
+    }
     const mouse = event.pointerType === 'mouse';
     if (blocked || event.defaultPrevented) {
-      if (sameIntent) {
+      if (postIntent) {
         pointer.clearHover(
           mouse ? event.clientX : undefined,
           mouse ? event.clientY : undefined,
@@ -2669,14 +2703,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       } else {
         pointer.rejectMotion(mouse ? event.clientX : undefined, mouse ? event.clientY : undefined);
       }
-    } else if (sameGen) {
-      reportHover(event, false, !sameIntent, capRev, capSample, capMotion);
+    } else if (postGen) {
+      reportHover(event, false, !postIntent, capRev, capSample, capMotion);
     } else {
       reportHover(
         event,
         false,
-        !sameIntent,
-        sameIntent ? pointer.hoverRevision : undefined,
+        !postIntent,
+        postIntent ? pointer.hoverRevision : undefined,
         capSample,
         capMotion,
       );
@@ -2737,7 +2771,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
     } else if (held || event.buttons === 0) {
       if (sameIntent) {
-        pointer.hover(event, held, false, false);
+        pointer.hover(event, false, false, false);
       } else {
         pointer.rememberPosition(event.clientX, event.clientY, event);
       }
@@ -5008,7 +5042,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             hoverSample,
             motionSeq,
             generation,
-            pointer.gestureToken,
+            entryToken,
           );
         } else if (
           initialContact !== undefined ||

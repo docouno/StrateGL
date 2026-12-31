@@ -150,6 +150,25 @@ export function attachRuntimeInput(
   let sampleEventToken = -1;
   let tentativeBlocked = false;
 
+  function isActiveEventBlocking(): boolean {
+    return Boolean(
+      activeEvent && activeEventSample === hoverSample && activeEvent.defaultPrevented,
+    );
+  }
+
+  function revokeBlockedPointer(owned: boolean, armOwned: boolean): void {
+    pointerKnown = false;
+    tentativeBlocked = false;
+    if (owned) {
+      if (armOwned) {
+        settledHoverSample = -1;
+        hover.pending = true;
+      }
+    } else {
+      hover.pending = settledHoverSample !== hoverSample;
+    }
+  }
+
   function trackEvent(event: PointerEvent, sample: number, mode: 0 | 1 | 2 = 0): void {
     if (event.type !== 'pointerdown') {
       if (sample !== hoverSample) {
@@ -161,10 +180,16 @@ export function attachRuntimeInput(
           sampleEventId === hoverSample &&
           (tentativeBlocked || (sampleEventMode === 0 && prev?.defaultPrevented))
         ) {
-          pointerKnown = false;
+          const owned = hover.revision - generation === sampleEventToken;
+          revokeBlockedPointer(
+            owned,
+            pointerKnown && sampleEventMode === 0 && Boolean(prev?.defaultPrevented),
+          );
         }
         tentativeBlocked = false;
         sampleEventToken = hover.revision - generation;
+      } else if (mode === 0) {
+        tentativeBlocked = false;
       }
       sampleEventRef = new WeakRef(event);
       sampleEventId = sample;
@@ -184,7 +209,8 @@ export function attachRuntimeInput(
     if (sampleEventRef?.deref() === event) {
       sampleEventMode = 0;
       if (sampleEventId === hoverSample && (tentativeBlocked || event.defaultPrevented)) {
-        pointerKnown = false;
+        const owned = hover.revision - generation === sampleEventToken;
+        revokeBlockedPointer(owned, pointerKnown && event.defaultPrevented);
         clearTrackedEvent();
       } else {
         tentativeBlocked = false;
@@ -229,9 +255,14 @@ export function attachRuntimeInput(
   }
 
   function syncActiveEvent(): boolean {
-    if (activeEvent && activeEventSample === hoverSample && activeEvent.defaultPrevented) {
-      pointerKnown = false;
-      tentativeBlocked = false;
+    if (isActiveEventBlocking()) {
+      const tracked = sampleEventRef?.deref();
+      if (tracked === activeEvent && sampleEventId === hoverSample && sampleEventMode === 0) {
+        revokeBlockedPointer(hover.revision - generation === sampleEventToken, pointerKnown);
+      } else {
+        pointerKnown = false;
+        tentativeBlocked = false;
+      }
       return true;
     }
     if (tentativeBlocked && sampleEventId === hoverSample) {
@@ -250,18 +281,7 @@ export function attachRuntimeInput(
       }
       if (tracked?.defaultPrevented) {
         if (sampleEventMode === 0) {
-          const wasKnown = pointerKnown;
-          pointerKnown = false;
-          if (!activeEvent) {
-            if (hover.revision - generation === sampleEventToken) {
-              if (wasKnown) {
-                settledHoverSample = -1;
-                hover.pending = true;
-              }
-            } else {
-              hover.pending = settledHoverSample !== hoverSample;
-            }
-          }
+          revokeBlockedPointer(hover.revision - generation === sampleEventToken, pointerKnown);
           return true;
         }
         if (sampleEventMode === 1 || hover.revision - generation !== sampleEventToken) {
@@ -447,7 +467,7 @@ export function attachRuntimeInput(
 
   function trackedOwnsHover(): boolean {
     return (
-      !activeEvent &&
+      !isActiveEventBlocking() &&
       !pointerKnown &&
       sampleEventId === hoverSample &&
       sampleEventMode === 0 &&
@@ -478,7 +498,7 @@ export function attachRuntimeInput(
       return;
     }
     if (blocked) {
-      if (wasKnown) {
+      if (wasKnown || hover.pending) {
         finishBlockedRefresh(owner, intent, sample);
       }
       return;
@@ -1033,7 +1053,7 @@ export function attachRuntimeInput(
       notifyPlacement && (!event || event.pointerType === 'mouse') ? placement.token : 0;
     const watchPrevent = Boolean(event && event.type !== 'pointerdown');
     let accepted: boolean;
-    let hasView: boolean;
+    let hasView = false;
     const prevEvent = activeEvent;
     const prevSample = activeEventSample;
     if (watchPrevent && event) {
@@ -1058,12 +1078,21 @@ export function attachRuntimeInput(
           sample === hoverSample &&
           motionSeq === afterMotion
         ) {
-          pointerKnown = false;
+          const owned = !keepHover && isCurrentHoverIntent(hoverToken, sample);
+          revokeBlockedPointer(owned, !hasView);
           clearTrackedEvent();
         }
       }
     }
     const prevented = Boolean(watchPrevent && event?.defaultPrevented);
+    if (!accepted && !disposed && sample === hoverSample && motionSeq === afterMotion) {
+      if (keepHover || !isCurrentHoverIntent(hoverToken, sample)) {
+        hover.pending = settledHoverSample !== hoverSample;
+      } else if (!hasView && captured) {
+        settledHoverSample = -1;
+        hover.pending = true;
+      }
+    }
     if (
       !hasView ||
       disposed ||
@@ -1097,6 +1126,7 @@ export function attachRuntimeInput(
       const stillActive = cancelPlacement && active && gesture === placement.token;
       const cleanup = (): void => {
         if (keepHover || !isCurrentHoverIntent(hoverToken, sample)) {
+          hover.pending = settledHoverSample !== hoverSample;
           if (stillActive) {
             placement.hover(x, y, false);
           }
@@ -1268,6 +1298,9 @@ export function attachRuntimeInput(
       return placement.token;
     },
     rejectMotion(x?: number, y?: number) {
+      if (disposed) {
+        return motionToken;
+      }
       // Consumption revokes the location. Only the original hover
       // intent can still publish an exit for this sample.
       pointerKnown = false;
@@ -1420,7 +1453,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = hover.revision;
       preparedHoverSample = hoverSample;
       if (!pointerKnown) {
-        if (blocked && !trackedOwnsHover()) {
+        if (isActiveEventBlocking()) {
           return undefined;
         }
         return hover.pending && (visibilityChanged || needsHover(null)) ? null : undefined;
