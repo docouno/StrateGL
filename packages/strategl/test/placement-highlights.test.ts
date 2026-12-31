@@ -985,6 +985,7 @@ test('tracks passive target highlights across a cross-chunk swap and undo', () =
   };
 
   // Scenario 1: passive target in chunk0, then hover moves into empty chunk1.
+  rec.highlights.syncTargetHighlights([]);
   rec.highlights.syncTargetHighlights(['n0']);
   expect(
     measureSets(() => {
