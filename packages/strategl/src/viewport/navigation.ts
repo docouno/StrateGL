@@ -5231,46 +5231,53 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
               const initialRect = surface.getBoundingClientRect();
               const hoverRevision = pointer.hoverRevision;
               const hoverSample = pointer.hoverSample;
-              const activeElement = focusScope().activeElement;
               const startFocusLoss = focusLossSeq;
+              let activeElement: Element | null = null;
               startingId = id;
-              let hit = false;
+              let hit: boolean;
               try {
-                watchFocus(() => {
+                hit = watchFocus((previous) => {
+                  activeElement = previous;
                   if (
-                    startingId === id &&
-                    !pointer.active &&
-                    !pointer.canEdit &&
-                    surfacePathTargets(event)
+                    startingId !== id ||
+                    pointer.active ||
+                    pointer.canEdit ||
+                    !surfacePathTargets(event)
                   ) {
-                    hit = true;
-                    pointer.captureTap(event, initialRect);
+                    return false;
                   }
+                  pointer.captureTap(event, initialRect);
+                  return true;
                 });
-              } finally {
-                const intact =
-                  startingId === id &&
-                  !pointer.active &&
-                  (activeElement !== surface || focusLossSeq === startFocusLoss);
+              } catch (error) {
+                (secondaryDown ??= new WeakSet()).add(event);
                 if (startingId === id) {
                   startingId = undefined;
                 }
-                if (!intact) {
-                  (secondaryDown ??= new WeakSet()).add(event);
-                } else if (hit) {
-                  const record: DownCaptureRecord = {
-                    id,
-                    token: 0,
-                    hoverRevision,
-                    hoverSample,
-                    activeElement: activeElementRef(activeElement),
-                    focusLoss: startFocusLoss,
-                    multiContact: false,
-                    valid: true,
-                  };
-                  (downCapture ??= new WeakMap()).set(event, record);
-                  pendingDown = record;
-                }
+                throw error;
+              }
+              const intact =
+                startingId === id &&
+                !pointer.active &&
+                (activeElement !== surface || focusLossSeq === startFocusLoss);
+              if (startingId === id) {
+                startingId = undefined;
+              }
+              if (!intact) {
+                (secondaryDown ??= new WeakSet()).add(event);
+              } else if (hit) {
+                const record: DownCaptureRecord = {
+                  id,
+                  token: 0,
+                  hoverRevision,
+                  hoverSample,
+                  activeElement: activeElementRef(activeElement),
+                  focusLoss: startFocusLoss,
+                  multiContact: false,
+                  valid: true,
+                };
+                (downCapture ??= new WeakMap()).set(event, record);
+                pendingDown = record;
               }
             }
           }

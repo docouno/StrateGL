@@ -1498,6 +1498,30 @@ it('syncs shadow-root Escape capture when an unfocused surface is reparented int
     doc.dispatchEvent(outerEscape);
     expect(cancelPlacement).toHaveBeenCalledTimes(2);
     expect(outerEscape.defaultPrevented).toBe(false);
+
+    // Control ancestor outside the closed shadow host in composedPath must also reject Escape.
+    Object.defineProperty(element, 'parentNode', { value: shadowRoot, configurable: true });
+    const outerControl = new Element();
+    Object.defineProperty(outerControl, 'matches', {
+      value: (query: string) => query.includes('button'),
+      configurable: true,
+    });
+    const outerControlEscape = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      {
+        key: 'Escape',
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        repeat: false,
+        composedPath: () => [shadowHost, outerControl, doc, view],
+      },
+    );
+    Object.defineProperty(outerControlEscape, 'target', { value: shadowHost, configurable: true });
+    doc.dispatchEvent(outerControlEscape);
+    expect(cancelPlacement).toHaveBeenCalledTimes(2);
+    expect(outerControlEscape.defaultPrevented).toBe(false);
   } finally {
     handle.dispose();
   }

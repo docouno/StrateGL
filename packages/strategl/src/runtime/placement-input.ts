@@ -2236,50 +2236,76 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const s = gesture;
       prepared = undefined;
       preparedIntent = undefined;
-      if (
-        s &&
-        current(s) &&
-        (s.phase !== 'released' || (releaseValid(s, s.releaseEventActive) && current(s))) &&
-        participantVisible(input, s, camera, view, detail, () => current(s), true)
-      ) {
-        if (s.revoked) {
-          prepared = s;
-          if (markerCost(false, true, false) <= budget) {
-            overlay ??= createPlacementOverlay();
-            const hint = overlay(renderer, camera, s.origin, undefined, true, false);
-            drewHint = !!hint;
-            return hint;
-          }
-        } else {
-          const intent = s.intent;
+      if (s && current(s)) {
+        try {
           if (
-            !intent?.target ||
-            intent.reason ||
-            (openSlot(s, intent.target, view) &&
-              (intent.swap
-                ? pairVisible(
-                    s,
-                    intent.swap,
-                    () => current(s) && s.intent === intent,
-                    view,
-                    detail,
-                    true,
-                  )
-                : targetVisible(s, intent.target, () => current(s) && s.intent === intent, true)))
+            (s.phase !== 'released' || (releaseValid(s, s.releaseEventActive) && current(s))) &&
+            participantVisible(input, s, camera, view, detail, () => current(s), true)
           ) {
-            prepared = s;
-            preparedIntent = intent;
-            const to =
-              intent?.target && (!intent.reason || openSlot(s, intent.target, view))
-                ? s.model.world(intent.target)
-                : undefined;
-            if (intent && markerCost(!!to, !!intent.reason, !!intent.swap) <= budget) {
-              overlay ??= createPlacementOverlay();
-              const hint = overlay(renderer, camera, s.origin, to, !!intent.reason, !!intent.swap);
-              drewHint = !!hint;
-              return hint;
+            if (s.revoked) {
+              prepared = s;
+              if (markerCost(false, true, false) <= budget) {
+                overlay ??= createPlacementOverlay();
+                const hint = overlay(renderer, camera, s.origin, undefined, true, false);
+                drewHint = !!hint;
+                return hint;
+              }
+            } else {
+              const intent = s.intent;
+              if (
+                !intent?.target ||
+                intent.reason ||
+                (openSlot(s, intent.target, view) &&
+                  (intent.swap
+                    ? pairVisible(
+                        s,
+                        intent.swap,
+                        () => current(s) && s.intent === intent,
+                        view,
+                        detail,
+                        true,
+                      )
+                    : targetVisible(
+                        s,
+                        intent.target,
+                        () => current(s) && s.intent === intent,
+                        true,
+                      )))
+              ) {
+                prepared = s;
+                preparedIntent = intent;
+                const to =
+                  intent?.target && (!intent.reason || openSlot(s, intent.target, view))
+                    ? s.model.world(intent.target)
+                    : undefined;
+                if (intent && markerCost(!!to, !!intent.reason, !!intent.swap) <= budget) {
+                  overlay ??= createPlacementOverlay();
+                  const hint = overlay(
+                    renderer,
+                    camera,
+                    s.origin,
+                    to,
+                    !!intent.reason,
+                    !!intent.swap,
+                  );
+                  drewHint = !!hint;
+                  return hint;
+                }
+              }
             }
           }
+        } catch (error) {
+          prepared = undefined;
+          preparedIntent = undefined;
+          drewHint = false;
+          try {
+            if (!gesture || gesture === s) {
+              overlay?.(renderer);
+            }
+          } catch {
+            // Preserve the original failure.
+          }
+          fail(s, error);
         }
       }
       if (!gesture || gesture === s) {

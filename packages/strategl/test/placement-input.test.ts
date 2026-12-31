@@ -24385,8 +24385,9 @@ it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, d
     'choice-release-within-radius-invalidates',
     'choice-release-accept-within-radius-invalidates',
     'choice-release-within-radius-throws',
+    'deferred-choice-prepare-within-radius-throws',
   ] as const) {
-    const { host, press, captureRelease, editor, input, frame, events, renderer, camera } =
+    const { host, press, captureRelease, editor, input, frame, events, renderer, camera, chunks } =
       exchangeInput();
     let prevented = false;
     let canMoveCalls = 0;
@@ -24403,7 +24404,8 @@ it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, d
       mode === 'choice-release-sample-scale-invalidated' ||
       mode === 'choice-release-within-radius-invalidates' ||
       mode === 'choice-release-accept-within-radius-invalidates' ||
-      mode === 'choice-release-within-radius-throws'
+      mode === 'choice-release-within-radius-throws' ||
+      mode === 'deferred-choice-prepare-within-radius-throws'
     ) {
       const choiceRadius = { dx: 3, dy: 0, width: 600, height: 600, scaleX: 1, scaleY: 1 };
       if (
@@ -24413,27 +24415,53 @@ it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, d
         frame(0);
       }
       expect(editor.begin('n0')).toEqual({ ok: true });
+      if (mode === 'deferred-choice-prepare-within-radius-throws') {
+        expect(frame()).toBe(4);
+        expect(chunks.size).toBe(1);
+      }
       const c = press(330, 330)!;
       expect(input.active).toBe(true);
       let scaled = false;
-      host.withinRadius = () => !scaled;
+      let withinRadiusCalls = 0;
+      host.withinRadius = () => {
+        withinRadiusCalls++;
+        return !scaled;
+      };
       if (mode === 'choice-release-sample-scale-invalidated') {
         input.prepare(renderer, camera, undefined, Infinity, 'full');
         input.commit();
         events.length = 0;
+        const adm = captureRelease(c, 333, 330);
+        let onSampleCalls = 0;
         host.onSample = () => {
+          onSampleCalls++;
           scaled = true;
         };
-        c.release(
-          333,
-          330,
-          false,
-          captureRelease(c, 333, 330),
-          'remember',
-          false,
-          undefined,
-          choiceRadius,
+        expect(scaled).toBe(false);
+        expect(onSampleCalls).toBe(0);
+        c.release(333, 330, false, adm, 'remember', false, undefined, choiceRadius);
+        expect(onSampleCalls).toBe(1);
+        expect(withinRadiusCalls).toBe(2);
+      } else if (mode === 'deferred-choice-prepare-within-radius-throws') {
+        const adm = captureRelease(c, 333, 330);
+        c.release(333, 330, false, adm, 'remember', false, undefined, choiceRadius);
+        expect(input.active).toBe(true);
+        expect(chunks.size).toBe(1);
+        events.length = 0;
+        host.withinRadius = () => {
+          throw new Error('prepare scale failed');
+        };
+        expect(() => input.prepare(renderer, camera, undefined, Infinity, 'full')).toThrow(
+          'prepare scale failed',
         );
+        expect(editor.revision).toBe(0);
+        expect(input.active).toBe(false);
+        expect(chunks.size).toBe(0);
+        expect(events.at(-2)).toMatchObject({ reason: 'cancelled', swap: null });
+        expect(events.at(-1)).toBeNull();
+        expect(editor.begin('n0')).toEqual({ ok: true });
+        expect(editor.cancel()).toBe(true);
+        continue;
       } else if (mode === 'choice-release-within-radius-throws') {
         events.length = 0;
         host.withinRadius = () => {
@@ -24567,5 +24595,242 @@ it('honors pointerup defaultPrevented and choiceRadius across DeferredRelease, d
     expect(editor.revision).toBe(0);
     expect(input.active).toBe(false);
     expect(events.some((e) => e !== null && e !== 'change' && e.reason === null)).toBe(false);
+  }
+});
+
+it('vetoes non-editable pointerdown when window-capture captureTap throws', () => {
+  const graph = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n0', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 1 },
+  );
+  const scene = prepareScene(packScene(graph), world, 'capture-tap-throw');
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 2,
+    centerV: 2,
+    widthCss: 600,
+    heightCss: 600,
+    zoom: 60,
+  });
+  const rect = { left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600 } as DOMRect;
+  const setCapture = vi.fn();
+  class SimpleTarget extends EventTarget {
+    private capture = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    private bubble = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    override addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ): void {
+      if (!listener) {
+        return;
+      }
+      const cap = typeof options === 'boolean' ? options : !!options?.capture;
+      const map = cap ? this.capture : this.bubble;
+      let set = map.get(type);
+      if (!set) {
+        set = new Set();
+        map.set(type, set);
+      }
+      set.add(listener);
+      if (typeof options === 'object' && options?.signal) {
+        options.signal.addEventListener('abort', () => set.delete(listener), { once: true });
+      }
+    }
+    override removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | EventListenerOptions,
+    ): void {
+      if (!listener) {
+        return;
+      }
+      const cap = typeof options === 'boolean' ? options : !!options?.capture;
+      (cap ? this.capture : this.bubble).get(type)?.delete(listener);
+    }
+    dispatchPhase(ev: Event, capture: boolean): void {
+      for (const listener of [...((capture ? this.capture : this.bubble).get(ev.type) ?? [])]) {
+        if (typeof listener === 'function') {
+          listener.call(this, ev);
+        } else {
+          listener.handleEvent(ev);
+        }
+      }
+    }
+  }
+  class SimpleEl extends SimpleTarget {
+    ownerDocument: unknown = null;
+    parentNode: SimpleTarget | null = null;
+    isConnected = true;
+    tabIndex = 0;
+    style: Record<string, string> = {};
+    getBoundingClientRect = () => rect;
+    getRootNode = () => this.ownerDocument;
+    contains = (node: unknown) => node === this;
+    matches = (query: string) =>
+      query === ':focus' && (this.ownerDocument as SimpleDoc | null)?.activeElement === this;
+    focus = () => {
+      if (this.ownerDocument) {
+        (this.ownerDocument as SimpleDoc).activeElement = this;
+      }
+    };
+    captured = new Set<number>();
+    setPointerCapture = (id: number) => {
+      setCapture(id);
+      this.captured.add(id);
+    };
+    releasePointerCapture = (id: number) => {
+      this.captured.delete(id);
+    };
+    hasPointerCapture = (id: number) => this.captured.has(id);
+  }
+  class SimpleDoc extends SimpleTarget {
+    defaultView: unknown = null;
+    activeElement: unknown = null;
+    visibilityState = 'visible';
+    hit: unknown = null;
+    elementFromPoint = () => this.hit;
+    contains = () => true;
+  }
+  const win = Object.assign(new SimpleTarget(), {
+    Document: SimpleDoc,
+    DocumentFragment: class {},
+    ShadowRoot: class {},
+    HTMLElement: SimpleEl,
+    Element: SimpleEl,
+    Node: SimpleTarget,
+    HTMLDetailsElement: class {},
+    HTMLLabelElement: class {},
+    AbortController,
+    devicePixelRatio: 1,
+    getComputedStyle: () => ({
+      touchAction: 'none',
+      direction: 'ltr',
+      writingMode: 'horizontal-tb',
+      display: 'block',
+      transform: 'none',
+      scale: 'none',
+      width: '600px',
+      height: '600px',
+    }),
+  });
+  const doc = new SimpleDoc();
+  doc.defaultView = win;
+  const surface = new SimpleEl();
+  surface.ownerDocument = doc;
+  surface.parentNode = doc;
+  doc.hit = surface;
+
+  const { controller } = createInteractionControllerWithLifetime(
+    {
+      interaction: undefined,
+      snapshot: scene.snapshot,
+      validatedTargets: scene.targets,
+      invalidate() {},
+    },
+    () => true,
+    () => true,
+    (id, settle, hidden) => adapter.recordHover(id, settle, hidden),
+  );
+  expect(scene.placement).toBeUndefined();
+  let failResolve = true;
+  const adapter = attachRuntimeInput(
+    surface as unknown as HTMLElement,
+    camera,
+    {
+      controller,
+      placement: {
+        scene: () => scene,
+        regions: () => undefined,
+        directDetail: () => 'full',
+        previewsReady: () => true,
+        checkMove: () => undefined,
+        preview: { revision: 0 },
+        checkSwap: () => undefined,
+        swap: () => ({ ok: false, reason: 'unavailable' }),
+        move: () => ({ ok: false, reason: 'unavailable' }),
+        invalidate() {},
+      },
+      size: () => ({ width: 600, height: 600 }),
+      scale: () => ({ x: 1, y: 1 }),
+      zoomAt() {},
+      view: () => camera,
+      presentedView: () => camera,
+      frameId: () => 1,
+      shapeRevision: () => 1,
+      canResolve: () => true,
+      canPick: () => true,
+      previews: {
+        contains: () => false,
+        exposedPixel: (x, y, _c, out) => {
+          out.x = x;
+          out.y = y;
+          out.marginX = 1;
+          out.marginY = 1;
+          return out;
+        },
+      },
+      resolve(_s, x, y, needsHit) {
+        if (failResolve) {
+          failResolve = false;
+          throw new Error('captureTap failed');
+        }
+        return pickScene(scene, camera, x, y, 'full', needsHit);
+      },
+    },
+    createSurfaceKeys(() => true),
+  );
+  const b0 = controller.getTarget('n0')!.bounds;
+  const p0 = camera.project((b0.minU + b0.maxU) / 2, (b0.minV + b0.maxV) / 2, 0, { x: 0, y: 0 });
+  const makePointer = (type: string, pointerId: number) => {
+    const ev = Object.assign(new Event(type, { cancelable: true, bubbles: true }), {
+      pointerId,
+      pointerType: 'mouse',
+      isPrimary: true,
+      button: 0,
+      buttons: type === 'pointerdown' ? 1 : 0,
+      clientX: p0.x,
+      clientY: p0.y,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      composedPath: () => [surface, doc, win],
+      getCoalescedEvents: () => [],
+    });
+    Object.defineProperty(ev, 'target', { value: surface, configurable: true });
+    return ev;
+  };
+  try {
+    const downEv = makePointer('pointerdown', 1);
+    expect(() => win.dispatchPhase(downEv, true)).toThrow('captureTap failed');
+    // DOM dispatch continues to target after a capture-listener exception; secondaryDown must veto.
+    surface.dispatchPhase(downEv, false);
+    const upEv = makePointer('pointerup', 1);
+    win.dispatchPhase(upEv, true);
+    surface.dispatchPhase(upEv, false);
+    adapter.commit();
+    adapter.flush();
+    expect(setCapture).not.toHaveBeenCalled();
+    expect(controller.selection).toEqual([]);
+
+    // Subsequent normal click must still work cleanly (no dangling pendingDown).
+    const okDown = makePointer('pointerdown', 2);
+    win.dispatchPhase(okDown, true);
+    surface.dispatchPhase(okDown, false);
+    const okUp = makePointer('pointerup', 2);
+    win.dispatchPhase(okUp, true);
+    surface.dispatchPhase(okUp, false);
+    adapter.commit();
+    adapter.flush();
+    expect(setCapture).toHaveBeenCalledWith(2);
+    expect(controller.selection).toEqual(['n0']);
+  } finally {
+    adapter.dispose();
   }
 });
