@@ -2778,16 +2778,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       failed = true;
       throw error;
     } finally {
-      if (blockedWake) {
-        if (failed) {
-          try {
+      if (failed) {
+        try {
+          if (blockedWake || pointer?.confirmEvent(event)) {
             pointer?.wakeBlockedHover();
-          } catch {
-            // Preserve the original failure from move handling.
           }
-        } else {
-          pointer?.wakeBlockedHover();
+        } catch {
+          // Preserve the original failure from move handling.
         }
+      } else if (blockedWake || pointer?.confirmEvent(event)) {
+        pointer?.wakeBlockedHover();
       }
     }
   }
@@ -3503,16 +3503,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       failed = true;
       throw error;
     } finally {
-      if (blockedWake) {
-        if (failed) {
-          try {
+      if (failed) {
+        try {
+          if (blockedWake || pointer?.confirmEvent(event)) {
             pointer?.wakeBlockedHover();
-          } catch {
-            // Preserve the original failure from release handling.
           }
-        } else {
-          pointer?.wakeBlockedHover();
+        } catch {
+          // Preserve the original failure from release handling.
         }
+      } else if (blockedWake || pointer?.confirmEvent(event)) {
+        pointer?.wakeBlockedHover();
       }
     }
   }
@@ -5065,7 +5065,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             event,
             id,
             pointerType,
-            undefined,
+            () => (pointer.hoverToken === hoverRevision - generation ? 'remember' : 'skip'),
             undefined,
             (sample) => {
               record.hoverSample = sample;
@@ -5750,7 +5750,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         deferKind = 0;
         deferEventRef = undefined;
       }
-      pointer.untrackTentative(event);
+      if (!pointer.untrackTentative(event) && pointer.confirmEvent(event)) {
+        pointer.wakeBlockedHover();
+      }
     };
     view.addEventListener('pointermove', onViewBubblePointer, {
       ...options,
