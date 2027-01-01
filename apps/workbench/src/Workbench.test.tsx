@@ -496,6 +496,8 @@ function stubPlacementLayout(hooks?: {
   resize?: Array<() => void>;
   media?: Array<() => void>;
   onRect?: () => void;
+  hidden?: () => boolean;
+  onScroll?: (target: Element) => void;
 }) {
   const rect = {
     x: 0,
@@ -510,12 +512,14 @@ function stubPlacementLayout(hooks?: {
   };
   const rectSpy = vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => {
     hooks?.onRect?.();
-    return [rect] as unknown as DOMRectList;
+    return (hooks?.hidden?.() ? [] : [rect]) as unknown as DOMRectList;
   });
   const scrollDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
   Object.defineProperty(Element.prototype, 'scrollIntoView', {
     configurable: true,
-    value: vi.fn(),
+    value: vi.fn(function (this: Element) {
+      hooks?.onScroll?.(this);
+    }),
   });
   const mediaDescriptor = Object.getOwnPropertyDescriptor(window, 'matchMedia');
   Object.defineProperty(window, 'matchMedia', {
@@ -571,7 +575,14 @@ function stubPlacementLayout(hooks?: {
 }
 
 it('clears remembered focus when PlacementActions disables or collapses choices', () => {
-  const restoreLayout = stubPlacementLayout();
+  let hidden = false;
+  const scrolled: Element[] = [];
+  const restoreLayout = stubPlacementLayout({
+    hidden: () => hidden,
+    onScroll: (target) => {
+      scrolled.push(target);
+    },
+  });
   try {
     const makeActions = (overrides: Partial<PlacementControls> = {}): PlacementControls => ({
       id: 'n0',
@@ -684,32 +695,47 @@ it('clears remembered focus when PlacementActions disables or collapses choices'
     );
     expect(onFinish).not.toHaveBeenCalled();
 
-    // 3. Hidden fieldset while disabled does not call onFinish via revealFocused or onBlurCapture.
+    // 3. Feedback scroll runs before focused-button scroll so the focused control stays visible.
     const editBox = screen.getByRole('checkbox', { name: 'Edit placement' });
     editBox.focus();
-    const emptyRects = vi
-      .spyOn(HTMLElement.prototype, 'getClientRects')
-      .mockImplementation(() => [] as unknown as DOMRectList);
-    try {
-      rerender(
-        <div className="placement-panel">
-          <button type="button">Outside</button>
-          <PlacementActions
-            actions={makeActions({ feedbackRevision: 3 })}
-            editing={false}
-            disabled={true}
-            onEdit={() => {}}
-            onBegin={() => {}}
-            onReset={() => {}}
-            onFinish={onFinish}
-          />
-        </div>,
-      );
-      fireEvent.blur(editBox, { relatedTarget: null });
-      expect(onFinish).not.toHaveBeenCalled();
-    } finally {
-      emptyRects.mockRestore();
-    }
+    scrolled.length = 0;
+    rerender(
+      <div className="placement-panel">
+        <button type="button">Outside</button>
+        <PlacementActions
+          actions={makeActions({ feedbackRevision: 3, message: 'Cannot clear saved placement.' })}
+          editing={false}
+          disabled={false}
+          onEdit={() => {}}
+          onBegin={() => {}}
+          onReset={() => {}}
+          onFinish={onFinish}
+        />
+      </div>,
+    );
+    expect(scrolled.map((el) => el.className || el.tagName)).toEqual([
+      'placement-feedback',
+      'INPUT',
+    ]);
+
+    // 4. Hidden fieldset while disabled does not call onFinish via revealFocused or onBlurCapture.
+    hidden = true;
+    rerender(
+      <div className="placement-panel">
+        <button type="button">Outside</button>
+        <PlacementActions
+          actions={makeActions({ feedbackRevision: 4 })}
+          editing={false}
+          disabled={true}
+          onEdit={() => {}}
+          onBegin={() => {}}
+          onReset={() => {}}
+          onFinish={onFinish}
+        />
+      </div>,
+    );
+    fireEvent.blur(editBox, { relatedTarget: null });
+    expect(onFinish).not.toHaveBeenCalled();
   } finally {
     restoreLayout();
   }
@@ -719,12 +745,14 @@ it('syncs PlacementFeedback focus across backend recovery, resize, and unfocused
   const resize: Array<() => void> = [];
   const media: Array<() => void> = [];
   let rectReads = 0;
+  let hidden = false;
   const restoreLayout = stubPlacementLayout({
     resize,
     media,
     onRect: () => {
       rectReads++;
     },
+    hidden: () => hidden,
   });
   try {
     const makeActions = (overrides: Partial<PlacementControls> = {}): PlacementControls => ({
@@ -750,6 +778,16 @@ it('syncs PlacementFeedback focus across backend recovery, resize, and unfocused
         <PlacementFeedback actions={makeActions()} editing={true} onFinish={onFinish} />
       </aside>,
     );
+    const status = screen.getByRole('status');
+    let scrollHeight = 120;
+    const clientHeight = 60;
+    Object.defineProperties(status, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, get: () => clientHeight },
+      scrollWidth: { configurable: true, get: () => 200 },
+      clientWidth: { configurable: true, get: () => 200 },
+    });
+
     // Unfocused updates must not trigger synchronous layout measurements.
     rectReads = 0;
     rerender(
@@ -763,24 +801,22 @@ it('syncs PlacementFeedback focus across backend recovery, resize, and unfocused
     );
     expect(rectReads).toBe(0);
 
-    // 1. ready -> lost -> ready with silent focus drop to body must not steal focus later.
-    const status = screen.getByRole('status');
-    status.tabIndex = 0;
-    status.focus();
-    expect(document.activeElement).toBe(status);
-    rerender(
-      <aside className="panel">
-        <PlacementFeedback
-          actions={makeActions({ feedbackRevision: 1 })}
-          editing={true}
-          onFinish={undefined}
-        />
-      </aside>,
-    );
-    expect(resize).toHaveLength(0);
-    expect(media).toHaveLength(0);
     const activeElementSpy = vi.spyOn(document, 'activeElement', 'get');
     try {
+      // 1. ready -> lost -> ready with silent focus drop to body must not steal focus later.
+      activeElementSpy.mockReturnValue(status);
+      fireEvent.focus(status);
+      rerender(
+        <aside className="panel">
+          <PlacementFeedback
+            actions={makeActions({ feedbackRevision: 1 })}
+            editing={true}
+            onFinish={undefined}
+          />
+        </aside>,
+      );
+      expect(resize).toHaveLength(0);
+      expect(media).toHaveLength(0);
       activeElementSpy.mockReturnValue(document.body);
       rerender(
         <aside className="panel">
@@ -816,28 +852,50 @@ it('syncs PlacementFeedback focus across backend recovery, resize, and unfocused
       );
       expect(resize).toHaveLength(1);
       expect(media).toHaveLength(1);
-      const emptyRects = vi
-        .spyOn(HTMLElement.prototype, 'getClientRects')
-        .mockImplementation(() => [] as unknown as DOMRectList);
-      try {
-        activeElementSpy.mockReturnValue(document.body);
-        media[0]!();
-        expect(onFinish).toHaveBeenCalledTimes(1);
-      } finally {
-        emptyRects.mockRestore();
-      }
+      hidden = true;
+      activeElementSpy.mockReturnValue(document.body);
+      media[0]!();
+      expect(onFinish).toHaveBeenCalledTimes(1);
+      hidden = false;
 
-      // 3. Resize inside <=697px that removes scroll overflow (body focus fixup) restores focus.
+      // 3A. Ordering A (ResizeObserver runs before Blink deferred blur): visible scroller
+      // loses overflow while still activeElement -> returns focus while rectSpy reports visible.
+      scrollHeight = 120;
+      activeElementSpy.mockReturnValue(status);
+      fireEvent.focus(status);
+      scrollHeight = 60;
+      rectReads = 0;
+      resize[0]!();
+      expect(rectReads).toBeGreaterThan(0);
+      expect(onFinish).toHaveBeenCalledTimes(2);
+
+      // 3B. Ordering B (blur(relatedTarget: null) runs before ResizeObserver):
+      // clicking away while still scrollable does not hijack focus, but losing scroll does.
+      scrollHeight = 120;
+      activeElementSpy.mockReturnValue(status);
+      fireEvent.focus(status);
+      fireEvent.blur(status, { relatedTarget: null });
+      expect(onFinish).toHaveBeenCalledTimes(2);
+
+      fireEvent.focus(status);
+      scrollHeight = 60;
+      fireEvent.blur(status, { relatedTarget: null });
+      expect(onFinish).toHaveBeenCalledTimes(3);
+
+      // 3C. Silent drop to body while visible still restores focus through ResizeObserver.
+      scrollHeight = 120;
       activeElementSpy.mockReturnValue(status);
       fireEvent.focus(status);
       activeElementSpy.mockReturnValue(document.body);
+      rectReads = 0;
       resize[0]!();
-      expect(onFinish).toHaveBeenCalledTimes(2);
+      expect(rectReads).toBeGreaterThan(0);
+      expect(onFinish).toHaveBeenCalledTimes(4);
     } finally {
       activeElementSpy.mockRestore();
     }
 
-    // 4. Blur on embedded PlacementFeedback (onFinish=undefined) does not measure layout.
+    // 4. Blur on embedded PlacementFeedback (onFinish=undefined) never measures layout.
     rerender(
       <aside className="panel">
         <PlacementFeedback
@@ -850,7 +908,7 @@ it('syncs PlacementFeedback focus across backend recovery, resize, and unfocused
     rectReads = 0;
     fireEvent.blur(screen.getByRole('status'), { relatedTarget: null });
     expect(rectReads).toBe(0);
-    expect(onFinish).toHaveBeenCalledTimes(2);
+    expect(onFinish).toHaveBeenCalledTimes(4);
   } finally {
     restoreLayout();
   }

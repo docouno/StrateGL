@@ -20,9 +20,60 @@ vi.mock(import('strategl'), async (original) => ({
 
 const STORAGE_KEY = 'strategl.workbench.placement';
 
+const SAVED_HARBOR_MOVE = {
+  state: {
+    baseKey: 'harbor-65',
+    revision: 1,
+    patch: {
+      nodePins: [{ nodeId: 'A', explicitContainerId: 'Harbor', localU: 1, localV: 17 }],
+    },
+    automaticSlots: [],
+    undoOf: [
+      {
+        nodeId: 'A',
+        from: {
+          slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 },
+          pinned: false,
+        },
+      },
+    ],
+  },
+  transaction: {
+    baseKey: 'harbor-65',
+    revision: 1,
+    forward: [
+      {
+        nodeId: 'A',
+        from: {
+          slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 },
+          pinned: false,
+        },
+        to: {
+          slot: { explicitContainerId: 'Harbor', localU: 1, localV: 17 },
+          pinned: true,
+        },
+      },
+    ],
+    inverse: [
+      {
+        nodeId: 'A',
+        from: {
+          slot: { explicitContainerId: 'Harbor', localU: 1, localV: 17 },
+          pinned: true,
+        },
+        to: {
+          slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 },
+          pinned: false,
+        },
+      },
+    ],
+  },
+};
+
 afterEach(() => {
   vi.mocked(mount).mockReset();
   localStorage.clear();
+  delete window.__observeWorkbench;
 });
 
 function createHarness(options?: {
@@ -32,6 +83,7 @@ function createHarness(options?: {
   editQueue?: Parameters<typeof openSession>[6];
 }) {
   const sources: SourceState[] = [];
+  const editorCalls = new Map<PlacementEditor, { begin: number; cancel: number; undo: number }>();
   let mounted: Engine | undefined;
   let currentSnapshot: SceneSnapshot | null = null;
   let currentEditor: PlacementEditor | null = null;
@@ -55,6 +107,7 @@ function createHarness(options?: {
       automaticSlots: [],
       undoOf: null,
     };
+    const counts = { begin: 0, cancel: 0, undo: 0 };
     const editor = {
       get active() {
         return activeDrag !== null && currentEditor === editor;
@@ -68,6 +121,7 @@ function createHarness(options?: {
           ? { slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 }, pinned: true }
           : null,
       begin(id: string) {
+        counts.begin++;
         if (currentEditor !== editor) {
           return { ok: false, reason: 'stale' } as const;
         }
@@ -85,6 +139,7 @@ function createHarness(options?: {
         return { ok: true } as const;
       },
       cancel() {
+        counts.cancel++;
         if (currentEditor !== editor || activeDrag === null) {
           return false;
         }
@@ -93,6 +148,7 @@ function createHarness(options?: {
         return true;
       },
       undo(tx: LayoutTransaction) {
+        counts.undo++;
         if (currentEditor !== editor) {
           return { ok: false, reason: 'stale' } as const;
         }
@@ -104,6 +160,7 @@ function createHarness(options?: {
         return { ok: false, reason: 'denied' } as const;
       },
     } as unknown as PlacementEditor;
+    editorCalls.set(editor, counts);
     currentEditor = editor;
     placement.onInstall?.(editor);
   }
@@ -184,6 +241,9 @@ function createHarness(options?: {
         }
       },
       setLabels() {},
+      setLabelsVisible() {},
+      setTheme() {},
+      setReducedMotion() {},
       setWorldPack() {},
       setViewMode() {},
       setEdgeHighlight() {},
@@ -219,6 +279,8 @@ function createHarness(options?: {
     session,
     engine: mounted!,
     sources,
+    currentEditor: () => currentEditor,
+    callsFor: (editor: PlacementEditor) => ({ ...editorCalls.get(editor)! }),
     latestSource: () => sources.at(-1) ?? null,
     latestControls: (): PlacementControls => {
       const last = sources.at(-1);
@@ -279,11 +341,55 @@ describe('placement update ownership and stale control guards', () => {
         kind: 'unavailable',
         error: 'Scene unavailable. The grid was replaced.',
       });
-      harness.session.revoke();
+      harness.session.dispose();
     }
   });
 
-  it('does not overwrite new update feedback on re-entrant begin/undo and keeps stale controls silent', () => {
+  it('propagates onSource throw from failed update once and skips observeScene after dispose', () => {
+    let failNextScene = false;
+    let errorPublications = 0;
+    const harness = createHarness({
+      onSceneSet(next) {
+        if (failNextScene && next) {
+          throw new Error('rejected update');
+        }
+      },
+      onSource(source) {
+        if (source?.kind === 'placed' && source.error?.startsWith('Update failed.')) {
+          errorPublications++;
+          throw new Error('observer threw on failure');
+        }
+      },
+    });
+    failNextScene = true;
+    expect(() => harness.session.updatePlacement(harness.latestControls(), 'harbor-free')).toThrow(
+      'observer threw on failure',
+    );
+    expect(errorPublications).toBe(1);
+    expect(harness.latestSource()).toMatchObject({
+      kind: 'placed',
+      error: 'Update failed. rejected update',
+    });
+    harness.session.dispose();
+
+    const observed: string[] = [];
+    window.__observeWorkbench = (event) => {
+      observed.push(event.type);
+    };
+    const harness2 = createHarness({
+      onSource(source) {
+        if (source?.kind === 'placed' && source.placement?.version === 'harbor-free') {
+          harness2.session.dispose();
+        }
+      },
+    });
+    observed.length = 0;
+    expect(harness2.session.updatePlacement(harness2.latestControls(), 'harbor-free')).toBe(false);
+    expect(observed).toEqual([]);
+  });
+
+  it('does not overwrite new update feedback on re-entrant begin/undo, keeps stale controls silent, and preserves detached feedback', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(SAVED_HARBOR_MOVE));
     let reenterOnPreview = false;
     const harness = createHarness({
       onSource(source) {
@@ -295,76 +401,49 @@ describe('placement update ownership and stale control guards', () => {
       },
     });
     const stale = harness.latestControls();
+    const retiredEditor = harness.currentEditor()!;
+    expect(stale.canUndo).toBe(true);
     reenterOnPreview = true;
     expect(stale.begin('A')).toBe(false);
     const updated = harness.latestControls();
     expect(updated.version).toBe('harbor-free');
+    expect(updated.canUndo).toBe(true);
     expect(updated.message).toContain('Added E and Arrival.');
     expect(updated.message).not.toContain('saved layout');
 
-    // Stale controls from the previous editor must be pure no-ops without publishing extra sources.
+    // Stale controls from the previous editor must never invoke the retired editor or republish.
+    const retiredCallsBefore = harness.callsFor(retiredEditor);
     const savedBefore = localStorage.getItem(STORAGE_KEY);
     const sourceCountBefore = harness.sources.length;
     expect(stale.begin('A')).toBe(false);
     expect(stale.cancel()).toBe(false);
     expect(stale.undo()).toBe(false);
     expect(stale.reset()).toBe(false);
+    expect(harness.callsFor(retiredEditor)).toEqual(retiredCallsBefore);
     expect(harness.sources.length).toBe(sourceCountBefore);
     expect(localStorage.getItem(STORAGE_KEY)).toBe(savedBefore);
 
-    // Same guard for re-entrant updatePlacement inside undo().
-    const savedUndo = {
-      state: {
-        baseKey: 'harbor-65',
-        revision: 1,
-        patch: {
-          nodePins: [{ nodeId: 'A', explicitContainerId: 'Harbor', localU: 1, localV: 17 }],
-        },
-        automaticSlots: [],
-        undoOf: [
-          {
-            nodeId: 'A',
-            from: {
-              slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 },
-              pinned: false,
-            },
-          },
-        ],
-      },
-      transaction: {
-        baseKey: 'harbor-65',
-        revision: 1,
-        forward: [
-          {
-            nodeId: 'A',
-            from: {
-              slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 },
-              pinned: false,
-            },
-            to: {
-              slot: { explicitContainerId: 'Harbor', localU: 1, localV: 17 },
-              pinned: true,
-            },
-          },
-        ],
-        inverse: [
-          {
-            nodeId: 'A',
-            from: {
-              slot: { explicitContainerId: 'Harbor', localU: 1, localV: 17 },
-              pinned: true,
-            },
-            to: {
-              slot: { explicitContainerId: 'Harbor', localU: 1, localV: 1 },
-              pinned: false,
-            },
-          },
-        ],
-      },
-    };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(savedUndo));
-    harness.session.revoke();
+    // Detached current controls (for example while a benchmark holds the canvas) must not
+    // invoke the editor or corrupt live feedback across restoration.
+    const releaseFrame = harness.session.subscribeFrame(() => {});
+    const activeEditor = harness.currentEditor()!;
+    const activeCallsBefore = harness.callsFor(activeEditor);
+    const reportBefore = updated.message;
+    const revisionBefore = updated.feedbackRevision;
+    harness.engine.setScene(null);
+    expect(updated.begin('A')).toBe(false);
+    expect(updated.cancel()).toBe(false);
+    expect(updated.undo()).toBe(false);
+    expect(harness.callsFor(activeEditor)).toEqual(activeCallsBefore);
+    releaseFrame();
+    harness.session.apply({ ...defaultSettings, scene: 'placement', edit: true }, 'restore');
+    const restored = harness.latestControls();
+    expect(restored.message).toBe(reportBefore);
+    expect(restored.feedbackRevision).toBe(revisionBefore);
+    harness.session.dispose();
 
+    // Same re-entrancy guard for updatePlacement inside undo().
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(SAVED_HARBOR_MOVE));
     const harness2 = createHarness();
     const undoControls = harness2.latestControls();
     expect(undoControls.canUndo).toBe(true);
@@ -376,6 +455,6 @@ describe('placement update ownership and stale control guards', () => {
     expect(afterUndoReentry.version).toBe('harbor-occupied');
     expect(afterUndoReentry.message).toContain('Added E and Arrival.');
     expect(afterUndoReentry.message).not.toContain('saved layout');
-    harness2.session.revoke();
+    harness2.session.dispose();
   });
 });

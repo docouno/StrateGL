@@ -100,6 +100,10 @@ for (const mode of ['plan', 'isometric']) {
         }));
         expect(shortMetrics.scrollHeight).toBeLessThanOrEqual(shortMetrics.clientHeight);
         await page.setViewportSize({ width: 1280, height: 720 });
+        await expect
+          .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()))
+          .toMatchObject({ widthCss: 1280, heightCss: 720 });
+        await waitIdle(page);
       }
       await expect(button(page, 'Undo')).toBeEnabled();
       const result = await current(page);
@@ -651,7 +655,21 @@ test('keeps long reports scrollable without alerts, and keeps warnings and Asset
   await expect(warning).toBeInViewport({ ratio: 1 });
   await report.press('End');
   await expect.poll(() => report.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  // Resizing taller within <=697px removes scroll overflow on the still-visible report;
+  // return focus to the map instead of stranding it on body.
+  await expect(report).toBeFocused();
+  await page.setViewportSize({ width: 360, height: 1600 });
+  await expect
+    .poll(() => report.evaluate((element) => element.scrollHeight <= element.clientHeight))
+    .toBe(true);
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.getAttribute('role') ?? ''))
+    .toBe('application');
+
   // Widening past 697px hides the standalone Assets feedback strip; return focus off body.
+  await page.setViewportSize({ width: 360, height: 320 });
+  await report.press('End');
+  await expect.poll(() => report.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   await expect(report).toBeFocused();
   await page.setViewportSize({ width: 800, height: 320 });
   await expect

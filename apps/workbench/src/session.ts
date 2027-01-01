@@ -1123,61 +1123,72 @@ export function openSession(
     changing = 'edit';
     let next: PlacedSource | undefined;
     try {
-      next = {
-        kind: 'placed' as const,
-        ...preparePreset('placement', { lod: applied.lod, geometryRevision: ++grant, harbor }),
-        demo,
-      };
-      const update = demo.prepareUpdate(next.snapshot, harbor);
-      if (!update) {
-        return false;
-      }
-      const frameId = engine.getStats().frameId;
-      let notice = interactionError(() =>
-        engine.setScene(next!.snapshot, {
-          ...sceneOptions(next!, applied),
-          placement: update.placement,
-        }),
-      );
-      // A listener can throw after binding, install a different map or issue
-      // another command. Verify ownership again after restoring each highlight.
-      const installed = () =>
-        live() && prepared === previous && update.installed && installedSnapshot(next!.snapshot);
-      if (installed() && targets.length && !engine.highlightedTargetIds.length) {
-        const kept = targets.filter((id) => engine.interaction.getTarget(id));
-        if (kept.length) {
-          notice = interactionError(() => engine.setTargetHighlights(kept)) ?? notice;
+      let update: ReturnType<typeof demo.prepareUpdate> = null;
+      let frameId = 0;
+      let notice: string | null = null;
+      let failure: string | null = null;
+      try {
+        next = {
+          kind: 'placed' as const,
+          ...preparePreset('placement', { lod: applied.lod, geometryRevision: ++grant, harbor }),
+          demo,
+        };
+        update = demo.prepareUpdate(next.snapshot, harbor);
+        if (!update) {
+          return false;
+        }
+        frameId = engine.getStats().frameId;
+        notice = interactionError(() =>
+          engine.setScene(next!.snapshot, {
+            ...sceneOptions(next!, applied),
+            placement: update!.placement,
+          }),
+        );
+        // A listener can throw after binding, install a different map or issue
+        // another command. Verify ownership again after restoring each highlight.
+        const installed = () =>
+          live() && prepared === previous && update!.installed && installedSnapshot(next!.snapshot);
+        if (installed() && targets.length && !engine.highlightedTargetIds.length) {
+          const kept = targets.filter((id) => engine.interaction.getTarget(id));
+          if (kept.length) {
+            notice = interactionError(() => engine.setTargetHighlights(kept)) ?? notice;
+          }
+        }
+        if (
+          installed() &&
+          edge !== null &&
+          engine.highlightedEdgeId === null &&
+          next.snapshot.edges.some(({ id }) => id === edge)
+        ) {
+          notice = interactionError(() => engine.setEdgeHighlight(edge)) ?? notice;
+        }
+        if (!installed()) {
+          failure = notice ?? 'The original grid is still active.';
+        }
+      } catch (reason) {
+        if (live() && prepared === previous && ownsPlaced()) {
+          failure = errorMessage(reason);
+        } else {
+          throw reason;
         }
       }
-      if (
-        installed() &&
-        edge !== null &&
-        engine.highlightedEdgeId === null &&
-        next.snapshot.edges.some(({ id }) => id === edge)
-      ) {
-        notice = interactionError(() => engine.setEdgeHighlight(edge)) ?? notice;
-      }
-      if (!installed()) {
+      if (failure !== null) {
         if (live() && prepared === previous) {
           if (ownsPlaced()) {
-            publishInstalled('Update failed. ' + (notice ?? 'The original grid is still active.'));
+            publishInstalled('Update failed. ' + failure);
           } else {
             unavailable(placedReplacedMessage());
           }
         }
         return false;
       }
-      prepared = next;
+      prepared = next!;
       sceneFrameId = frameId;
-      update.accept();
+      update!.accept();
       publishInstalled(notice && 'Notification failed. ' + notice);
-      observeScene(applied, next);
-    } catch (reason) {
-      if (live() && prepared === previous && ownsPlaced()) {
-        publishInstalled('Update failed. ' + errorMessage(reason));
-        return false;
+      if (ownsPlaced() && prepared === next) {
+        observeScene(applied, next);
       }
-      throw reason;
     } finally {
       changing = null;
       applyPending();

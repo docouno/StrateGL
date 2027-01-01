@@ -1,23 +1,34 @@
-import { useEffectEvent, useLayoutEffect, useRef, type FocusEvent } from 'react';
+import { useEffectEvent, useLayoutEffect, useRef, type FocusEvent, type RefObject } from 'react';
 import type { HarborUpdate } from './scenes.js';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
 
 const NARROW_PANEL_QUERY = '(max-width: 697px)';
 
+function lostScrollFocus(target: Element): boolean {
+  return (
+    target instanceof HTMLElement &&
+    target.matches('[role="status"]') &&
+    !target.hasAttribute('tabindex') &&
+    target.scrollHeight <= target.clientHeight &&
+    target.scrollWidth <= target.clientWidth
+  );
+}
+
 function useReturnFocusWhenHidden<T extends HTMLElement>({
+  ref,
   onFinish,
   actions,
   watchKey,
   resetKey,
   scrollFocused = false,
 }: {
+  ref: RefObject<T | null>;
   onFinish: (() => void) | undefined;
   actions: PlacementControls;
   watchKey?: unknown;
   resetKey?: unknown;
   scrollFocused?: boolean;
 }) {
-  const ref = useRef<T>(null);
   const hadFocus = useRef(false);
   const enabled = !!onFinish;
   const restoreFocus = useEffectEvent(() => {
@@ -39,7 +50,7 @@ function useReturnFocusWhenHidden<T extends HTMLElement>({
       return;
     }
     if (inside) {
-      if (focused.matches(':disabled')) {
+      if (focused.matches(':disabled') || lostScrollFocus(focused)) {
         hadFocus.current = false;
         onFinish();
       } else if (scrollFocused) {
@@ -71,19 +82,18 @@ function useReturnFocusWhenHidden<T extends HTMLElement>({
       resize.disconnect();
       narrow.removeEventListener('change', restoreFocus);
     };
-  }, [enabled]);
+  }, [enabled, ref]);
   useLayoutEffect(() => {
     if (!enabled || !ref.current?.contains(document.activeElement)) {
       hadFocus.current = false;
     }
-  }, [enabled, resetKey]);
+  }, [enabled, ref, resetKey]);
   useLayoutEffect(() => {
     if (enabled) {
       restoreFocus();
     }
   }, [actions, enabled, watchKey]);
   return {
-    ref,
     clearFocus: () => {
       hadFocus.current = false;
     },
@@ -99,7 +109,8 @@ function useReturnFocusWhenHidden<T extends HTMLElement>({
           if (
             onFinish &&
             event.relatedTarget === null &&
-            event.currentTarget.getClientRects().length === 0
+            (event.currentTarget.getClientRects().length === 0 ||
+              (event.target instanceof Element && lostScrollFocus(event.target)))
           ) {
             onFinish();
           }
@@ -121,13 +132,15 @@ export function PlacementFeedback({
   onFinish?: (() => void) | undefined;
 }) {
   const { blocked, error, message } = actions;
-  const { ref, focusProps } = useReturnFocusWhenHidden<HTMLDivElement>({
+  const box = useRef<HTMLDivElement>(null);
+  const { focusProps } = useReturnFocusWhenHidden({
+    ref: box,
     onFinish,
     actions,
     watchKey: editing,
   });
   return (
-    <div ref={ref} className="placement-feedback" {...focusProps}>
+    <div ref={box} className="placement-feedback" {...focusProps}>
       {!blocked && (
         <div role="status">
           {summary && <strong>{summary}</strong>}
@@ -164,16 +177,7 @@ export function PlacementActions({
 }) {
   const { active, blocked, canUndo, error, feedbackRevision, hasChanges, id, message, place } =
     actions;
-  const {
-    ref: group,
-    clearFocus,
-    focusProps,
-  } = useReturnFocusWhenHidden<HTMLFieldSetElement>({
-    onFinish: disabled ? undefined : onFinish,
-    actions,
-    resetKey: editing,
-    scrollFocused: true,
-  });
+  const group = useRef<HTMLFieldSetElement>(null);
   const revealFeedback = useEffectEvent(() => {
     const fieldset = group.current!;
     if (message || error) {
@@ -181,9 +185,17 @@ export function PlacementActions({
     }
   });
   // Follow each new feedback message or warning without yanking scroll on selection changes.
+  // Register before focus recovery so a focused control scrolls back into view last.
   useLayoutEffect(() => {
     revealFeedback();
   }, [feedbackRevision]);
+  const { clearFocus, focusProps } = useReturnFocusWhenHidden({
+    ref: group,
+    onFinish: disabled ? undefined : onFinish,
+    actions,
+    resetKey: editing,
+    scrollFocused: true,
+  });
   // A successful action removes or disables its button. Keep keyboard
   // navigation on the map unless the user has already moved elsewhere.
   function finish(button: HTMLButtonElement) {

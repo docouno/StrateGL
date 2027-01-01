@@ -401,18 +401,28 @@ export function createPlacementDemo(
           if (!owner || owner !== live.editor) {
             return false;
           }
+          if (owner !== engine()?.placement) {
+            refresh();
+            return false;
+          }
           // A successful begin already reported its first preview. That
           // reason can be the final one if the pointer never enters a slot.
           const result = owner.begin(id);
           if (!result.ok && owner === live.editor) {
-            live.message = reasonText[result.reason];
-            feedbackRevision++;
+            if (owner === engine()?.placement) {
+              live.message = reasonText[result.reason];
+              feedbackRevision++;
+            }
             refresh();
           }
           return result.ok;
         },
         cancel() {
           if (!owner || owner !== live.editor) {
+            return false;
+          }
+          if (owner !== engine()?.placement) {
+            refresh();
             return false;
           }
           return owner.cancel();
@@ -427,10 +437,16 @@ export function createPlacementDemo(
           ) {
             return false;
           }
+          if (owner !== engine()?.placement) {
+            refresh();
+            return false;
+          }
           const result = owner.undo(live.saved.transaction);
           if (!result.ok && owner === live.editor) {
-            live.message = reasonText[result.reason];
-            feedbackRevision++;
+            if (owner === engine()?.placement) {
+              live.message = reasonText[result.reason];
+              feedbackRevision++;
+            }
             refresh();
           }
           return result.ok;
