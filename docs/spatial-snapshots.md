@@ -74,7 +74,9 @@ The result is a `PlacementReconciliation`. Each request appears once in the firs
 
 Report lists and position arrays use ID order by JavaScript string comparison. Transaction steps keep participant order. Identical inputs produce the same result regardless of the order of the saved rows. Reordering the graph itself can change its base layout.
 
-Invalid arguments, a reused base key or an unsuitable snapshot throw `RangeError`. A malformed state, duplicate node ID across either section or inconsistent undo binding throws `PlacementError` with code `invalid-initial`. A missing or mismatched external transaction affects only undo. The snapshot and input record stay unchanged. Allow for a complete snapshot validation on each update and O(n + k log k) placement work for n objects and k requests. For large inputs, plan this work outside the frame loop.
+Invalid arguments or an unsuitable snapshot throw `RangeError`. The function rejects `baseKey === state.baseKey`. The application ensures uniqueness across earlier updates. The `transaction` field is required even when there is no operation. Pass `null` in that case. A malformed state, duplicate node ID across either section or inconsistent undo binding throws `PlacementError` with code `invalid-initial`. A `null` or mismatched transaction affects only undo.
+
+The snapshot and input record stay unchanged. Allow for a complete snapshot validation on each update and O(n + k log k) placement work for n objects and k requests. For large inputs, plan this work outside the frame loop.
 
 ## Chunk ownership and precision
 
