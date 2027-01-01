@@ -86,6 +86,17 @@ function expectInvalidInitial(run: () => unknown) {
   expect((error as PlacementError).code).toBe('invalid-initial');
 }
 
+function expectDeepFrozen(value: unknown, seen = new Set<unknown>()) {
+  if (value === null || typeof value !== 'object' || seen.has(value)) {
+    return;
+  }
+  seen.add(value);
+  expect(Object.isFrozen(value)).toBe(true);
+  for (const child of Object.values(value)) {
+    expectDeepFrozen(child, seen);
+  }
+}
+
 function propose(
   snapshot: SceneSnapshot,
   state: PlacementState,
@@ -93,6 +104,7 @@ function propose(
   fixedNodeIds: string[] = [],
 ) {
   const result = reconcilePlacement(snapshot, { baseKey: 'v2', state, transaction, fixedNodeIds });
+  expectDeepFrozen(result);
   expect(open(snapshot, json(result.state)).save()).toStrictEqual(result.state);
   return result;
 }
@@ -590,6 +602,16 @@ it('declines the whole exchange if the partner is lost, fixed or moved by anothe
       expect(result.state.patch.nodePins).toEqual([row('A', 3)]);
     }
   }
+  const single = open(board());
+  const singleMove = commit(single.move('A', slot(5, 5)));
+  expect(propose(board(['B', 'C']), single.save(), singleMove).undoFailure).toEqual({
+    reason: 'missing',
+    nodeId: 'A',
+  });
+  expect(propose(board(), single.save(), singleMove, ['A']).undoFailure).toEqual({
+    reason: 'fixed',
+    nodeId: 'A',
+  });
 });
 
 it('uses the editor rejection order for a mismatched transaction and never consumes valid places', () => {
