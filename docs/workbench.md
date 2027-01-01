@@ -41,7 +41,7 @@ The action buttons appear in **Controls** and stay available with the drawer clo
 
 Workbench saves the [accepted placement](engine.md#move-swap-and-restore-nodes) and latest move or swap together under `strategl.workbench.placement` in browser local storage. The URL carries the preset and viewing options. The data stays in this browser profile. The stored base key selects the corresponding Harbor dataset before reopening. An unreadable record, an unknown key, invalid positions or a stored move of Gate or Pier opens the original Harbor with editing and updates disabled until an explicit reset. A mismatched undo record leaves the restored layout in place.
 
-Use one tab for editing. Before saving or resetting, Workbench checks the record it last read or wrote. If the record has changed, Workbench leaves it intact. Reload to use the latest layout. Simultaneous writes can still race. A failed save shows **Unsaved changes** until a save or reset succeeds. Leaving or reloading the example discards unsaved changes.
+Use one tab for editing. Before saving or resetting, Workbench checks the record it last read or wrote. Once it detects a change, Workbench stops writing or clearing that record until you reopen the example. Further edits stay in memory. Reload to use the latest layout. Simultaneous writes can still race. A failed save shows **Unsaved changes** until a save or reset succeeds. Leaving or reloading the example discards unsaved changes.
 
 ### Update Harbor
 

@@ -416,6 +416,13 @@ main:has(> .placement-panel) {
 .placement-feedback [role='status'] span {
   white-space: pre-line;
 }
+/* Keep a focused Reset and its warning together even after a long report.
+   Leave room for the selection and both destinations of a swap. */
+.placement-actions .placement-feedback:has([role='alert']) [role='status'] {
+  gap: 0;
+  max-height: max(3lh, round(down, 20vh, 1lh));
+  overflow: auto;
+}
 .placement-actions strong {
   color: var(--text);
 }
@@ -515,7 +522,7 @@ main > .workbench-error {
   }
   /* A report can list every pin. Keep the warning and catalog in view. */
   .panel > .placement-feedback [role='status'] {
-    max-height: 25vh;
+    max-height: max(2lh, round(down, 25vh, 1lh));
     overflow: auto;
   }
   @media (max-height: 480px) {

@@ -90,7 +90,7 @@ for (const mode of ['plan', 'isometric']) {
       await waitIdle(page);
       await move(page);
       await apply(page);
-      await expect(feedback(page)).toContainText('Undo available.');
+      await expect(feedback(page)).toContainText('Undo available while editing.');
       await expect(button(page, 'Undo')).toBeEnabled();
       const result = await current(page);
       expect(result).toMatchObject({
@@ -357,6 +357,50 @@ test('honors the original tab write guard across an update and a reset', async (
   expect(latest.state).toEqual((await read(page)).state);
 });
 
+for (const rewrite of [true, false]) {
+  const change = rewrite ? 'a byte-identical rewrite' : 'a return to empty storage';
+  test('remembers a detected conflict after ' + change, async ({ page, context }) => {
+    await openApp(page, query);
+    if (rewrite) {
+      await move(page);
+    }
+    const saved = await raw(page);
+    const warning = feedback(page).getByRole('alert');
+    const other = await context.newPage();
+    const verify = await connectApp(other);
+    try {
+      await openApp(other, query);
+      await exchange(other);
+      await page.bringToFront();
+      await apply(page);
+      await expect(warning).toContainText('Reload');
+
+      await other.bringToFront();
+      await button(other, 'Reset placement').click();
+      await waitIdle(other);
+      if (rewrite) {
+        await move(other);
+      }
+      await verify();
+    } finally {
+      await other.close();
+    }
+    await page.bringToFront();
+    expect(await raw(page)).toBe(saved);
+    if (rewrite) {
+      await button(page, 'Reset placement').click();
+    } else {
+      await move(page, 'B');
+    }
+    expect(await raw(page)).toBe(saved);
+    await expect(warning).toContainText('Reload');
+    expect((await current(page)).state.baseKey).toBe('harbor-free');
+    await page.reload();
+    expect((await current(page)).state.baseKey).toBe('harbor-65');
+    await expect(warning).toHaveCount(0);
+  });
+}
+
 test('uses the live pair after a failed write and persists the new base on retry', async ({
   page,
 }) => {
@@ -418,6 +462,43 @@ test('updates while viewing, retains the chosen data on reentry and protects act
   await expect(button(page, 'Apply update')).toBeEnabled();
 });
 
+test('explains how to undo a retained swap while viewing', async ({ page }) => {
+  await openApp(page, query);
+  await exchange(page);
+  const edit = page.getByLabel('Edit placement');
+  await edit.uncheck();
+  await apply(page);
+  await expect(feedback(page)).toContainText('Undo available while editing.');
+  await expect(button(page, 'Undo')).toHaveCount(0);
+  await edit.check();
+  await button(page, 'Undo').press('Enter');
+  expect((await current(page)).places).toMatchObject({ ...original, ...updated });
+});
+
+test('keeps a focused Reset and its refusal visible after a conflicting update', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  await exchange(page);
+  await apply(page, true);
+  await page.evaluate((name) => localStorage.removeItem(name), key);
+  const reset = button(page, 'Reset placement');
+  const warning = feedback(page).getByRole('alert');
+  await page.setViewportSize({ width: 760, height: 240 });
+  for (const drawer of ['Controls', 'Assets', 'Closed']) {
+    if (drawer !== 'Controls') {
+      await button(page, drawer === 'Assets' ? 'Assets' : 'Close panel').click();
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await reset.press('Enter');
+      await expect(reset).toBeFocused();
+      await expect(reset).toBeInViewport({ ratio: 1 });
+      await expect(warning).toContainText('Reload');
+      await expect(warning).toBeInViewport({ ratio: 1 });
+    }
+  }
+});
+
 test('keeps long reports, storage warnings and Assets accessible in a narrow drawer', async ({
   page,
 }) => {
@@ -428,6 +509,18 @@ test('keeps long reports, storage warnings and Assets accessible in a narrow dra
   // Another tab reset the record before the new data arrived.
   await page.evaluate((name) => localStorage.removeItem(name), key);
   await apply(page);
+  await page.setViewportSize({ width: 320, height: 150 });
+  const reset = button(page, 'Reset placement');
+  await reset.press('Enter');
+  await expect(reset).toBeFocused();
+  await expect(reset).toBeInViewport({ ratio: 1 });
+  await expect(feedback(page).getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Tab');
+  const status = feedback(page).getByRole('status');
+  await expect(status).toBeFocused();
+  await page.keyboard.press('End');
+  await expect.poll(() => status.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+
   await page.setViewportSize({ width: 360, height: 320 });
   await button(page, 'Assets').click();
   const report = page.locator('.panel > .placement-feedback').getByRole('status');

@@ -145,7 +145,7 @@ function describeUpdate(
   } else if (failure) {
     lines.push('Cannot undo. The saved operation is missing or does not match.');
   } else if (report.transaction) {
-    lines.push('Undo available.');
+    lines.push('Undo available while editing.');
   }
   return lines.join('\n');
 }
@@ -158,6 +158,7 @@ export function createPlacementDemo(
   let live: Installation = { saved: null, editor: null, message: '' };
   let stored: string | null | undefined;
   let unsaved = false;
+  let conflicted = false;
   let active: PlacementPreview | null = null;
   let error = '';
   let blocked = false;
@@ -174,14 +175,19 @@ export function createPlacementDemo(
   }
 
   function persist(pair: SavedPlacement | null) {
+    feedbackRevision++;
+    // Another tab can restore the original value by repeating an edit or resetting.
+    if (conflicted) {
+      return false;
+    }
     try {
       const text = pair === null ? null : JSON.stringify(pair);
       const storage = window.localStorage;
       const existing = storage.getItem(placementKey);
       // Refuse to overwrite a newer saved record, including one created after an unreadable start.
       if (stored !== undefined ? existing !== stored : existing !== null) {
+        conflicted = true;
         error = 'Saved placement changed. Reload to use the latest layout.';
-        feedbackRevision++;
         return false;
       }
       if (text === null) {
@@ -192,12 +198,10 @@ export function createPlacementDemo(
       stored = text;
       unsaved = false;
       error = '';
-      feedbackRevision++;
       return true;
     } catch {
       error =
         pair === null ? 'Cannot clear saved placement.' : 'Browser storage could not be updated.';
-      feedbackRevision++;
       return false;
     }
   }
