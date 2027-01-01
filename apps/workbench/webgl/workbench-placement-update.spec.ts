@@ -53,11 +53,14 @@ async function move(page: Page, id = 'A') {
   await waitIdle(page);
 }
 
-async function exchange(page: Page, other = 'B') {
-  const result = await page.evaluate((id) => {
-    const owner = window.appTrace.engine!.placement!;
-    return owner.swap('A', id, owner.revision);
-  }, other);
+async function exchange(page: Page, initiator = 'A', other = 'B') {
+  const result = await page.evaluate(
+    ({ initiator, other }) => {
+      const owner = window.appTrace.engine!.placement!;
+      return owner.swap(initiator, other, owner.revision);
+    },
+    { initiator, other },
+  );
   expect(result).toMatchObject({ ok: true, kind: 'swap' });
   await waitIdle(page);
 }
@@ -166,7 +169,7 @@ for (const mode of ['plan', 'isometric']) {
 
       await button(page, 'Reset placement').click();
       await waitIdle(page);
-      await exchange(page, 'N3');
+      await exchange(page, 'A', 'N3');
       await apply(page);
       await expect(feedback(page)).toContainText('Cannot undo. N3 was removed.');
       await expect(button(page, 'Undo')).toBeDisabled();
@@ -413,6 +416,30 @@ test('updates while viewing, retains the chosen data on reentry and protects act
   await expect(page.getByLabel('Harbor update')).toBeDisabled();
   await button(page, 'Cancel').click();
   await expect(button(page, 'Apply update')).toBeEnabled();
+});
+
+test('keeps long reports, storage warnings and Assets accessible in a narrow drawer', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  for (let i = 4; i < 20; i++) {
+    await exchange(page, 'N' + i, 'A');
+  }
+  // Another tab reset the record before the new data arrived.
+  await page.evaluate((name) => localStorage.removeItem(name), key);
+  await apply(page);
+  await page.setViewportSize({ width: 360, height: 320 });
+  await button(page, 'Assets').click();
+  const report = page.locator('.panel > .placement-feedback').getByRole('status');
+  const warning = page.getByRole('alert');
+  const catalog = page.getByRole('region', { name: 'Specimen catalog' });
+  await expect(report).toContainText('Kept N19');
+  await expect(warning).toContainText('Unsaved changes.');
+  await expect(catalog).toBeVisible();
+  await expect(catalog).toBeInViewport({ ratio: 1 });
+  await expect(warning).toBeInViewport({ ratio: 1 });
+  await report.press('End');
+  await expect.poll(() => report.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });
 
 test('restores an accepted update and its undo after a benchmark takes the canvas', async ({

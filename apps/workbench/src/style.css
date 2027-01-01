@@ -513,6 +513,11 @@ main > .workbench-error {
     background: var(--panel-raised);
     border-bottom: 1px solid var(--stroke);
   }
+  /* A report can list every pin. Keep the warning and catalog in view. */
+  .panel > .placement-feedback [role='status'] {
+    max-height: 25vh;
+    overflow: auto;
+  }
   @media (max-height: 480px) {
     /* A multiline warning must leave room to scroll the catalog. */
     .placement-feedback + .specimens .specimen-options {
