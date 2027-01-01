@@ -171,7 +171,7 @@ async function waitForBenchmark(load: typeof importBenchmark, signal: AbortSigna
   }
 }
 
-const SOURCE_CONTROLS = '.placement-actions, .specimens, .edge-actions';
+const SOURCE_CONTROLS = '.placement-actions, .placement-feedback, .specimens, .edge-actions';
 
 function focusLost(): boolean {
   const active = document.activeElement;
@@ -963,7 +963,11 @@ export function Workbench({
           </nav>
           {inPanel && failureNotice}
           {drawer === 'assets' && placement && (
-            <PlacementFeedback actions={placement} editing={settings.edit} />
+            <PlacementFeedback
+              actions={placement}
+              editing={settings.edit}
+              onFinish={backend === 'ready' ? returnFocus : undefined}
+            />
           )}
           {drawer === 'assets' &&
             session &&

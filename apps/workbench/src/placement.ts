@@ -398,9 +398,12 @@ export function createPlacementDemo(
         hasChanges: !!live.saved || blocked,
         canUndo: !blocked && live.saved !== null && live.saved.transaction !== null,
         begin(id: string) {
+          if (!owner || owner !== live.editor) {
+            return false;
+          }
           // A successful begin already reported its first preview. That
           // reason can be the final one if the pointer never enters a slot.
-          const result = owner ? owner.begin(id) : ({ ok: false, reason: 'unavailable' } as const);
+          const result = owner.begin(id);
           if (!result.ok) {
             live.message = reasonText[result.reason];
             feedbackRevision++;
@@ -412,7 +415,13 @@ export function createPlacementDemo(
           return owner?.cancel();
         },
         undo() {
-          if (!owner || blocked || !live.saved || live.saved.transaction === null) {
+          if (
+            !owner ||
+            owner !== live.editor ||
+            blocked ||
+            !live.saved ||
+            live.saved.transaction === null
+          ) {
             return false;
           }
           const result = owner.undo(live.saved.transaction);

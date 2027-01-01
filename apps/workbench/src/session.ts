@@ -1185,6 +1185,10 @@ export function openSession(
         editQueue.flush();
       }
     }
+    if (active && source?.kind === 'placed' && prepared === next && !ownsPlaced()) {
+      unavailable(placedReplacedMessage());
+      return false;
+    }
     return ownsPlaced() && prepared === next;
   }
 

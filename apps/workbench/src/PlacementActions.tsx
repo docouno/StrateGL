@@ -6,14 +6,65 @@ export function PlacementFeedback({
   actions,
   editing,
   summary,
+  onFinish,
 }: {
   actions: PlacementControls;
   editing: boolean;
   summary?: string;
+  onFinish?: (() => void) | undefined;
 }) {
   const { blocked, error, message } = actions;
+  const box = useRef<HTMLDivElement>(null);
+  const hadFocus = useRef(false);
+  const restoreFocus = useEffectEvent(() => {
+    const element = box.current;
+    if (!onFinish || !element) {
+      return;
+    }
+    const hidden = element.getClientRects().length === 0;
+    const focused = document.activeElement;
+    if (hidden) {
+      if (hadFocus.current || (focused && element.contains(focused))) {
+        hadFocus.current = false;
+        if (!focused || focused === document.body || element.contains(focused)) {
+          onFinish();
+        }
+      }
+    } else if (hadFocus.current && (!focused || focused === document.body)) {
+      hadFocus.current = false;
+      onFinish();
+    }
+  });
+  useLayoutEffect(() => {
+    restoreFocus();
+  }, [actions]);
+  useLayoutEffect(() => {
+    if (!onFinish) {
+      return;
+    }
+    const narrow = window.matchMedia('(max-width: 697px)');
+    narrow.addEventListener('change', restoreFocus);
+    return () => narrow.removeEventListener('change', restoreFocus);
+  }, [onFinish]);
   return (
-    <div className="placement-feedback">
+    <div
+      ref={box}
+      className="placement-feedback"
+      onFocusCapture={() => {
+        if (onFinish) {
+          hadFocus.current = true;
+        }
+      }}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          const hidden = event.currentTarget.getClientRects().length === 0;
+          hadFocus.current = false;
+          if (onFinish && hidden && event.relatedTarget === null) {
+            onFinish();
+          }
+        }
+      }}
+    >
       {!blocked && (
         <div role="status">
           {summary && <strong>{summary}</strong>}

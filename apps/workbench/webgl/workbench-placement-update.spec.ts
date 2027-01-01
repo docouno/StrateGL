@@ -91,6 +91,16 @@ for (const mode of ['plan', 'isometric']) {
       await move(page);
       await apply(page);
       await expect(feedback(page)).toContainText('Undo available while editing.');
+      if (mode === 'plan') {
+        await page.setViewportSize({ width: 760, height: 240 });
+        const shortReport = feedback(page).getByRole('status');
+        const shortMetrics = await shortReport.evaluate((element) => ({
+          scrollHeight: element.scrollHeight,
+          clientHeight: element.clientHeight,
+        }));
+        expect(shortMetrics.scrollHeight).toBeLessThanOrEqual(shortMetrics.clientHeight);
+        await page.setViewportSize({ width: 1280, height: 720 });
+      }
       await expect(button(page, 'Undo')).toBeEnabled();
       const result = await current(page);
       expect(result).toMatchObject({
@@ -126,9 +136,12 @@ for (const mode of ['plan', 'isometric']) {
       await zoomTo(page, pitch);
       await button(page, mode === 'plan' ? 'Isometric' : 'Plan').click();
       expect((await current(page)).places).toEqual(result.places);
+      await button(page, mode === 'plan' ? 'Plan' : 'Isometric').click();
+      await waitIdle(page);
 
       await page.reload();
       expect((await current(page)).state).toEqual(result.state);
+      expect((await frame(page)).stats.viewMode).toBe(mode);
       await button(page, 'Undo').click();
       expect(await current(page)).toMatchObject({
         metric: 0.25,
@@ -638,6 +651,12 @@ test('keeps long reports scrollable without alerts, and keeps warnings and Asset
   await expect(warning).toBeInViewport({ ratio: 1 });
   await report.press('End');
   await expect.poll(() => report.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  // Widening past 697px hides the standalone Assets feedback strip; return focus off body.
+  await expect(report).toBeFocused();
+  await page.setViewportSize({ width: 800, height: 320 });
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.getAttribute('role') ?? ''))
+    .toBe('application');
 });
 
 test('restores an accepted update and clears an active gesture after a benchmark takes the canvas', async ({
@@ -649,11 +668,14 @@ test('restores an accepted update and clears an active gesture after a benchmark
   await page.evaluate(() => window.appTrace.engine!.interaction.select('A'));
   await button(page, 'Choose destination').click();
   await expect(button(page, 'Apply update')).toBeDisabled();
+  const firstStart = await page.evaluate(() => window.appTrace.frames.length);
   await button(page, 'Run benchmark').click();
-  await page.waitForFunction(() =>
-    window.appTrace.frames.some(
-      ({ stats }) => stats.visibleInstances === 10001 && stats.chunkUploads > 0,
-    ),
+  await page.waitForFunction(
+    (from) =>
+      window.appTrace.frames
+        .slice(from)
+        .some(({ stats }) => stats.visibleInstances === 10001 && stats.chunkUploads > 0),
+    firstStart,
   );
   await button(page, 'Cancel benchmark').press('Enter');
   await waitIdle(page);
@@ -665,11 +687,14 @@ test('restores an accepted update and clears an active gesture after a benchmark
   await apply(page);
   const updatedGrid = await current(page);
   const record = await raw(page);
+  const secondStart = await page.evaluate(() => window.appTrace.frames.length);
   await button(page, 'Run benchmark').click();
-  await page.waitForFunction(() =>
-    window.appTrace.frames.some(
-      ({ stats }) => stats.visibleInstances === 10001 && stats.chunkUploads > 0,
-    ),
+  await page.waitForFunction(
+    (from) =>
+      window.appTrace.frames
+        .slice(from)
+        .some(({ stats }) => stats.visibleInstances === 10001 && stats.chunkUploads > 0),
+    secondStart,
   );
   await button(page, 'Cancel benchmark').press('Enter');
   await waitIdle(page);
