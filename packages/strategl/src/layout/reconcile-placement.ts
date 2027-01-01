@@ -23,21 +23,31 @@ export interface ReconcilePlacementOptions {
   /** A fresh identity for the supplied snapshot, distinct from state.baseKey. */
   readonly baseKey: string;
   readonly state: PlacementState;
+  /** Latest accepted move or swap transaction to rebind, or null when there is no undo. */
   readonly transaction: LayoutTransaction | null;
   /** Nodes that must stay at the new base positions, independent of editing permissions. */
   readonly fixedNodeIds?: readonly string[];
 }
 
-export interface Claim {
+export interface PlacementClaim {
   readonly nodeId: string;
   readonly place: NodePlace;
 }
 
 type LostNode = 'missing' | 'unsupported' | 'reparented';
-type Pruned = Claim & { readonly reason: LostNode | 'outside' };
-type Conflict = Claim & { readonly reason: 'fixed' | 'contested' | 'occupied' };
 
-export type UndoFailure =
+export type PlacementPruned = PlacementClaim & { readonly reason: LostNode | 'outside' };
+
+export type PlacementConflict =
+  | (PlacementClaim & { readonly reason: 'occupied'; readonly occupantId: string })
+  | (PlacementClaim & {
+      readonly reason: 'fixed';
+      /** Null when nodeId itself is protected; otherwise the fixed node or unit landmark occupying the slot. */
+      readonly occupantId: string | null;
+    })
+  | (PlacementClaim & { readonly reason: 'contested' });
+
+export type PlacementUndoFailure =
   | { readonly reason: 'missing-transaction' | 'invalid' | 'stale' }
   | { readonly reason: LostNode | 'fixed' | 'changed' | 'outside'; readonly nodeId: string }
   | {
@@ -50,13 +60,15 @@ export type UndoFailure =
 export interface PlacementReconciliation {
   readonly state: PlacementState;
   readonly transaction: LayoutTransaction | null;
-  readonly applied: readonly Claim[];
-  readonly pruned: readonly Pruned[];
-  readonly conflicts: readonly Conflict[];
+  readonly applied: readonly PlacementClaim[];
+  readonly pruned: readonly PlacementPruned[];
+  readonly conflicts: readonly PlacementConflict[];
   /** Every automatic difference from the new base, including applied automatic claims. */
   readonly displaced: readonly PlacementStep[];
-  readonly undoFailure: UndoFailure | null;
+  readonly undoFailure: PlacementUndoFailure | null;
 }
+
+const INVALID_TRANSACTION = Object.freeze({});
 
 function lostNode(grid: PlacementGrid, nodeId: string, slot: NodeSlot): LostNode | null {
   const reason = grid.source(nodeId);
@@ -72,19 +84,20 @@ function lostNode(grid: PlacementGrid, nodeId: string, slot: NodeSlot): LostNode
 // leaves its target open to automatic claims.
 function uniqueTargets(
   field: Field,
-  claims: readonly Claim[],
+  claims: readonly PlacementClaim[],
   pinned: boolean,
-  conflicts: Conflict[],
-  pins?: ReadonlyMap<number, Claim | null>,
+  conflicts: PlacementConflict[],
+  pins?: ReadonlyMap<number, PlacementClaim | null>,
 ) {
-  const targets = new Map<number, Claim | null>();
+  const targets = new Map<number, PlacementClaim | null>();
   for (const claim of claims) {
     if (claim.place.pinned !== pinned) {
       continue;
     }
     const address = slotIndex(field, claim.place.slot);
-    if (pins?.get(address)) {
-      conflicts.push(Object.freeze({ ...claim, reason: 'occupied' }));
+    const pin = pins?.get(address);
+    if (pin) {
+      conflicts.push(Object.freeze({ ...claim, reason: 'occupied', occupantId: pin.nodeId }));
       continue;
     }
     const previous = targets.get(address);
@@ -104,15 +117,15 @@ function uniqueTargets(
 function assignField(
   grid: PlacementGrid,
   field: Field,
-  claims: readonly Claim[],
-  applied: Claim[],
-  conflicts: Conflict[],
+  claims: readonly PlacementClaim[],
+  applied: PlacementClaim[],
+  conflicts: PlacementConflict[],
   changes: Map<string, NodePlace>,
 ) {
   const { occupied } = field;
   const pins = uniqueTargets(field, claims, true, conflicts);
   const automatic = uniqueTargets(field, claims, false, conflicts, pins);
-  const accepted = new Map<string, Claim>();
+  const accepted = new Map<string, PlacementClaim>();
   for (const targets of [pins, automatic]) {
     for (const claim of targets.values()) {
       if (claim) {
@@ -124,19 +137,19 @@ function assignField(
   // Assume all unique requests can leave their bases. A stationary occupant
   // blocks the automatic request for its slot, then the request for that
   // author's slot, and so on. Cycles and chains ending in a vacancy survive.
-  const blocked: Claim[] = [];
+  const blocked: Array<{ readonly claim: PlacementClaim; readonly occupantId: string }> = [];
   for (const [address, claim] of automatic) {
     const occupant = occupied.get(address);
     if (claim && occupant !== undefined && !accepted.has(occupant)) {
-      blocked.push(claim);
+      blocked.push({ claim, occupantId: occupant });
     }
   }
-  for (const claim of blocked) {
+  for (const { claim, occupantId } of blocked) {
     accepted.delete(claim.nodeId);
-    conflicts.push(Object.freeze({ ...claim, reason: 'occupied' }));
+    conflicts.push(Object.freeze({ ...claim, reason: 'occupied', occupantId }));
     const next = automatic.get(slotIndex(field, grid.original(claim.nodeId)!));
     if (next) {
-      blocked.push(next);
+      blocked.push({ claim: next, occupantId: claim.nodeId });
     }
   }
 
@@ -177,12 +190,12 @@ function assignField(
 }
 
 function distribute(grid: PlacementGrid, saved: SavedPlacement, fixed: ReadonlySet<string>) {
-  const applied: Claim[] = [];
-  const pruned: Pruned[] = [];
-  const conflicts: Conflict[] = [];
+  const applied: PlacementClaim[] = [];
+  const pruned: PlacementPruned[] = [];
+  const conflicts: PlacementConflict[] = [];
   const displaced: PlacementStep[] = [];
   const changes = new Map<string, NodePlace>();
-  const groups = new Map<Field, Claim[]>();
+  const groups = new Map<Field, PlacementClaim[]>();
   for (const [nodeId, place] of saved.changes) {
     const { slot } = place;
     const reason = lostNode(grid, nodeId, slot);
@@ -197,11 +210,16 @@ function distribute(grid: PlacementGrid, saved: SavedPlacement, fixed: ReadonlyS
       continue;
     }
     const occupant = field.occupied.get(address);
-    if (
-      fixed.has(nodeId) ||
-      (occupant !== undefined && (fixed.has(occupant) || !grid.isNode(occupant)))
-    ) {
-      conflicts.push(Object.freeze({ nodeId, place, reason: 'fixed' }));
+    const selfFixed = fixed.has(nodeId);
+    if (selfFixed || (occupant !== undefined && (fixed.has(occupant) || !grid.isNode(occupant)))) {
+      conflicts.push(
+        Object.freeze({
+          nodeId,
+          place,
+          reason: 'fixed',
+          occupantId: selfFixed ? null : occupant!,
+        }),
+      );
       continue;
     }
     let group = groups.get(field);
@@ -236,7 +254,7 @@ function checkUndo(
   grid: PlacementGrid,
   fixed: ReadonlySet<string>,
   changes: ReadonlyMap<string, NodePlace>,
-): LayoutTransaction | UndoFailure | null {
+): LayoutTransaction | PlacementUndoFailure | null {
   if (raw === null) {
     return saved.undoOf ? { reason: 'missing-transaction' } : null;
   }
@@ -293,11 +311,19 @@ export function reconcilePlacement(
   );
   const baseKey = own(options, 'baseKey');
   check(id(baseKey), 'Expected a nonempty placement baseKey');
-  const raw = options.transaction;
+  check(Object.hasOwn(options, 'transaction'), 'Expected saved placement and transaction');
+  let raw: unknown;
+  try {
+    raw = own(options, 'transaction');
+  } catch {
+    raw = INVALID_TRANSACTION;
+  }
+  check(raw !== undefined, 'Expected saved placement and transaction');
   const fixedIds = own(options, 'fixedNodeIds');
+  check(Object.hasOwn(options, 'state'), 'Expected saved placement and transaction');
   let saved: SavedPlacement;
   try {
-    saved = readPlacementState(options.state);
+    saved = readPlacementState(own(options, 'state'));
   } catch (cause) {
     throw new PlacementError('invalid-initial', 'Invalid saved placement state', { cause });
   }
@@ -305,9 +331,7 @@ export function reconcilePlacement(
   if (saved.implicit) {
     saved.changes.set(saved.implicit.nodeId, saved.implicit.place);
   }
-  const grid = indexPlacement(
-    validateSceneSnapshot(snapshot, { collectTargets: true, buildRouting: true }),
-  );
+  const grid = indexPlacement(validateSceneSnapshot(snapshot, { collectTargets: true }));
   const fixed = new Set<string>();
   if (fixedIds !== undefined) {
     forEachDense(fixedIds, 'fixed nodes', (nodeId) => {

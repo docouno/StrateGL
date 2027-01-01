@@ -6,6 +6,8 @@ import {
   type NodePlace,
   type NodePosition,
   type NodeSlot,
+  type PlacementClaim,
+  type PlacementConflict,
   type PlacementMode,
   type PlacementState,
 } from '../src/layout.js';
@@ -55,17 +57,16 @@ function board(mode: PlacementMode, minFreeSlots: number) {
   }
   expect(base.size).toBe(scene.placements.length);
   const snapshot = packScene(layout);
-  const validated = validateSceneSnapshot(snapshot, { collectTargets: true, buildRouting: true });
+  const validated = validateSceneSnapshot(snapshot, { collectTargets: true });
   return { snapshot, validated, cells, base };
 }
 
 type Board = ReturnType<typeof board>;
-type Claim = { nodeId: string; place: NodePlace };
 
 // Exhaust every subset. An automatic request may take a used cell only if its
 // occupant has also secured a destination. Pins alone may displace a bystander.
-function largestSubset(base: Board['base'], pins: Claim[], automatic: Claim[]) {
-  let best: Claim[] = [];
+function largestSubset(base: Board['base'], pins: PlacementClaim[], automatic: PlacementClaim[]) {
+  let best: PlacementClaim[] = [];
   for (let mask = 1; mask < 2 ** automatic.length; mask++) {
     const subset = automatic.filter((_, i) => (mask & (1 << i)) !== 0);
     const moving = [...pins, ...subset].map((c) => c.nodeId);
@@ -108,7 +109,7 @@ function expected({ cells, base }: Board, state: PlacementState, fixedNodeIds: s
     }
     return true;
   });
-  const unique = (rows: Claim[]) =>
+  const unique = (rows: PlacementClaim[]) =>
     rows.filter((c) => {
       if (rows.some((other) => c !== other && c.place.slot === other.place.slot)) {
         conflicts.set(c.nodeId, 'contested');
@@ -141,12 +142,28 @@ function expected({ cells, base }: Board, state: PlacementState, fixedNodeIds: s
       displaced.push({ nodeId, from: { slot, pinned: false }, to: { slot: to, pinned: false } });
     }
   }
+  const finalBySlot = new Map<NodeSlot, string>();
+  for (const [nodeId, slot] of base) {
+    finalBySlot.set(final.get(nodeId) ?? slot, nodeId);
+  }
   return {
     applied,
     pruned: pruned.map((c) => ({ ...c, reason: 'outside' })),
     conflicts: claims
       .filter((c) => !pruned.includes(c) && !applied.includes(c))
-      .map((c) => ({ ...c, reason: conflicts.get(c.nodeId) ?? 'occupied' })),
+      .map((c): PlacementConflict => {
+        const reason = conflicts.get(c.nodeId) ?? 'occupied';
+        if (reason === 'contested') {
+          return { ...c, reason };
+        }
+        if (reason === 'fixed') {
+          const occupantId = fixed.includes(c.nodeId)
+            ? null
+            : [...base].find(([, s]) => s === c.place.slot)![0];
+          return { ...c, reason, occupantId };
+        }
+        return { ...c, reason, occupantId: finalBySlot.get(c.place.slot)! };
+      }),
     displaced,
     state: {
       revision: state.revision,

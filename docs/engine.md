@@ -315,8 +315,8 @@ A surviving operation retains its revision. After a successful frame call `engin
 When `undoFailure` is present, the proposal clears both `state.undoOf` and `transaction`. A later update cannot revive the lost operation. Report the cause immediately.
 
 - `missing-transaction`, `invalid` or `stale` describe a missing, malformed or mismatched operation.
-- `missing`, `unsupported`, `reparented` or `fixed` identify an ineligible participant by `nodeId`. A changed destination or pin mode gives `changed`.
-- `outside` identifies a lost return slot. For `occupied`, the report includes `nodeId`, `slot` and `occupantId`. Neither participant in a swap blocks the other. The engine never moves a third object to make an undo possible.
+- `missing`, `unsupported`, `reparented` or `fixed` identify an ineligible participant by `nodeId`. A changed destination or pin mode gives `changed` with `nodeId`.
+- `outside` identifies a lost return slot by `nodeId`. For `occupied`, the report includes `nodeId`, `slot` and `occupantId`. Neither participant in a swap blocks the other. The engine never moves a third object to make an undo possible.
 
 ## Map labels
 

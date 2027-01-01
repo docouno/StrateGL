@@ -23,10 +23,12 @@ export {
 } from './layout/placement-state.js';
 export {
   reconcilePlacement,
-  type Claim,
+  type PlacementClaim,
+  type PlacementConflict,
+  type PlacementPruned,
   type PlacementReconciliation,
+  type PlacementUndoFailure,
   type ReconcilePlacementOptions,
-  type UndoFailure,
 } from './layout/reconcile-placement.js';
 export type {
   Bounds,

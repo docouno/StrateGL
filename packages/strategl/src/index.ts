@@ -26,10 +26,12 @@ export {
   type PriorPlace,
 } from './layout/placement-state.js';
 export type {
-  Claim,
+  PlacementClaim,
+  PlacementConflict,
+  PlacementPruned,
   PlacementReconciliation,
+  PlacementUndoFailure,
   ReconcilePlacementOptions,
-  UndoFailure,
 } from './layout/reconcile-placement.js';
 export type {
   Bounds,
