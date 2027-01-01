@@ -16,7 +16,11 @@ export function localSlot(
   u: number,
   v: number,
 ): NodeSlot {
-  return Object.freeze({ explicitContainerId, localU: u - origin.u, localV: v - origin.v });
+  return Object.freeze({
+    explicitContainerId,
+    localU: u - origin.u || 0,
+    localV: v - origin.v || 0,
+  });
 }
 
 export function worldPoint(origin: Point, slot: NodeSlot): Point {
@@ -24,10 +28,9 @@ export function worldPoint(origin: Point, slot: NodeSlot): Point {
 }
 
 export function slotIndex(field: Field, slot: NodeSlot): number {
-  const point = worldPoint(field.origin, slot);
-  return Number.isSafeInteger(point.u) && Number.isSafeInteger(point.v)
-    ? routingSlot(field.grid, point.u, point.v)
-    : -1;
+  const u = field.origin.u + slot.localU;
+  const v = field.origin.v + slot.localV;
+  return Number.isSafeInteger(u) && Number.isSafeInteger(v) ? routingSlot(field.grid, u, v) : -1;
 }
 
 export interface PlacementGrid {
@@ -39,24 +42,47 @@ export interface PlacementGrid {
 
 /** Index only actual objects. Grid reserves can be much larger than the population. */
 export function indexPlacement(validated: ValidatedSnapshotStructure): PlacementGrid {
-  const { captured, targets, routing } = validated;
-  check(!!captured && !!targets && !!routing, 'Placement requires a resident grid');
-  const { slots, nodeCount, containerCount } = targets;
+  const { captured, targets } = validated;
+  check(
+    !!captured && !!targets && captured.leaves.length > 0,
+    'Placement requires a resident grid',
+  );
+  const { nodes, landmarks, leaves, fragments } = captured;
+  const {
+    slots,
+    nodeCount,
+    containerCount,
+    primaryFragments,
+    entityChunks,
+    entityRows,
+    chunkOrigins,
+    chunkNodes,
+    chunkLandmarks,
+  } = targets;
+  const total = nodeCount + landmarks.length;
   const fields = new Map<string, Field>();
-  const base = new Array<NodeSlot | null>(nodeCount + captured.landmarks.length).fill(null);
-  for (const { logicalContainerId, grid } of captured.leaves) {
+  const coords = new Float64Array(total * 2);
+  coords.fill(NaN);
+  const base = new Array<NodeSlot | null>(total).fill(null);
+  for (const { logicalContainerId, grid } of leaves) {
     if (grid) {
-      const { u, v } = routing.ends.get(logicalContainerId)!;
+      const { u, v } = fragments[primaryFragments[slots.get(logicalContainerId)!]!]!;
       fields.set(logicalContainerId, { origin: { u, v }, grid, occupied: new Map() });
     }
   }
-  for (let rank = 0; rank < base.length; rank++) {
-    const row = rank < nodeCount ? captured.nodes[rank]! : captured.landmarks[rank - nodeCount]!;
-    const end = routing.ends.get(row.id)!;
-    if (end.spanU === 1 && end.spanV === 1) {
-      const field = fields.get(row.containerId)!;
-      base[rank] = localSlot(row.containerId, field.origin, end.u, end.v);
-      field.occupied.set(routingSlot(field.grid, end.u, end.v), row.id);
+  for (let rank = 0; rank < total; rank++) {
+    const chunkIndex = entityChunks[rank]!;
+    const row = entityRows[rank]!;
+    const cols = rank < nodeCount ? chunkNodes[chunkIndex]! : chunkLandmarks[chunkIndex]!;
+    if (cols.spanU[row] === 1 && cols.spanV[row] === 1) {
+      const entity = rank < nodeCount ? nodes[rank]! : landmarks[rank - nodeCount]!;
+      const field = fields.get(entity.containerId)!;
+      const origin = chunkOrigins[chunkIndex]!;
+      const u = origin[0]! + cols.u[row]!;
+      const v = origin[1]! + cols.v[row]!;
+      coords[rank * 2] = u - field.origin.u;
+      coords[rank * 2 + 1] = v - field.origin.v;
+      field.occupied.set(routingSlot(field.grid, u, v), entity.id);
     }
   }
 
@@ -67,7 +93,24 @@ export function indexPlacement(validated: ValidatedSnapshotStructure): Placement
 
   function original(nodeId: string): NodeSlot | null {
     const index = slots.get(nodeId);
-    return index === undefined ? null : (base[index - containerCount] ?? null);
+    if (index === undefined) {
+      return null;
+    }
+    const rank = index - containerCount;
+    if (rank < 0 || rank >= total || Number.isNaN(coords[rank * 2]!)) {
+      return null;
+    }
+    let slot = base[rank]!;
+    if (!slot) {
+      const entity = rank < nodeCount ? nodes[rank]! : landmarks[rank - nodeCount]!;
+      slot = Object.freeze({
+        explicitContainerId: entity.containerId,
+        localU: coords[rank * 2]! || 0,
+        localV: coords[rank * 2 + 1]! || 0,
+      });
+      base[rank] = slot;
+    }
+    return slot;
   }
 
   function source(nodeId: string): 'invalid' | 'unknown' | 'unsupported' | null {
@@ -79,7 +122,7 @@ export function indexPlacement(validated: ValidatedSnapshotStructure): Placement
       return 'unknown';
     }
     const rank = index - containerCount;
-    return rank >= 0 && rank < nodeCount && base[rank] ? null : 'unsupported';
+    return rank >= 0 && rank < nodeCount && !Number.isNaN(coords[rank * 2]!) ? null : 'unsupported';
   }
 
   return { fields, isNode, original, source };

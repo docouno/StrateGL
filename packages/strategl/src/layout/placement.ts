@@ -60,7 +60,7 @@ export interface PlacementModel {
   forEachPosition(visit: (nodeId: string, point: Point) => void): void;
 }
 
-/** Requires captured targets and fully validated routing geometry, even without a visible route. */
+/** Requires captured targets and a validated resident grid layout. */
 export function createPlacement(
   validated: ValidatedSnapshotStructure,
   baseKey: string,

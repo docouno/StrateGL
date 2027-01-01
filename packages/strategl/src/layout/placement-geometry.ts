@@ -146,8 +146,8 @@ export function createPlacementGeometry(
   validated: ValidatedSnapshotStructure,
   placement: Pick<PlacementModel, 'forEachPosition'>,
 ): PlacementGeometry {
-  const { captured, targets: base, routing } = validated;
-  check(!!captured && !!base && !!routing, 'Expected a validated placement grid');
+  const { captured, targets: base } = validated;
+  check(!!captured && !!base && captured.leaves.length > 0, 'Expected a validated placement grid');
   const { chunks, targets } = workingTables(captured, base);
   const snapshot = { ...captured, chunks };
   const original = captured.chunks;
@@ -284,9 +284,13 @@ export function createPlacementGeometry(
   // Apply all changes to one captured baseline before building any index or pages.
   const initial = repack((visit) => {
     placement.forEachPosition((id, point) => {
-      const start = routing.ends.get(id)!;
-      if (point.u !== start.u || point.v !== start.v) {
-        visit(targets.slots.get(id)! - targets.containerCount, point);
+      const rank = targets.slots.get(id)! - targets.containerCount;
+      const ci = entityChunks[rank]!;
+      const row = entityRows[rank]!;
+      const origin = targets.chunkOrigins[ci]!;
+      const cols = chunkNodes[ci]!;
+      if (point.u !== origin[0]! + cols.u[row]! || point.v !== origin[1]! + cols.v[row]!) {
+        visit(rank, point);
       }
     });
   });
