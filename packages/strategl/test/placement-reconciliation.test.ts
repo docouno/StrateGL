@@ -65,6 +65,27 @@ function json<T>(input: T) {
   return JSON.parse(JSON.stringify(input)) as T;
 }
 
+function catchError(run: () => unknown): unknown {
+  try {
+    run();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('Expected call to throw');
+}
+
+function expectRangeErrorOnly(run: () => unknown) {
+  const error = catchError(run);
+  expect(error).toBeInstanceOf(RangeError);
+  expect(error).not.toBeInstanceOf(PlacementError);
+}
+
+function expectInvalidInitial(run: () => unknown) {
+  const error = catchError(run);
+  expect(error).toBeInstanceOf(PlacementError);
+  expect((error as PlacementError).code).toBe('invalid-initial');
+}
+
 function propose(
   snapshot: SceneSnapshot,
   state: PlacementState,
@@ -192,61 +213,55 @@ it('rejects invalid calls and damaged records before producing a partial proposa
       fixedNodeIds,
     })),
   ]) {
-    expect(() => reconcilePlacement(snapshot, input as typeof options)).toThrow(RangeError);
-    expect(() => reconcilePlacement(snapshot, input as typeof options)).not.toThrow(PlacementError);
+    expectRangeErrorOnly(() => reconcilePlacement(snapshot, input as typeof options));
   }
-  expect(() => reconcilePlacement(landmarkBoard, { ...options, fixedNodeIds: ['L'] })).toThrow(
-    RangeError,
+  expectRangeErrorOnly(() =>
+    reconcilePlacement(landmarkBoard, { ...options, fixedNodeIds: ['L'] }),
   );
-  expect(() => reconcilePlacement(landmarkBoard, { ...options, fixedNodeIds: ['L'] })).not.toThrow(
-    PlacementError,
-  );
-  expect(() => reconcilePlacement({ ...snapshot, leaves: [] }, options)).toThrow(RangeError);
-  expect(() => reconcilePlacement({ ...snapshot, leaves: [] }, options)).not.toThrow(
-    PlacementError,
-  );
+  expectRangeErrorOnly(() => reconcilePlacement({ ...snapshot, leaves: [] }, options));
   const invalid = structuredClone(snapshot);
   Object.assign(invalid.nodes[0]!.attributes, { metric: NaN });
-  expect(() => reconcilePlacement(invalid, options)).toThrow(RangeError);
-  expect(() => reconcilePlacement(invalid, options)).not.toThrow(PlacementError);
+  expectRangeErrorOnly(() => reconcilePlacement(invalid, options));
   const detached = structuredClone(snapshot);
   const buffer = detached.chunks[0]!.origin.buffer;
   structuredClone(buffer, { transfer: [buffer] });
-  expect(() => reconcilePlacement(detached, options)).toThrow(RangeError);
-  expect(() => reconcilePlacement(detached, options)).not.toThrow(PlacementError);
+  expectRangeErrorOnly(() => reconcilePlacement(detached, options));
 
   // Reject prototype fallback if a getter removes state or transaction mid-read,
   // and isolate throwing transaction accessors to undo failure only.
+  let stateGetterCalls = 0;
   const protoFallback = Object.create({ state, transaction: null }) as Record<string, unknown>;
   Object.defineProperty(protoFallback, 'baseKey', {
     enumerable: true,
     get() {
+      stateGetterCalls++;
       delete protoFallback.state;
       return 'v2';
     },
   });
   protoFallback.state = null;
   protoFallback.transaction = null;
-  expect(() =>
+  expectRangeErrorOnly(() =>
     reconcilePlacement(snapshot, protoFallback as unknown as ReconcilePlacementOptions),
-  ).toThrow(RangeError);
-  expect(() =>
-    reconcilePlacement(snapshot, protoFallback as unknown as ReconcilePlacementOptions),
-  ).not.toThrow(PlacementError);
+  );
+  expect(stateGetterCalls).toBe(1);
 
+  let txGetterCalls = 0;
   const txFallback = Object.create({ transaction: null }) as Record<string, unknown>;
   Object.defineProperty(txFallback, 'baseKey', {
     enumerable: true,
     get() {
+      txGetterCalls++;
       delete txFallback.transaction;
       return 'v2';
     },
   });
   txFallback.state = state;
   txFallback.transaction = null;
-  expect(() =>
+  expectRangeErrorOnly(() =>
     reconcilePlacement(snapshot, txFallback as unknown as ReconcilePlacementOptions),
-  ).toThrow(RangeError);
+  );
+  expect(txGetterCalls).toBe(1);
 
   const throwingTx: Record<string, unknown> = { baseKey: 'v2', state };
   Object.defineProperty(throwingTx, 'transaction', {
@@ -282,9 +297,9 @@ it('rejects invalid calls and damaged records before producing a partial proposa
     { ...state, undoOf: [...undoOf, { nodeId: 'B', from: { slot: slot(3), pinned: true } }] },
     { ...state, undoOf: [...undoOf, { nodeId: 'B', from: { slot: slot(5), pinned: false } }] },
   ]) {
-    expect(() =>
+    expectInvalidInitial(() =>
       reconcilePlacement(snapshot, { ...options, state: raw as PlacementState }),
-    ).toThrow(expect.objectContaining({ name: 'PlacementError', code: 'invalid-initial' }));
+    );
   }
   const zero = propose(snapshot, { ...saved([]), revision: -0 });
   expect(zero.state.revision).toBe(0);
@@ -387,9 +402,7 @@ it('preserves both modes on a full field, including an implicit automatic partne
     { nodeId: 'B', place: { slot: slot(3), pinned: false }, reason: 'missing' },
   ]);
   expect(implicitMissing.undoFailure).toEqual({ reason: 'missing', nodeId: 'B' });
-  expect(() => open(reversed, state)).toThrow(
-    expect.objectContaining({ name: 'PlacementError', code: 'invalid-initial' }),
-  );
+  expectInvalidInitial(() => open(reversed, state));
 });
 
 it('checks final occupancy, pin mode, pinned moves, numeric slot order and nested undo', () => {
