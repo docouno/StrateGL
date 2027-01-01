@@ -215,6 +215,35 @@ it('leaves room for local and cross-chunk moves next to the named references', (
   expect(route.status === 'routed' && route.route.points[0]).toEqual({ u: 1.5, v: 2 });
 });
 
+it.each([
+  ['harbor-free', 0.5, ['A', 'B', 'E', 'N2']],
+  ['harbor-occupied', 2, ['E', 'N2', 'A', 'B']],
+] as const)('builds the %s grid before applying saved positions', (harbor, weight, firstRow) => {
+  const original = preparePreset('placement').snapshot;
+  const { placed, snapshot } = preparePreset('placement', { harbor });
+  expect(snapshot.nodes.map(({ id }) => id).sort()).toEqual(
+    original.nodes.map(({ id }) => (id === 'N3' ? 'E' : id)).sort(),
+  );
+  expect(snapshot.leaves[0]?.grid).toEqual({ u: 1, v: 1, columns: 9, rows: 9, occupied: 65 });
+  const positions = new Map(placed.placements.map(({ entityId, u, v }) => [entityId, [u, v]]));
+  firstRow.forEach((id, i) => expect(positions.get(id)).toEqual([1 + 2 * i, 1]));
+  expect(positions.get('Gate')).toEqual([3, 13]);
+  expect(positions.get('Pier')).toEqual([7, 13]);
+  expect(placed.placements.some(({ u, v }) => u === 5 && v === 17)).toBe(false);
+  expect(snapshot.nodes.find(({ id }) => id === 'A')?.attributes.metric).toBe(0.25);
+  expect(snapshot.edges.find(({ id }) => id === 'Link')).toMatchObject({
+    source: { entityId: 'A', portId: 'out' },
+    target: { entityId: 'B' },
+    directed: true,
+  });
+  expect(snapshot.edges.find(({ id }) => id === 'Arrival')).toMatchObject({
+    source: { entityId: 'E' },
+    target: { entityId: 'N2' },
+    directed: true,
+    weight,
+  });
+});
+
 it('translates all placed geometry and fits the physical bounds of the active preset', () => {
   const near = preparePreset('prisms-100');
   const far = preparePreset('far-coords');
