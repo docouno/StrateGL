@@ -342,11 +342,12 @@ export function reconcilePlacement(
 
   const { changes, ...report } = distribute(grid, saved, fixed);
   const undo = checkUndo(raw, saved, grid, fixed, changes);
-  const transaction = undo && 'forward' in undo ? Object.freeze({ ...undo, baseKey }) : null;
+  const kept = undo !== null && Object.hasOwn(undo, 'forward');
+  const transaction = kept ? Object.freeze({ ...(undo as LayoutTransaction), baseKey }) : null;
   return Object.freeze({
     state: savePlacement(baseKey, saved.revision, changes, transaction ? saved.undoOf : null),
     transaction,
     ...report,
-    undoFailure: undo && 'reason' in undo ? Object.freeze(undo) : null,
+    undoFailure: !kept && undo ? Object.freeze(undo as PlacementUndoFailure) : null,
   });
 }
