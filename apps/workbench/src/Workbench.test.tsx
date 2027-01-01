@@ -5,7 +5,7 @@ import type * as Benchmark from './benchmark.js';
 import { Controls } from './Controls.js';
 import { PerfMonitor } from './perf-monitor.js';
 import type { PlacementControls } from './placement.js';
-import { PlacementActions } from './PlacementActions.js';
+import { PlacementActions, PlacementFeedback } from './PlacementActions.js';
 import type { SourceState, openSession } from './session.js';
 import { defaultSettings } from './settings.js';
 import { Workbench } from './Workbench.js';
@@ -492,7 +492,11 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
   }
 });
 
-function stubPlacementLayout() {
+function stubPlacementLayout(hooks?: {
+  resize?: Array<() => void>;
+  media?: Array<() => void>;
+  onRect?: () => void;
+}) {
   const rect = {
     x: 0,
     y: 0,
@@ -504,9 +508,10 @@ function stubPlacementLayout() {
     bottom: 80,
     toJSON: () => ({}),
   };
-  const rectSpy = vi
-    .spyOn(HTMLElement.prototype, 'getClientRects')
-    .mockImplementation(() => [rect] as unknown as DOMRectList);
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(() => {
+    hooks?.onRect?.();
+    return [rect] as unknown as DOMRectList;
+  });
   const scrollDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
   Object.defineProperty(Element.prototype, 'scrollIntoView', {
     configurable: true,
@@ -521,15 +526,32 @@ function stubPlacementLayout() {
       onchange: null,
       addListener() {},
       removeListener() {},
-      addEventListener() {},
-      removeEventListener() {},
+      addEventListener(_type: string, listener: () => void) {
+        hooks?.media?.push(listener);
+      },
+      removeEventListener(_type: string, listener: () => void) {
+        const index = hooks?.media?.indexOf(listener) ?? -1;
+        if (index >= 0) {
+          hooks!.media!.splice(index, 1);
+        }
+      },
       dispatchEvent: () => false,
     }),
   });
   const originalResizeObserver = window.ResizeObserver;
   class StubResizeObserver {
+    readonly #callback: () => void;
+    constructor(callback: () => void) {
+      this.#callback = callback;
+      hooks?.resize?.push(callback);
+    }
     observe() {}
-    disconnect() {}
+    disconnect() {
+      const index = hooks?.resize?.indexOf(this.#callback) ?? -1;
+      if (index >= 0) {
+        hooks!.resize!.splice(index, 1);
+      }
+    }
   }
   window.ResizeObserver = StubResizeObserver as unknown as typeof ResizeObserver;
   return () => {
@@ -688,6 +710,147 @@ it('clears remembered focus when PlacementActions disables or collapses choices'
     } finally {
       emptyRects.mockRestore();
     }
+  } finally {
+    restoreLayout();
+  }
+});
+
+it('syncs PlacementFeedback focus across backend recovery, resize, and unfocused updates', () => {
+  const resize: Array<() => void> = [];
+  const media: Array<() => void> = [];
+  let rectReads = 0;
+  const restoreLayout = stubPlacementLayout({
+    resize,
+    media,
+    onRect: () => {
+      rectReads++;
+    },
+  });
+  try {
+    const makeActions = (overrides: Partial<PlacementControls> = {}): PlacementControls => ({
+      id: 'A',
+      place: { slot: { explicitContainerId: 'root', localU: 1, localV: 1 }, pinned: true },
+      active: false,
+      message: 'Added E and Arrival.',
+      error: '',
+      blocked: false,
+      feedbackRevision: 0,
+      version: 'harbor-free',
+      hasChanges: true,
+      canUndo: true,
+      begin: () => true,
+      cancel: () => false,
+      undo: () => true,
+      reset: () => true,
+      ...overrides,
+    });
+    const onFinish = vi.fn();
+    const { rerender } = render(
+      <aside className="panel">
+        <PlacementFeedback actions={makeActions()} editing={true} onFinish={onFinish} />
+      </aside>,
+    );
+    // Unfocused updates must not trigger synchronous layout measurements.
+    rectReads = 0;
+    rerender(
+      <aside className="panel">
+        <PlacementFeedback
+          actions={makeActions({ feedbackRevision: 1, message: 'Hovering cell.' })}
+          editing={true}
+          onFinish={onFinish}
+        />
+      </aside>,
+    );
+    expect(rectReads).toBe(0);
+
+    // 1. ready -> lost -> ready with silent focus drop to body must not steal focus later.
+    const status = screen.getByRole('status');
+    status.tabIndex = 0;
+    status.focus();
+    expect(document.activeElement).toBe(status);
+    rerender(
+      <aside className="panel">
+        <PlacementFeedback
+          actions={makeActions({ feedbackRevision: 1 })}
+          editing={true}
+          onFinish={undefined}
+        />
+      </aside>,
+    );
+    expect(resize).toHaveLength(0);
+    expect(media).toHaveLength(0);
+    const activeElementSpy = vi.spyOn(document, 'activeElement', 'get');
+    try {
+      activeElementSpy.mockReturnValue(document.body);
+      rerender(
+        <aside className="panel">
+          <PlacementFeedback
+            actions={makeActions({ feedbackRevision: 2 })}
+            editing={true}
+            onFinish={onFinish}
+          />
+        </aside>,
+      );
+      expect(onFinish).not.toHaveBeenCalled();
+
+      // 2. Focus acquired while lost (onFinish=undefined) is remembered once ready returns,
+      // and widening >697px returns focus to the map.
+      rerender(
+        <aside className="panel">
+          <PlacementFeedback
+            actions={makeActions({ feedbackRevision: 2 })}
+            editing={true}
+            onFinish={undefined}
+          />
+        </aside>,
+      );
+      activeElementSpy.mockReturnValue(status);
+      rerender(
+        <aside className="panel">
+          <PlacementFeedback
+            actions={makeActions({ feedbackRevision: 2 })}
+            editing={true}
+            onFinish={onFinish}
+          />
+        </aside>,
+      );
+      expect(resize).toHaveLength(1);
+      expect(media).toHaveLength(1);
+      const emptyRects = vi
+        .spyOn(HTMLElement.prototype, 'getClientRects')
+        .mockImplementation(() => [] as unknown as DOMRectList);
+      try {
+        activeElementSpy.mockReturnValue(document.body);
+        media[0]!();
+        expect(onFinish).toHaveBeenCalledTimes(1);
+      } finally {
+        emptyRects.mockRestore();
+      }
+
+      // 3. Resize inside <=697px that removes scroll overflow (body focus fixup) restores focus.
+      activeElementSpy.mockReturnValue(status);
+      fireEvent.focus(status);
+      activeElementSpy.mockReturnValue(document.body);
+      resize[0]!();
+      expect(onFinish).toHaveBeenCalledTimes(2);
+    } finally {
+      activeElementSpy.mockRestore();
+    }
+
+    // 4. Blur on embedded PlacementFeedback (onFinish=undefined) does not measure layout.
+    rerender(
+      <aside className="panel">
+        <PlacementFeedback
+          actions={makeActions({ feedbackRevision: 3 })}
+          editing={true}
+          onFinish={undefined}
+        />
+      </aside>,
+    );
+    rectReads = 0;
+    fireEvent.blur(screen.getByRole('status'), { relatedTarget: null });
+    expect(rectReads).toBe(0);
+    expect(onFinish).toHaveBeenCalledTimes(2);
   } finally {
     restoreLayout();
   }

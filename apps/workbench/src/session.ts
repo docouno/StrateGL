@@ -1184,10 +1184,9 @@ export function openSession(
       if (active && editQueue?.incomingScene('placement')) {
         editQueue.flush();
       }
-    }
-    if (active && source?.kind === 'placed' && prepared === next && !ownsPlaced()) {
-      unavailable(placedReplacedMessage());
-      return false;
+      if (prepared === previous || prepared === next) {
+        verifyPlaced();
+      }
     }
     return ownsPlaced() && prepared === next;
   }

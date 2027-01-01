@@ -404,7 +404,7 @@ export function createPlacementDemo(
           // A successful begin already reported its first preview. That
           // reason can be the final one if the pointer never enters a slot.
           const result = owner.begin(id);
-          if (!result.ok) {
+          if (!result.ok && owner === live.editor) {
             live.message = reasonText[result.reason];
             feedbackRevision++;
             refresh();
@@ -412,7 +412,10 @@ export function createPlacementDemo(
           return result.ok;
         },
         cancel() {
-          return owner?.cancel();
+          if (!owner || owner !== live.editor) {
+            return false;
+          }
+          return owner.cancel();
         },
         undo() {
           if (
@@ -425,7 +428,7 @@ export function createPlacementDemo(
             return false;
           }
           const result = owner.undo(live.saved.transaction);
-          if (!result.ok) {
+          if (!result.ok && owner === live.editor) {
             live.message = reasonText[result.reason];
             feedbackRevision++;
             refresh();
@@ -433,7 +436,10 @@ export function createPlacementDemo(
           return result.ok;
         },
         reset() {
-          if (!owner || owner !== engine()?.placement) {
+          if (!owner || owner !== live.editor) {
+            return false;
+          }
+          if (owner !== engine()?.placement) {
             refresh();
             return false;
           }

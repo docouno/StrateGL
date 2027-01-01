@@ -1,6 +1,113 @@
-import { useEffectEvent, useLayoutEffect, useRef } from 'react';
+import { useEffectEvent, useLayoutEffect, useRef, type FocusEvent } from 'react';
 import type { HarborUpdate } from './scenes.js';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
+
+const NARROW_PANEL_QUERY = '(max-width: 697px)';
+
+function useReturnFocusWhenHidden<T extends HTMLElement>({
+  onFinish,
+  actions,
+  watchKey,
+  resetKey,
+  scrollFocused = false,
+}: {
+  onFinish: (() => void) | undefined;
+  actions: PlacementControls;
+  watchKey?: unknown;
+  resetKey?: unknown;
+  scrollFocused?: boolean;
+}) {
+  const ref = useRef<T>(null);
+  const hadFocus = useRef(false);
+  const enabled = !!onFinish;
+  const restoreFocus = useEffectEvent(() => {
+    const element = ref.current;
+    if (!onFinish || !element) {
+      return;
+    }
+    const focused = document.activeElement;
+    const inside = !!focused && element.contains(focused);
+    if (!hadFocus.current && !inside) {
+      return;
+    }
+    if (element.getClientRects().length === 0) {
+      // Narrow viewports hide the panel beside Assets. Return lost focus to the map.
+      hadFocus.current = false;
+      if (!focused || focused === document.body || inside) {
+        onFinish();
+      }
+      return;
+    }
+    if (inside) {
+      if (focused.matches(':disabled')) {
+        hadFocus.current = false;
+        onFinish();
+      } else if (scrollFocused) {
+        focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    } else if (hadFocus.current) {
+      hadFocus.current = false;
+      if (!focused || focused === document.body) {
+        onFinish();
+      }
+    }
+  });
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!enabled || !element) {
+      hadFocus.current = false;
+      return;
+    }
+    hadFocus.current = element.contains(document.activeElement);
+    const container = element.closest('.panel, .placement-panel, .controls-scroll');
+    const resize = new ResizeObserver(restoreFocus);
+    resize.observe(element);
+    if (container && container !== element) {
+      resize.observe(container);
+    }
+    const narrow = window.matchMedia(NARROW_PANEL_QUERY);
+    narrow.addEventListener('change', restoreFocus);
+    return () => {
+      resize.disconnect();
+      narrow.removeEventListener('change', restoreFocus);
+    };
+  }, [enabled]);
+  useLayoutEffect(() => {
+    if (!enabled || !ref.current?.contains(document.activeElement)) {
+      hadFocus.current = false;
+    }
+  }, [enabled, resetKey]);
+  useLayoutEffect(() => {
+    if (enabled) {
+      restoreFocus();
+    }
+  }, [actions, enabled, watchKey]);
+  return {
+    ref,
+    clearFocus: () => {
+      hadFocus.current = false;
+    },
+    focusProps: {
+      onFocusCapture() {
+        if (enabled) {
+          hadFocus.current = true;
+        }
+      },
+      onBlurCapture(event: FocusEvent<T>) {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          hadFocus.current = false;
+          if (
+            onFinish &&
+            event.relatedTarget === null &&
+            event.currentTarget.getClientRects().length === 0
+          ) {
+            onFinish();
+          }
+        }
+      },
+    },
+  };
+}
 
 export function PlacementFeedback({
   actions,
@@ -14,57 +121,13 @@ export function PlacementFeedback({
   onFinish?: (() => void) | undefined;
 }) {
   const { blocked, error, message } = actions;
-  const box = useRef<HTMLDivElement>(null);
-  const hadFocus = useRef(false);
-  const restoreFocus = useEffectEvent(() => {
-    const element = box.current;
-    if (!onFinish || !element) {
-      return;
-    }
-    const hidden = element.getClientRects().length === 0;
-    const focused = document.activeElement;
-    if (hidden) {
-      if (hadFocus.current || (focused && element.contains(focused))) {
-        hadFocus.current = false;
-        if (!focused || focused === document.body || element.contains(focused)) {
-          onFinish();
-        }
-      }
-    } else if (hadFocus.current && (!focused || focused === document.body)) {
-      hadFocus.current = false;
-      onFinish();
-    }
+  const { ref, focusProps } = useReturnFocusWhenHidden<HTMLDivElement>({
+    onFinish,
+    actions,
+    watchKey: editing,
   });
-  useLayoutEffect(() => {
-    restoreFocus();
-  }, [actions]);
-  useLayoutEffect(() => {
-    if (!onFinish) {
-      return;
-    }
-    const narrow = window.matchMedia('(max-width: 697px)');
-    narrow.addEventListener('change', restoreFocus);
-    return () => narrow.removeEventListener('change', restoreFocus);
-  }, [onFinish]);
   return (
-    <div
-      ref={box}
-      className="placement-feedback"
-      onFocusCapture={() => {
-        if (onFinish) {
-          hadFocus.current = true;
-        }
-      }}
-      onBlurCapture={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
-          const hidden = event.currentTarget.getClientRects().length === 0;
-          hadFocus.current = false;
-          if (onFinish && hidden && event.relatedTarget === null) {
-            onFinish();
-          }
-        }
-      }}
-    >
+    <div ref={ref} className="placement-feedback" {...focusProps}>
       {!blocked && (
         <div role="status">
           {summary && <strong>{summary}</strong>}
@@ -101,76 +164,31 @@ export function PlacementActions({
 }) {
   const { active, blocked, canUndo, error, feedbackRevision, hasChanges, id, message, place } =
     actions;
-  const group = useRef<HTMLFieldSetElement>(null);
-  const hadFocus = useRef(false);
+  const {
+    ref: group,
+    clearFocus,
+    focusProps,
+  } = useReturnFocusWhenHidden<HTMLFieldSetElement>({
+    onFinish: disabled ? undefined : onFinish,
+    actions,
+    resetKey: editing,
+    scrollFocused: true,
+  });
   const revealFeedback = useEffectEvent(() => {
     const fieldset = group.current!;
     if (message || error) {
       fieldset.querySelector('.placement-feedback')!.scrollIntoView({ block: 'nearest' });
     }
   });
-  const revealFocused = useEffectEvent(() => {
-    const fieldset = group.current!;
-    if (fieldset.getClientRects().length === 0) {
-      // Narrow viewports hide the panel beside Assets. Return lost focus to the map.
-      if (hadFocus.current || fieldset.contains(document.activeElement)) {
-        hadFocus.current = false;
-        if (
-          !disabled &&
-          (document.activeElement === document.body || fieldset.contains(document.activeElement))
-        ) {
-          onFinish();
-        }
-      }
-      return;
-    }
-    const focused = document.activeElement;
-    if (focused && fieldset.contains(focused)) {
-      if (focused.matches(':disabled')) {
-        hadFocus.current = false;
-        if (!disabled) {
-          onFinish();
-        }
-      } else {
-        focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
-    } else if (hadFocus.current) {
-      hadFocus.current = false;
-      if (!disabled && (!focused || focused === document.body)) {
-        onFinish();
-      }
-    }
-  });
   // Follow each new feedback message or warning without yanking scroll on selection changes.
   useLayoutEffect(() => {
     revealFeedback();
   }, [feedbackRevision]);
-  useLayoutEffect(() => {
-    if (disabled || !group.current?.contains(document.activeElement)) {
-      hadFocus.current = false;
-    }
-  }, [disabled, editing]);
-  useLayoutEffect(() => {
-    revealFocused();
-  }, [actions]);
-  useLayoutEffect(() => {
-    const fieldset = group.current!;
-    const container = fieldset.closest('.placement-panel, .controls-scroll')!;
-    const resize = new ResizeObserver(revealFocused);
-    resize.observe(fieldset);
-    resize.observe(container);
-    const narrow = window.matchMedia('(max-width: 697px)');
-    narrow.addEventListener('change', revealFocused);
-    return () => {
-      resize.disconnect();
-      narrow.removeEventListener('change', revealFocused);
-    };
-  }, []);
   // A successful action removes or disables its button. Keep keyboard
   // navigation on the map unless the user has already moved elsewhere.
   function finish(button: HTMLButtonElement) {
     if (document.activeElement === button || document.activeElement === document.body) {
-      hadFocus.current = false;
+      clearFocus();
       onFinish();
     }
   }
@@ -189,18 +207,7 @@ export function PlacementActions({
       data-placing={active}
       aria-label="Node placement"
       disabled={disabled}
-      onFocusCapture={() => {
-        hadFocus.current = true;
-      }}
-      onBlurCapture={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
-          const hidden = event.currentTarget.getClientRects().length === 0;
-          hadFocus.current = false;
-          if (!disabled && hidden && event.relatedTarget === null) {
-            onFinish();
-          }
-        }
-      }}
+      {...focusProps}
     >
       <div className="placement-options">
         {!blocked && (
