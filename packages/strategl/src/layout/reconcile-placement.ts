@@ -306,11 +306,7 @@ export function reconcilePlacement(
     saved.changes.set(saved.implicit.nodeId, saved.implicit.place);
   }
   const grid = indexPlacement(
-    validateSceneSnapshot(snapshot, {
-      collectTargets: true,
-      buildRouting: true,
-      captureAttributes: true,
-    }),
+    validateSceneSnapshot(snapshot, { collectTargets: true, buildRouting: true }),
   );
   const fixed = new Set<string>();
   if (fixedIds !== undefined) {

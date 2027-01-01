@@ -164,6 +164,9 @@ it('rejects invalid calls and damaged records before producing a partial proposa
     expect(() => reconcilePlacement(snapshot, input as typeof options)).toThrow(RangeError);
   }
   expect(() => reconcilePlacement({ ...snapshot, leaves: [] }, options)).toThrow(RangeError);
+  const invalid = structuredClone(snapshot);
+  Object.assign(invalid.nodes[0]!.attributes, { metric: NaN });
+  expect(() => reconcilePlacement(invalid, options)).toThrow(RangeError);
   const detached = structuredClone(snapshot);
   const buffer = detached.chunks[0]!.origin.buffer;
   structuredClone(buffer, { transfer: [buffer] });
