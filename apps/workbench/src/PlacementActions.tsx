@@ -1,4 +1,5 @@
-import { useEffectEvent, useLayoutEffect, useRef } from 'react';
+import { useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
+import type { HarborUpdate } from './scenes.js';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
 
 export function PlacementFeedback({
@@ -29,6 +30,7 @@ export function PlacementActions({
   editing,
   disabled,
   onEdit,
+  onUpdate,
   onBegin,
   onReset,
   onFinish,
@@ -36,6 +38,7 @@ export function PlacementActions({
   actions: PlacementControls;
   editing: boolean;
   disabled: boolean;
+  onUpdate?: ((version: HarborUpdate) => boolean) | undefined;
   onEdit: (enabled: boolean) => void;
   onBegin: () => void;
   onReset: () => void;
@@ -43,6 +46,7 @@ export function PlacementActions({
 }) {
   const { active, blocked, canUndo, error, feedbackRevision, hasChanges, id, message, place } =
     actions;
+  const [update, setUpdate] = useState<HarborUpdate>('harbor-free');
   const group = useRef<HTMLFieldSetElement>(null);
   const hadFocus = useRef(false);
   const revealFeedback = useEffectEvent(() => {
@@ -121,6 +125,9 @@ export function PlacementActions({
     const mode = !movable(id) ? 'Locked' : place.pinned ? 'Pinned' : 'Automatic';
     summary = `${id} · ${describeSlot(place.slot)} · ${mode}`;
   }
+  if (actions.version !== 'harbor-65') {
+    summary = 'Updated Harbor · ' + summary;
+  }
   return (
     <fieldset
       ref={group}
@@ -152,7 +159,7 @@ export function PlacementActions({
             Edit placement
           </label>
         )}
-        {hasChanges && (editing || blocked) && (
+        {hasChanges && (editing || blocked || actions.version !== 'harbor-65') && (
           <button
             disabled={active}
             onClick={({ currentTarget }) => {
@@ -201,6 +208,30 @@ export function PlacementActions({
             }}
           >
             Undo
+          </button>
+        </div>
+      )}
+      {onUpdate && !blocked && actions.version === 'harbor-65' && (
+        <div className="choices harbor-update">
+          <select
+            aria-label="Harbor update"
+            disabled={active}
+            value={update}
+            onChange={(event) => setUpdate(event.target.value as HarborUpdate)}
+          >
+            <option value="harbor-free">Keep A’s start free</option>
+            <option value="harbor-occupied">Put E at A’s start</option>
+          </select>
+          <button
+            type="button"
+            disabled={active}
+            onClick={({ currentTarget }) => {
+              if (onUpdate(update)) {
+                finish(currentTarget);
+              }
+            }}
+          >
+            Apply update
           </button>
         </div>
       )}

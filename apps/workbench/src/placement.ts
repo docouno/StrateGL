@@ -6,12 +6,21 @@ import {
   type PlacementPreview,
   type PlacementReason,
 } from 'strategl';
-import type { LayoutTransaction, NodeSlot, PlacementState, PlacementStep } from 'strategl/layout';
+import {
+  reconcilePlacement,
+  type LayoutTransaction,
+  type NodeSlot,
+  type PlacementReconciliation,
+  type PlacementState,
+  type PlacementStep,
+  type SceneSnapshot,
+} from 'strategl/layout';
+import type { HarborUpdate, HarborVersion } from './scenes.js';
 
 // Change the base key if the fixture or its layout changes. Storage belongs to
 // this example alone and always contains the accepted state and undo together.
 const placementKey = 'strategl.workbench.placement';
-const baseKey = 'harbor-65';
+const fixedNodeIds = ['Gate', 'Pier'];
 
 interface SavedPlacement {
   readonly state: PlacementState;
@@ -44,7 +53,7 @@ function describeSwap(verb: string, steps: readonly [PlacementStep, PlacementSte
 }
 
 export function movable(id: string) {
-  return id !== 'Gate' && id !== 'Pier';
+  return !fixedNodeIds.includes(id);
 }
 
 function readPair(text: string | null): SavedPlacement | null {
@@ -63,6 +72,7 @@ function readPair(text: string | null): SavedPlacement | null {
     throw new RangeError('Missing stored placement');
   }
   const pair = value as SavedPlacement;
+  versionOf(pair);
   if (
     [pair.state.patch.nodePins, pair.state.automaticSlots, pair.state.undoOf ?? []].some((rows) =>
       rows.some(({ nodeId }) => !movable(nodeId)),
@@ -73,25 +83,90 @@ function readPair(text: string | null): SavedPlacement | null {
   return pair;
 }
 
+function versionOf(saved: SavedPlacement | null): HarborVersion {
+  const key = saved === null ? 'harbor-65' : saved.state.baseKey;
+  if (key !== 'harbor-65' && key !== 'harbor-free' && key !== 'harbor-occupied') {
+    throw new RangeError('Unknown Harbor version');
+  }
+  return key;
+}
+
+interface Installation {
+  editor: PlacementEditor | null;
+  saved: SavedPlacement | null;
+  message: string;
+}
+
+function describeUpdate(
+  report: PlacementReconciliation,
+  snapshot: SceneSnapshot,
+  editor: PlacementEditor,
+) {
+  const lines = ['Added E and Arrival. Removed N3.'];
+  for (const { nodeId, place } of report.applied) {
+    if (place.pinned) {
+      lines.push(`Kept ${nodeId} at ${describeSlot(place.slot)}.`);
+    }
+  }
+  for (const { nodeId, reason } of report.pruned) {
+    lines.push(`Dropped ${nodeId} (${reason}).`);
+  }
+  for (const { nodeId, place, reason } of report.conflicts) {
+    const { localU, localV } = place.slot;
+    const occupant = snapshot.nodes.find(({ id }) => {
+      const current = editor.get(id)?.slot;
+      return current?.localU === localU && current.localV === localV;
+    });
+    const detail = occupant ? `${reason} by ${occupant.id}` : reason;
+    lines.push(`${nodeId} · ${describeSlot(place.slot)} ${detail}.`);
+  }
+  for (const { nodeId, to } of report.displaced) {
+    lines.push(`${nodeId} → ${describeSlot(to.slot)} Automatic`);
+  }
+  const failure = report.undoFailure;
+  if (failure?.reason === 'occupied') {
+    lines.push(
+      `Cannot undo ${failure.nodeId}. ${failure.occupantId} occupies ${describeSlot(failure.slot)}.`,
+    );
+  } else if (failure?.reason === 'changed') {
+    const place = editor.get(failure.nodeId)!;
+    lines.push(
+      `Cannot undo. ${failure.nodeId} is ${place.pinned ? 'pinned' : 'automatic'} at ${describeSlot(place.slot)}.`,
+    );
+  } else if (failure && 'nodeId' in failure) {
+    const reason = {
+      missing: 'was removed',
+      fixed: 'is locked',
+      unsupported: 'is no longer movable',
+      outside: 'lost its original slot',
+      reparented: 'moved to another container',
+    };
+    lines.push(`Cannot undo. ${failure.nodeId} ${reason[failure.reason]}.`);
+  } else if (failure) {
+    lines.push('Cannot undo. The saved operation is missing or does not match.');
+  } else if (report.transaction) {
+    lines.push('Undo available.');
+  }
+  return lines.join('\n');
+}
+
 export function createPlacementDemo(
   editing: boolean,
   engine: () => Engine | undefined,
   refresh: () => void,
 ) {
-  let current: SavedPlacement | null = null;
-  let editor: PlacementEditor | null = null;
+  let live: Installation = { saved: null, editor: null, message: '' };
   let stored: string | null | undefined;
   let unsaved = false;
   let active: PlacementPreview | null = null;
-  let message = '';
   let error = '';
   let blocked = false;
   let feedbackRevision = 0;
   try {
     stored = window.localStorage.getItem(placementKey);
-    current = readPair(stored);
-    if (current) {
-      message = 'Restored saved layout.';
+    live.saved = readPair(stored);
+    if (live.saved) {
+      live.message = 'Restored saved layout.';
     }
   } catch {
     blocked = true;
@@ -127,9 +202,10 @@ export function createPlacementDemo(
     }
   }
 
-  function options(): PlacementOptions {
+  function options(binding = live): PlacementOptions {
+    const baseKey = versionOf(binding.saved);
     const onInstall = (installed: PlacementEditor) => {
-      editor = installed;
+      binding.editor = installed;
     };
     if (blocked) {
       // Keep a read-only editor handle so foreign replacements are still detected.
@@ -137,45 +213,55 @@ export function createPlacementDemo(
     }
     return {
       baseKey,
-      ...(current && { initial: current.state }),
+      ...(binding.saved && { initial: binding.saved.state }),
       canMove: (id) => editing && movable(id),
       canSwap: () => editing,
       onInstall,
       onPreview(preview) {
+        if (binding !== live || binding.editor !== engine()?.placement) {
+          return;
+        }
         if (preview) {
           const { nodeId, target, reason, swap } = preview;
           const prefix = nodeId + (target ? ' → ' + describeSlot(target) : '') + ' · ';
           if (swap) {
-            message = describeSwap('Swap', swap);
+            binding.message = describeSwap('Swap', swap);
           } else if (target && reason === 'unavailable') {
-            message = prefix + 'Wait for markers. Zoom in if needed.';
+            binding.message = prefix + 'Wait for markers. Zoom in if needed.';
           } else {
-            message = prefix + (reason ? reasonText[reason] : 'Free slot');
+            binding.message = prefix + (reason ? reasonText[reason] : 'Free slot');
           }
           feedbackRevision++;
         } else if (active?.target && active.reason === 'unavailable') {
-          message = active.nodeId + ' · Retry and wait for markers before releasing.';
+          binding.message = active.nodeId + ' · Retry and wait for markers before releasing.';
           feedbackRevision++;
         }
         active = preview;
         refresh();
       },
       onChange({ kind, transaction }, activeEditor) {
-        current = {
+        if (binding.editor !== activeEditor || engine()?.placement !== activeEditor) {
+          return;
+        }
+        binding.saved = {
           state: activeEditor.save(),
           transaction: kind === 'undo' ? null : transaction,
         };
         const { forward } = transaction;
         if (forward.length === 2) {
-          message = describeSwap(kind === 'swap' ? 'Swapped' : 'Restored', forward);
+          binding.message = describeSwap(kind === 'swap' ? 'Swapped' : 'Restored', forward);
         } else {
           const { nodeId, to } = forward[0];
           const verb = kind === 'move' ? 'Moved' : 'Restored';
-          message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
+          binding.message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
         }
-        unsaved = true;
-        persist(current);
-        refresh();
+        // A subscriber may edit the incoming grid before setScene returns.
+        // Save that pair only when the session confirms the installation.
+        if (binding === live) {
+          unsaved = true;
+          persist(binding.saved);
+          refresh();
+        }
       },
     };
   }
@@ -190,11 +276,48 @@ export function createPlacementDemo(
   }
 
   return {
-    install<T>(open: (placement: PlacementOptions) => T): T {
-      editor = null;
+    get version() {
+      return versionOf(live.saved);
+    },
+    prepareUpdate(snapshot: SceneSnapshot, baseKey: HarborUpdate) {
+      if (
+        blocked ||
+        active ||
+        !live.editor ||
+        live.editor !== engine()?.placement ||
+        versionOf(live.saved) !== 'harbor-65'
+      ) {
+        return null;
+      }
+      const result = reconcilePlacement(snapshot, {
+        baseKey,
+        state: live.editor.save(),
+        transaction: live.saved?.transaction ?? null,
+        fixedNodeIds,
+      });
+      const saved = { state: result.state, transaction: result.transaction };
+      const candidate: Installation = { saved, editor: null, message: '' };
+      return {
+        placement: options(candidate),
+        get installed() {
+          return candidate.editor !== null && candidate.editor === engine()?.placement;
+        },
+        accept() {
+          if (candidate.saved === saved) {
+            candidate.message = describeUpdate(result, snapshot, candidate.editor!);
+          }
+          live = candidate;
+          unsaved = true;
+          persist(live.saved);
+          feedbackRevision++;
+        },
+      };
+    },
+    install<T>(open: (placement: PlacementOptions) => T, resetBase: () => void): T {
+      live.editor = null;
       if (!blocked) {
         const activeEngine = engine();
-        const hadInitial = current !== null;
+        const hadInitial = live.saved !== null;
         const beforeInteraction = activeEngine?.interaction;
         const beforePlacement = activeEngine?.placement ?? null;
         const beforeInstallation = beforeInteraction?.installation ?? null;
@@ -224,7 +347,7 @@ export function createPlacementDemo(
                 afterState === 'failed'));
           if (
             !hadInitial ||
-            editor !== null ||
+            live.editor !== null ||
             replaced ||
             !(failure instanceof PlacementError) ||
             failure.code !== 'invalid-initial'
@@ -232,7 +355,9 @@ export function createPlacementDemo(
             throw failure;
           }
           blocked = true;
-          message = '';
+          live.saved = null;
+          resetBase();
+          live.message = '';
           error = 'Cannot restore saved placement. Showing the original layout.';
           feedbackRevision++;
         } finally {
@@ -243,37 +368,38 @@ export function createPlacementDemo(
     },
     get installed() {
       const activeEngine = engine();
-      return editor !== null && activeEngine?.placement === editor;
+      return live.editor !== null && activeEngine?.placement === live.editor;
     },
     selected,
     setEditing(enabled: boolean) {
       editing = enabled;
       if (!enabled) {
-        editor?.cancel();
+        live.editor?.cancel();
       }
     },
     cancel() {
-      return editor?.cancel() ?? false;
+      return live.editor?.cancel() ?? false;
     },
     get controls() {
-      const owner = editor;
+      const owner = live.editor;
       const id = selected();
       return {
         id,
         place: id && !blocked ? owner?.get(id) : null,
         active: !!active,
-        message,
+        version: versionOf(live.saved),
+        message: live.message,
         error: unsaved ? 'Unsaved changes. ' + error : error,
         blocked,
         feedbackRevision,
-        hasChanges: !!current || blocked,
-        canUndo: !blocked && current !== null && current.transaction !== null,
+        hasChanges: !!live.saved || blocked,
+        canUndo: !blocked && live.saved !== null && live.saved.transaction !== null,
         begin(id: string) {
           // A successful begin already reported its first preview. That
           // reason can be the final one if the pointer never enters a slot.
           const result = owner ? owner.begin(id) : ({ ok: false, reason: 'unavailable' } as const);
           if (!result.ok) {
-            message = reasonText[result.reason];
+            live.message = reasonText[result.reason];
             feedbackRevision++;
             refresh();
           }
@@ -283,12 +409,12 @@ export function createPlacementDemo(
           return owner?.cancel();
         },
         undo() {
-          if (!owner || blocked || !current || current.transaction === null) {
+          if (!owner || blocked || !live.saved || live.saved.transaction === null) {
             return false;
           }
-          const result = owner.undo(current.transaction);
+          const result = owner.undo(live.saved.transaction);
           if (!result.ok) {
-            message = reasonText[result.reason];
+            live.message = reasonText[result.reason];
             feedbackRevision++;
             refresh();
           }

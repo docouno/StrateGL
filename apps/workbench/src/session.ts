@@ -44,7 +44,13 @@ import {
   observeScene,
 } from './observations.js';
 import { createPlacementDemo, type PlacementControls } from './placement.js';
-import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
+import {
+  fitScene,
+  prepareSource,
+  preparePreset,
+  type HarborUpdate,
+  type SpecimenSource,
+} from './scenes.js';
 import { isPlan, isPrecomputed, type Settings } from './settings.js';
 import type {
   OverlayAccess,
@@ -195,13 +201,27 @@ export function openSession(
   }
 
   function prepare(settings: Settings, revision: number): PreparedSource {
-    const next = prepareSource(settings, revision, onMapAbort);
-    return next.kind === 'placed' ? { ...next, demo: placementFor(settings) } : next;
+    const demo = placementFor(settings);
+    const next = prepareSource(settings, revision, onMapAbort, demo?.version);
+    return next.kind === 'placed' ? { ...next, demo } : next;
   }
 
   function install<T>(open: (placement?: PlacementOptions) => T): T {
-    const activeDemo = currentDemo();
-    return activeDemo ? activeDemo.install(open) : open();
+    const map = prepared;
+    if (map?.kind !== 'placed' || !map.demo) {
+      return open();
+    }
+    // A known key selects the snapshot before strict restore. On corrupt
+    // storage retry the original fixture, including its labels and routes.
+    return map.demo.install(open, () => {
+      Object.assign(
+        map,
+        preparePreset('placement', {
+          lod: !!map.options.lod,
+          geometryRevision: ++grant,
+        }),
+      );
+    });
   }
 
   let prepared: PreparedSource | null = prepare(initial, grant);
@@ -1067,16 +1087,101 @@ export function openSession(
         interactionError(() => {
           engine.setScene(null);
           if (map && live() && prepared === map) {
-            const options = sceneOptions(map, settings);
-            install((placement) =>
-              placement
-                ? engine.setScene(map.snapshot, { ...options, placement })
-                : engine.setScene(map.snapshot, options),
-            );
+            openPlaced(map, settings);
           }
         }) ?? notice;
     }
     return notice;
+  }
+
+  function openPlaced(map: PlacedSource, settings: Settings) {
+    install((placement) => {
+      const options = sceneOptions(map, settings);
+      engine.setScene(map.snapshot, placement ? { ...options, placement } : options);
+    });
+  }
+
+  function updatePlacement(owner: PlacementControls, harbor: HarborUpdate) {
+    if (
+      changing ||
+      !canSync() ||
+      source?.kind !== 'placed' ||
+      source.placement !== owner ||
+      prepared?.kind !== 'placed' ||
+      !prepared.demo
+    ) {
+      return false;
+    }
+    if (!ownsPlaced()) {
+      unavailable(placedReplacedMessage());
+      return false;
+    }
+    const previous = prepared;
+    const demo = prepared.demo;
+    const edge = engine.highlightedEdgeId;
+    const targets = engine.highlightedTargetIds;
+    changing = 'source';
+    try {
+      const next = {
+        kind: 'placed' as const,
+        ...preparePreset('placement', { lod: applied.lod, geometryRevision: ++grant, harbor }),
+        demo,
+      };
+      const update = demo.prepareUpdate(next.snapshot, harbor);
+      if (!update) {
+        return false;
+      }
+      const frameId = engine.getStats().frameId;
+      let notice = interactionError(() =>
+        engine.setScene(next.snapshot, {
+          ...sceneOptions(next, applied),
+          placement: update.placement,
+        }),
+      );
+      // A listener can throw after binding, install a different map or issue
+      // another command. Verify ownership again after restoring each highlight.
+      const installed = () =>
+        live() && prepared === previous && update.installed && installedSnapshot(next.snapshot);
+      if (installed() && targets.length && !engine.highlightedTargetIds.length) {
+        const kept = targets.filter((id) => engine.interaction.getTarget(id));
+        if (kept.length) {
+          notice = interactionError(() => engine.setTargetHighlights(kept)) ?? notice;
+        }
+      }
+      if (
+        installed() &&
+        edge !== null &&
+        engine.highlightedEdgeId === null &&
+        next.snapshot.edges.some(({ id }) => id === edge)
+      ) {
+        notice = interactionError(() => engine.setEdgeHighlight(edge)) ?? notice;
+      }
+      if (!installed()) {
+        if (live() && prepared === previous) {
+          if (ownsPlaced()) {
+            publishInstalled('Update failed. ' + (notice ?? 'The original grid is still active.'));
+          } else {
+            unavailable(placedReplacedMessage());
+          }
+        }
+        return false;
+      }
+      prepared = next;
+      sceneFrameId = frameId;
+      update.accept();
+      publishInstalled(notice && 'Notification failed. ' + notice);
+      observeScene(applied, next);
+      return true;
+    } catch (reason) {
+      if (live() && prepared === previous && ownsPlaced()) {
+        publishInstalled('Update failed. ' + errorMessage(reason));
+        return false;
+      }
+      throw reason;
+    } finally {
+      changing = null;
+      applyPending();
+    }
   }
 
   function installSource(
@@ -1242,13 +1347,7 @@ export function openSession(
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
       } else {
-        const { snapshot } = next;
-        const options = sceneOptions(next, settings);
-        install((placement) =>
-          placement
-            ? engine.setScene(snapshot, { ...options, placement })
-            : engine.setScene(snapshot, options),
-        );
+        openPlaced(next, settings);
       }
     } catch (reason) {
       notice = errorMessage(reason);
@@ -1918,6 +2017,7 @@ export function openSession(
     get hasPlacement() {
       return ownsPlaced() && prepared?.kind === 'placed' && !!prepared.demo;
     },
+    updatePlacement,
     cancelPlacement() {
       return (
         ownsPlaced() && prepared?.kind === 'placed' && !!prepared.demo && prepared.demo.cancel()

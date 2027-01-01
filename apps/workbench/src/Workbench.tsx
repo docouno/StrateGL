@@ -831,6 +831,9 @@ export function Workbench({
       editing={settings.edit}
       disabled={backend !== 'ready'}
       onEdit={(edit) => change({ edit })}
+      onUpdate={
+        drawer === 'controls' ? (version) => session.updatePlacement(placement, version) : undefined
+      }
       onBegin={() => {
         if (session.hasPlacement) {
           closeNarrowPanel(true);

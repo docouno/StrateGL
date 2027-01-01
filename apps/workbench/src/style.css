@@ -422,6 +422,16 @@ main:has(> .placement-panel) {
 .placement-feedback [role='alert'] {
   color: #ffce99;
 }
+.controls .harbor-update select {
+  min-width: 0;
+  width: auto;
+  flex: 1;
+  border: 0;
+  padding: 6px;
+}
+.harbor-update button {
+  white-space: nowrap;
+}
 .placement-actions .choices button {
   flex: auto;
 }
