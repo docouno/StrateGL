@@ -9,7 +9,7 @@ To [open an in-memory graph progressively](docs/engine.md#opening-an-in-memory-g
 
 For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it. Compare [three placement modes](docs/workbench.md#placement-modes) on one graph at `/?scene=placement-modes&placement=docked&mode=plan&drawer=controls`.
 
-[Move, swap and restore nodes](docs/engine.md#move-swap-and-restore-nodes) at `/?scene=placement&mode=plan&drawer=controls`. Drag A over B and wait for both arrows before releasing, or use **Choose destination** to move A to a free slot. Reopen the example and use **Undo** to restore the previous arrangement.
+[Move, swap and restore nodes](docs/engine.md#move-swap-and-restore-nodes) at `/?scene=placement&mode=plan&drawer=controls`. Drag A over B and wait for both arrows before releasing, or use **Choose destination** to move A to a free slot. Use **Apply update** to [change the data](docs/workbench.md#update-harbor), then reopen the example. **Undo** restores the previous positions if they are still available.
 
 To [review a DRAKON algorithm](docs/drakon.md), open `/?scene=drakon&mode=plan&drawer=controls`. Choose **Late** and switch from **Before** to **Guarded** to see how a cancellation check keeps the newer map visible. **Retry** shows two visits to the same request.
 

@@ -39,9 +39,22 @@ Open `/?scene=placement&mode=plan&drawer=controls` or choose **Move or swap node
 
 The action buttons appear in **Controls** and stay available with the drawer closed. When **Undo** or **Reset placement** succeeds, keyboard focus returns to the graph. A refused command keeps focus on its button. On narrow screens, **Assets** shows the destination and any storage warning below the tabs. Switch to **Controls** or close the drawer to reach the buttons. Keep the node and destination clear of the heading and panels. Turn off **Edit placement** to pan from any node while viewing the same arrangement. Use `&lod=0` for direct rendering without adaptive detail. The other presets always use their own navigation controls.
 
-Workbench saves the [accepted placement](engine.md#move-swap-and-restore-nodes) and latest move or swap together under `strategl.workbench.placement` in browser local storage. The URL carries the preset and viewing options. The data stays in this browser profile. An unreadable record, a different layout key or a stored position for Gate or Pier opens the original layout with editing disabled until an explicit reset. A mismatched undo record leaves the restored layout in place.
+Workbench saves the [accepted placement](engine.md#move-swap-and-restore-nodes) and latest move or swap together under `strategl.workbench.placement` in browser local storage. The URL carries the preset and viewing options. The data stays in this browser profile. The stored base key selects the corresponding Harbor dataset before reopening. An unreadable record, an unknown key, invalid positions or a stored move of Gate or Pier opens the original Harbor with editing and updates disabled until an explicit reset. A mismatched undo record leaves the restored layout in place.
 
 Use one tab for editing. Before saving or resetting, Workbench checks the record it last read or wrote. If the record has changed, Workbench leaves it intact. Reload to use the latest layout. Simultaneous writes can still race. A failed save shows **Unsaved changes** until a save or reset succeeds. Leaving or reloading the example discards unsaved changes.
+
+### Update Harbor
+
+In **Controls**, choose an update and press **Apply update**. Each variant removes N3, changes A's metric, adds E and adds the **Arrival** edge from E to N2. Check both **Link** and **Arrival** in either projection. The new data and accepted positions survive reopening. **Reset placement** clears the record and starts the original example again.
+
+| Start on the original grid | Update | What to check |
+| --- | --- | --- |
+| Move A to (5, 17) | **Keep A’s start free** | Reopen and undo. A returns to (1, 1) automatically. E, Arrival and A's new appearance remain. |
+| Move A to (5, 17) | **Put E at A’s start** | E occupies (1, 1). A stays pinned at (5, 17). The message names the occupant and Undo is unavailable. |
+| Pin N3 at (5, 17), then swap A and B | **Keep A’s start free** | The message reports N3's lost pin. Reopen and undo the exchange. Both nodes return to automatic placement. |
+| Swap A and B | **Put E at A’s start** | A keeps (3, 1). B cannot take E's cell and stays automatic at (7, 1). N2 moves to (5, 1). The exchange cannot be undone. |
+
+The update is available with **Edit placement** off. Finish or cancel an active gesture first. The example uses [`reconcilePlacement`](spatial-snapshots.md#reconcile-saved-positions) and accepts the full proposal. A failed installation leaves the original grid usable when it still owns the scene. The report is shown immediately. Only the accepted state and last transaction are saved.
 
 ## Edit a Mermaid flowchart
 
