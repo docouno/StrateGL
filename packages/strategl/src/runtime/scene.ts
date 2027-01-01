@@ -797,7 +797,7 @@ export function prepareExplicit(
   }
   const validated = validateSceneSnapshot(source, {
     collectTargets: true,
-    buildRouting: enabled || !!options,
+    buildRouting: enabled,
     captureAttributes: !!options,
   });
   const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);

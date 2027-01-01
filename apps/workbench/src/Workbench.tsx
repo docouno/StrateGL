@@ -26,6 +26,7 @@ import {
   type SourceState,
   type WorkbenchSession,
 } from './session.js';
+import type { HarborUpdate } from './scenes.js';
 import { FollowAddress } from './ReviewControls.js';
 import { planStatus, type Plan } from './plan-view.js';
 import {
@@ -170,7 +171,7 @@ async function waitForBenchmark(load: typeof importBenchmark, signal: AbortSigna
   }
 }
 
-const SOURCE_CONTROLS = '.placement-actions, .specimens, .edge-actions';
+const SOURCE_CONTROLS = '.placement-actions, .placement-feedback, .specimens, .edge-actions';
 
 function focusLost(): boolean {
   const active = document.activeElement;
@@ -215,6 +216,7 @@ export function Workbench({
   const graph = source?.kind === 'graph' ? source.state : null;
   const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
+  const [harborUpdate, setHarborUpdate] = useState<HarborUpdate>('harbor-free');
   const [fitDrawer, setFitDrawer] = useState<Settings['drawer'] | null>(null);
   const latest = useRef(settings);
   const mapMode = useRef(settings.mode);
@@ -538,7 +540,11 @@ export function Workbench({
               }
               // The edit has already positioned this revision.
               const request = pending.current.find(({ patch }) => patch.scene);
-              if (request?.action === 'navigate' && request.patch.scene === latest.current.scene) {
+              if (
+                request?.action === 'navigate' &&
+                isPlan(latest.current.scene) &&
+                request.patch.scene === latest.current.scene
+              ) {
                 request.action = 'change';
               }
               applyPending(owned);
@@ -831,6 +837,11 @@ export function Workbench({
       editing={settings.edit}
       disabled={backend !== 'ready'}
       onEdit={(edit) => change({ edit })}
+      update={harborUpdate}
+      onSelectUpdate={setHarborUpdate}
+      onUpdate={
+        drawer === 'controls' ? (version) => session.updatePlacement(placement, version) : undefined
+      }
       onBegin={() => {
         if (session.hasPlacement) {
           closeNarrowPanel(true);
@@ -952,7 +963,11 @@ export function Workbench({
           </nav>
           {inPanel && failureNotice}
           {drawer === 'assets' && placement && (
-            <PlacementFeedback actions={placement} editing={settings.edit} />
+            <PlacementFeedback
+              actions={placement}
+              editing={settings.edit}
+              onFinish={backend === 'ready' ? returnFocus : undefined}
+            />
           )}
           {drawer === 'assets' &&
             session &&

@@ -257,6 +257,67 @@ When `setGraph` cancels a placement gesture, the new graph owns the interaction 
 
 When switching to a precomputed map, the engine starts the root request before notifying the outgoing gesture. A throwing preview observer cannot prevent that read. Calling `setScene(null)` from the observer revokes the incoming map.
 
+### Replace the data under an arrangement
+
+A plain `mount` or `setScene` checks `initial` against its exact base. For a graph update, first [reconcile the current record](spatial-snapshots.md#reconcile-saved-positions). This example accepts the proposal even when a pin or an undo is lost. It treats D as a fixed reference in every version and checks the installed editor before saving.
+
+```ts
+import type { Engine, PlacementEditor } from 'strategl';
+import {
+  reconcilePlacement, type LayoutTransaction, type PlacementState, type SceneSnapshot,
+} from 'strategl/layout';
+
+type RecordPair = { state: PlacementState; transaction: LayoutTransaction | null };
+
+export function replaceGrid(
+  engine: Engine, snapshot: SceneSnapshot, baseKey: string,
+  saved: RecordPair, write: (pair: RecordPair) => void,
+) {
+  const proposal = reconcilePlacement(snapshot, {
+    baseKey, state: saved.state, transaction: saved.transaction, fixedNodeIds: ['d'],
+  });
+  const binding: { editor: PlacementEditor | null } = { editor: null };
+  let installing = true;
+  let last = proposal.transaction;
+  try {
+    engine.setScene(snapshot, {
+      routing: true,
+      placement: {
+        baseKey,
+        initial: proposal.state,
+        canMove: id => id !== 'd',
+        canSwap: steps => steps.every(step => step.nodeId !== 'c'),
+        onInstall(editor) { binding.editor = editor; },
+        onChange({ kind, transaction }, editor) {
+          last = kind === 'undo' ? null : transaction;
+          if (!installing && engine.placement === editor) {
+            write({ state: editor.save(), transaction: last });
+          }
+        },
+      },
+    });
+  } finally {
+    // A listener can throw after installation or replace the scene again.
+    installing = false;
+    const current = engine.placement;
+    if (current && current === binding.editor) {
+      write({ state: current.save(), transaction: last });
+    }
+  }
+  return proposal;
+}
+```
+
+Use the editor's latest `save()` and the matching move or swap, including unsaved edits. Persist only the accepted state and transaction together. The replacement itself emits no `onChange`. Reissue any still applicable edge or target highlights on the new scene.
+
+A surviving operation retains its revision. After a successful frame call `engine.placement!.undo(transaction)` with the **new** transaction. The old one is stale. The editor checks current permissions again. A temporary refusal leaves the pair available for retry. A successful undo updates only the participants' slots and pin states, advances the revision once and consumes the operation. Current attributes, ports, edges and other positions stay intact.
+
+When `undoFailure` is present, the proposal clears both `state.undoOf` and `transaction`. A later update cannot revive the lost operation. Report the cause immediately.
+
+- `missing-transaction`, `invalid` or `stale` describe a missing, malformed or mismatched operation.
+- `missing`, `unsupported`, `reparented` or `fixed` identify an ineligible participant by `nodeId`. A changed destination or pin mode gives `changed` with `nodeId`.
+- `outside` identifies a lost return slot by `nodeId`. For `occupied`, the report includes `nodeId`, `slot` and `occupantId`. Neither participant in a swap blocks the other. The engine never moves a third object to make an undo possible.
+
 ## Map labels
 
 Set `labelsVisible` when calling `mount` (default `true`). Call `engine.setLabelsVisible(false)` to hide map names or `engine.setLabelsVisible(true)` to show eligible names. Both inputs take a boolean. The preference belongs to the engine and survives scene changes, revocation and context restoration. You can set it before a map becomes ready, while the scene is empty or while displaying a progressive graph or diagram. The next map frame uses the latest setting.

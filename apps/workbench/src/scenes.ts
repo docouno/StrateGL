@@ -79,6 +79,7 @@ export function prepareSource(
   }: Pick<Settings, 'scene' | 'placement' | 'lod' | 'edition' | 'access' | 'cache'>,
   revision: number,
   onMapAbort: () => void,
+  harbor: HarborVersion = 'harbor-65',
 ) {
   if (scene === 'mermaid-flowchart') {
     return mermaidPlan(refundExample, revision);
@@ -98,7 +99,7 @@ export function prepareSource(
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
     return {
       kind: 'placed' as const,
-      ...preparePreset(scene, { placement, lod, geometryRevision: revision }),
+      ...preparePreset(scene, { placement, lod, geometryRevision: revision, harbor }),
     };
   }
   const large = scene === 'progressive-100k';
@@ -210,7 +211,10 @@ function sharedCorridors(): GraphLayout {
   );
 }
 
-function placementGrid(): GraphLayout {
+export type HarborUpdate = 'harbor-free' | 'harbor-occupied';
+export type HarborVersion = 'harbor-65' | HarborUpdate;
+
+function placementGrid(version: HarborVersion): GraphLayout {
   // The open rows straddle the chunk boundary at v = 16. The two fixed
   // reference points flank a free destination on the penultimate row.
   const names = new Map([
@@ -219,35 +223,52 @@ function placementGrid(): GraphLayout {
     [45, 'Gate'],
     [47, 'Pier'],
   ]);
-  return layoutGraph(
+  const updated = version !== 'harbor-65';
+  const nodes: LayoutGraph['nodes'][number][] = Array.from({ length: 65 }, (_, i) => ({
+    id: names.get(i) ?? 'N' + i,
+    containerId: 'Harbor',
+    heightEnvelope: i === 0 ? 1.5 : 1,
+    attributes: { metric: updated && i === 0 ? 0.25 : names.has(i) ? 1 : (i % 4) / 8 },
+    ...(i === 0 && {
+      ports: [{ id: 'out', side: 'vMax' as const, u: 0.5, v: 1, z: 0 }],
+    }),
+  }));
+  const edges: LayoutGraph['edges'][number][] = [
     {
-      containers: [{ id: 'Harbor', parentId: null }],
-      nodes: Array.from({ length: 65 }, (_, i) => ({
-        id: names.get(i) ?? 'N' + i,
-        containerId: 'Harbor',
-        heightEnvelope: i === 0 ? 1.5 : 1,
-        attributes: { metric: names.has(i) ? 1 : (i % 4) / 8 },
-        ...(i === 0 && {
-          ports: [{ id: 'out', side: 'vMax' as const, u: 0.5, v: 1, z: 0 }],
-        }),
-      })),
-      landmarks: [],
-      edges: [
-        {
-          id: 'Link',
-          source: { entityId: 'A', portId: 'out' },
-          target: { entityId: 'B' },
-          directed: true,
-        },
-      ],
+      id: 'Link',
+      source: { entityId: 'A', portId: 'out' },
+      target: { entityId: 'B' },
+      directed: true,
     },
+  ];
+  if (updated) {
+    // Change the data only. The weighted layout decides who occupies A's old slot.
+    const free = version === 'harbor-free';
+    nodes.splice(3, 1);
+    nodes.splice(free ? 2 : 0, 0, { id: 'E', containerId: 'Harbor', attributes: { metric: 1 } });
+    edges.push({
+      id: 'Arrival',
+      source: { entityId: 'E' },
+      target: { entityId: 'N2' },
+      directed: true,
+      weight: free ? 0.5 : 2,
+    });
+  }
+  return layoutGraph(
+    { containers: [{ id: 'Harbor', parentId: null }], nodes, landmarks: [], edges },
     { minFreeSlots: 16 },
   );
 }
 
+interface PresetOptions {
+  readonly placement?: Settings['placement'];
+  readonly lod?: boolean;
+  readonly harbor?: HarborVersion;
+}
+
 export function buildPreset(
   scene: PlacedPreset,
-  { placement = defaultSettings.placement, lod = true } = {},
+  { placement = defaultSettings.placement, lod = true, harbor = 'harbor-65' }: PresetOptions = {},
 ): {
   readonly input: PlacedScene | GraphLayout;
   readonly placed: PlacedScene;
@@ -270,18 +291,22 @@ export function buildPreset(
     };
   }
   if (scene === 'placement') {
-    const layout = placementGrid();
+    const layout = placementGrid(harbor);
+    const labels = ['A', 'B', 'Gate', 'Pier'];
+    if (harbor !== 'harbor-65') {
+      labels.push('E', 'N2');
+    }
     return {
       input: layout,
       placed: layout.scene,
       options: {
         routing: true,
         ...(lod && { lod: { maxInstances: 2_048 } }),
-        labels: ['A', 'B', 'Gate', 'Pier'].map((id, i) => ({
+        labels: labels.map((id, i) => ({
           id,
           text: id,
           kind: 'node',
-          priority: 4 - i,
+          priority: labels.length - i,
         })),
       },
     };
@@ -340,7 +365,7 @@ export function buildPreset(
 
 export function preparePreset(
   scene: PlacedPreset,
-  { placement = defaultSettings.placement, lod = true, geometryRevision = 0 } = {},
+  { geometryRevision = 0, ...options }: PresetOptions & { geometryRevision?: number } = {},
 ): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
@@ -348,7 +373,7 @@ export function preparePreset(
   labels?: typeof regionNames;
   specimenSource: SpecimenSource;
 } {
-  const { input, ...preset } = buildPreset(scene, { placement, lod });
+  const { input, ...preset } = buildPreset(scene, options);
   const { placed } = preset;
   const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
   const snapshot = packScene(input, { geometryRevision });

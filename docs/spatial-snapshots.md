@@ -28,9 +28,9 @@ World coordinates use binary64 numbers. The global plan axes `u` and `v` have eq
 
 ## Save an arrangement
 
-For [editable grid scenes](engine.md#move-swap-and-restore-nodes), keep the complete input snapshot as the base. Assign a nonempty `baseKey` to that exact layout, including ordering, geometry and layout settings. Use a new key if the base changes. The engine relies on this identity and performs no reconciliation across different inputs.
+For [editable grid scenes](engine.md#move-swap-and-restore-nodes), keep the complete input snapshot as the base. Assign a nonempty `baseKey` to that exact layout, including ordering, geometry and layout settings. Reuse that key when reopening the same base. When the input changes, assign a fresh key and [reconcile saved positions](#reconcile-saved-positions) before installation.
 
-Import `NodeSlot`, `NodePlace`, `NodePosition`, `LayoutPatch`, `PlacementState`, `PriorPlace`, `PlacementStep`, `PlacementSteps` and `LayoutTransaction` as types from `strategl/layout` or directly alongside `PlacementEditor` from `strategl`. A slot records the lower corner in integer world units relative to the primary fragment of `explicitContainerId`. For an owner with child containers this offset includes the position of its direct field. Projection, screen size, chunk addresses and row order play no part in the slot.
+Import `NodeSlot`, `NodePlace`, `NodePosition`, `LayoutPatch`, `PlacementState`, `PriorPlace`, `PlacementStep`, `PlacementSteps`, `LayoutTransaction`, `ReconcilePlacementOptions`, `PlacementClaim`, `PlacementPruned`, `PlacementConflict`, `PlacementUndoFailure`, `PlacementReconciliation`, `PlacementErrorCode` and `PlacementError` from `strategl/layout` or directly alongside `PlacementEditor` from `strategl`. A slot records the lower corner in integer world units relative to the primary fragment of `explicitContainerId`. For an owner with child containers this offset includes the position of its direct field. Projection, screen size, chunk addresses and row order play no part in the slot.
 
 Save the state from `engine.placement.save()` and the last accepted move or swap transaction together in one JSON record. Store `null` in place of the transaction after undo.
 
@@ -51,6 +51,32 @@ To reopen, pass the saved state as `placement.initial`. Installation vacates the
 The mounted editor owns its working positions. Base geometry, its revision, and separate spatial and routing indices built from that snapshot keep describing the input. Public snapshot addresses in interaction events, `getTarget`, `pickPresented` and `AttributePatch` identify the original record and chunk, even when a node crosses a chunk boundary. Read current positions from the editor and current world bounds from `getTarget`. Patches still advance the original chunk's attribute revision. Undo changes only placement and preserves later attribute edits.
 
 A move updates the working bounds of the source and destination chunks. Each row stores a Float32 height. If a taller object determined the original chunk maximum, the exact height of a shorter row may be unknown. The editor allows up to half a Float32 step above that row's stored height for culling. When the original members return, the editor reuses the original bounds.
+
+## Reconcile saved positions
+
+Use `reconcilePlacement(snapshot, options)` from `strategl/layout` when the application replaces a complete grid. Supply a new `packScene(layoutGraph(graph))` snapshot, its `baseKey`, the previous `state` and the previous `transaction` or `null`. The call is synchronous and works in Node without an editor or the old snapshot. It returns an immutable, JSON-serializable proposal. [Install the accepted pair](engine.md#replace-the-data-under-an-arrangement) on that same snapshot. To decline, simply keep the current scene and record.
+
+Use records from the same document. The application must verify their origin, keep IDs stable and never recycle an ID for a different object. Assign a fresh key to each update, even when returning to an earlier dataset. A key alone cannot establish authenticity. Pass `fixedNodeIds` to protect specific nodes at their new base positions. This optional array must contain unique node IDs from the new snapshot. Command permissions such as `canMove` are independent.
+
+Each saved position requests one slot relative to its explicit owner. Manual pins take priority. If several pins compete for one eligible slot, all lose and leave that slot open to automatic requests. Automatic requests may form cycles or chains ending in a vacancy. A stationary occupant blocks an automatic request and any dependent chain. Only a pin can displace an otherwise stationary node. Within each owner, displaced nodes in ID order take vacated base slots in [grid order](graph-layout.md#spacing-and-free-cells), skipping any slots claimed by other nodes. Landmarks, larger objects and protected nodes stay at their new base positions. Unrecorded automatic positions come from the new layout.
+
+The result is a `PlacementReconciliation`. Each request appears once in the first three lists below as a `PlacementClaim` (`{ nodeId, place }`) with a reason when rejected (`PlacementPruned` or `PlacementConflict`). The last swap can also imply one automatic request. If the partner returned to its original base and has no saved row, its destination is the initiator's prior slot.
+
+| Field | Meaning |
+| --- | --- |
+| `applied` | Retained `PlacementClaim` entries, including automatic ones that now match the base |
+| `pruned` | `PlacementPruned`: no such ID (`missing`), different kind or size (`unsupported`), changed container (`reparented`) or lost slot (`outside`) |
+| `conflicts` | `PlacementConflict`: protected participant or fixed/unit-landmark target (`fixed`, with `occupantId: null` when `nodeId` itself is protected or the blocking ID otherwise), equal claims (`contested`) or blocked automatic request (`occupied`, with the blocking `occupantId`) |
+| `displaced` | All final automatic differences from the new base, as steps from base to result. These include applied automatic requests away from base. |
+| `state` | Strictly reopenable state with the new key and unchanged revision. The cleaned pins are in `state.patch.nodePins`. |
+| `transaction` | The single operation rebound to the new key, or `null` |
+| `undoFailure` | `PlacementUndoFailure` explaining why undo could not carry over, or `null` for success or no history |
+
+Report lists and position arrays use ID order by JavaScript string comparison. Transaction steps keep participant order. Identical inputs produce the same result regardless of the order of the saved rows. Reordering the graph itself can change its base layout.
+
+Invalid arguments or an unsuitable snapshot throw `RangeError`. The function rejects `baseKey === state.baseKey`. The application ensures uniqueness across earlier updates. The `transaction` field is required even when there is no operation; omitting it or passing `undefined` throws `RangeError`, so pass `null` when there is no undo. A malformed state, duplicate node ID across either section or inconsistent undo binding throws `PlacementError` with code `invalid-initial`. A `null` or mismatched transaction affects only undo.
+
+The snapshot and input record stay unchanged. Allow for a complete snapshot validation on each update and O(n + k log k) placement work for n objects and k requests. For large inputs, plan this work outside the frame loop.
 
 ## Chunk ownership and precision
 

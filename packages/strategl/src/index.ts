@@ -24,7 +24,15 @@ export {
   type PlacementStep,
   type PlacementSteps,
   type PriorPlace,
-} from './layout/placement.js';
+} from './layout/placement-state.js';
+export type {
+  PlacementClaim,
+  PlacementConflict,
+  PlacementPruned,
+  PlacementReconciliation,
+  PlacementUndoFailure,
+  ReconcilePlacementOptions,
+} from './layout/reconcile-placement.js';
 export type {
   Bounds,
   Chunk,

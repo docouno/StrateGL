@@ -83,7 +83,8 @@ input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
 a:focus-visible,
-.source-error:focus-visible {
+.source-error:focus-visible,
+.placement-feedback [role='status']:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -377,7 +378,7 @@ main:has(> .placement-panel) {
 }
 /* A press outside the map can enable a disabled action before release.
    Start it on the row, while letting Cancel keep its own press. */
-.placement-actions[data-placing='true'] button:disabled {
+.placement-actions[data-placing='true'] :is(button, select):disabled {
   pointer-events: none;
 }
 .placement-options,
@@ -408,13 +409,26 @@ main:has(> .placement-panel) {
   display: none;
 }
 .placement-feedback [role='status'] {
+  --status-gap: 4px;
   display: grid;
-  gap: 4px;
+  gap: var(--status-gap);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 .placement-feedback [role='status'] span {
   white-space: pre-line;
+}
+/* Keep long placement reports scrollable so actions and edge controls stay reachable. */
+.placement-actions .placement-feedback [role='status'] {
+  max-height: calc(max(4lh, round(down, 25vh - var(--status-gap), 1lh)) + var(--status-gap));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+/* Keep a focused Reset and its warning together even after a long report.
+   Leave room for the selection and both destinations of a swap. */
+.placement-actions .placement-feedback:has([role='alert']) [role='status'] {
+  --status-gap: 0px;
+  max-height: max(3lh, round(down, 20vh, 1lh));
 }
 .placement-actions strong {
   color: var(--text);
@@ -422,8 +436,19 @@ main:has(> .placement-panel) {
 .placement-feedback [role='alert'] {
   color: #ffce99;
 }
+.controls .harbor-update select {
+  min-width: 0;
+  width: auto;
+  flex: 1;
+  border: 0;
+  padding: 6px;
+}
 .placement-actions .choices button {
   flex: auto;
+}
+.placement-actions .choices.harbor-update button {
+  flex: none;
+  white-space: nowrap;
 }
 .placement-actions .choices button:enabled {
   background: var(--active);
@@ -503,6 +528,12 @@ main > .workbench-error {
     background: var(--panel-raised);
     border-bottom: 1px solid var(--stroke);
   }
+  /* A report can list every pin. Keep the warning and catalog in view. */
+  .panel > .placement-feedback [role='status'] {
+    max-height: max(2lh, round(down, 25vh, 1lh));
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
   @media (max-height: 480px) {
     /* A multiline warning must leave room to scroll the catalog. */
     .placement-feedback + .specimens .specimen-options {
@@ -530,9 +561,11 @@ main > .workbench-error {
     font-size: 12px;
     line-height: 1.1;
   }
-  .placement-panel .placement-actions,
-  .placement-panel .placement-feedback [role='status'] {
+  .placement-panel .placement-actions {
     gap: 1px;
+  }
+  .placement-panel .placement-feedback [role='status'] {
+    --status-gap: 1px;
   }
   .placement-panel ~ .perf-hud .perf-hud-metrics {
     padding-block: 4px;
@@ -587,9 +620,13 @@ main > .workbench-error {
   .placement-panel ~ .perf-hud:focus-within {
     z-index: 4;
   }
-  .controls .placement-actions,
-  .controls .placement-feedback [role='status'] {
+  .controls .placement-actions {
     gap: 2px;
+    font-size: 12px;
+    line-height: 1.1;
+  }
+  .controls .placement-feedback [role='status'] {
+    --status-gap: 2px;
     font-size: 12px;
     line-height: 1.1;
   }

@@ -3,13 +3,11 @@ import type {
   LayoutTransaction,
   NodePlace,
   NodeSlot,
-  PlacementDraft,
-  PlacementModel,
-  PlacementReason,
   PlacementState,
   PlacementStep,
   PlacementSteps,
-} from '../layout/placement.js';
+} from '../layout/placement-state.js';
+import type { PlacementDraft, PlacementModel, PlacementReason } from '../layout/placement.js';
 import type { ExplicitSceneBinding } from './scene.js';
 
 export type { PlacementReason };
