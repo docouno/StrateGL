@@ -1,14 +1,8 @@
 import { coversPixel, type PickResult } from '../interaction/pick.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import type { Point } from '../layout/model.js';
-import {
-  samePlace,
-  sameSlot,
-  type NodePlace,
-  type NodeSlot,
-  type PlacementModel,
-  type PlacementReason,
-} from '../layout/placement.js';
+import { samePlace, sameSlot, type NodePlace, type NodeSlot } from '../layout/placement-state.js';
+import type { PlacementModel, PlacementReason } from '../layout/placement.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
 import { placementRegion } from '../layout/summary.js';
 import { cellPitch, unprojectView, type CameraView } from '../viewport/camera.js';

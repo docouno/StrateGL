@@ -29,8 +29,8 @@ import {
   createPlacement,
   type PlacementDraft,
   type PlacementReason,
-  type PlacementState,
 } from '../src/layout/placement.js';
+import type { PlacementState } from '../src/layout/placement-state.js';
 import { createPlacementGeometry } from '../src/layout/placement-geometry.js';
 import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
 import { createHighlights } from '../src/runtime/highlights.js';

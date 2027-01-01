@@ -4,7 +4,8 @@ import { layoutGraph } from '../src/layout/layout-graph.js';
 import type { GraphLayout, Point } from '../src/layout/model.js';
 import { packScene } from '../src/layout/pack.js';
 import * as packed from '../src/layout/packed-tree.js';
-import { createPlacement, type PlacementState } from '../src/layout/placement.js';
+import { createPlacement } from '../src/layout/placement.js';
+import type { PlacementState } from '../src/layout/placement-state.js';
 import {
   createPlacementGeometry,
   type PlacementGeometry,
