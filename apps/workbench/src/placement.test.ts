@@ -391,12 +391,14 @@ describe('placement update ownership and stale control guards', () => {
   it('does not overwrite new update feedback on re-entrant begin/undo, keeps stale controls silent, and preserves detached feedback', () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(SAVED_HARBOR_MOVE));
     let reenterOnPreview = false;
+    let sourcesAfterBeginReentry = 0;
     const harness = createHarness({
       onSource(source) {
         if (reenterOnPreview && source?.kind === 'placed' && source.placement?.active) {
           reenterOnPreview = false;
           source.placement.cancel();
           harness.session.updatePlacement(harness.latestControls(), 'harbor-free');
+          sourcesAfterBeginReentry = harness.sources.length;
         }
       },
     });
@@ -405,6 +407,7 @@ describe('placement update ownership and stale control guards', () => {
     expect(stale.canUndo).toBe(true);
     reenterOnPreview = true;
     expect(stale.begin('A')).toBe(false);
+    expect(harness.sources.length).toBe(sourcesAfterBeginReentry);
     const updated = harness.latestControls();
     expect(updated.version).toBe('harbor-free');
     expect(updated.canUndo).toBe(true);
@@ -424,7 +427,7 @@ describe('placement update ownership and stale control guards', () => {
     expect(localStorage.getItem(STORAGE_KEY)).toBe(savedBefore);
 
     // Detached current controls (for example while a benchmark holds the canvas) must not
-    // invoke the editor or corrupt live feedback across restoration.
+    // invoke the editor, alter storage, or corrupt live feedback across restoration.
     const releaseFrame = harness.session.subscribeFrame(() => {});
     const activeEditor = harness.currentEditor()!;
     const activeCallsBefore = harness.callsFor(activeEditor);
@@ -434,7 +437,9 @@ describe('placement update ownership and stale control guards', () => {
     expect(updated.begin('A')).toBe(false);
     expect(updated.cancel()).toBe(false);
     expect(updated.undo()).toBe(false);
+    expect(updated.reset()).toBe(false);
     expect(harness.callsFor(activeEditor)).toEqual(activeCallsBefore);
+    expect(localStorage.getItem(STORAGE_KEY)).toBe(savedBefore);
     releaseFrame();
     harness.session.apply({ ...defaultSettings, scene: 'placement', edit: true }, 'restore');
     const restored = harness.latestControls();
@@ -444,17 +449,67 @@ describe('placement update ownership and stale control guards', () => {
 
     // Same re-entrancy guard for updatePlacement inside undo().
     localStorage.setItem(STORAGE_KEY, JSON.stringify(SAVED_HARBOR_MOVE));
+    let sourcesAfterUndoReentry = 0;
     const harness2 = createHarness();
     const undoControls = harness2.latestControls();
     expect(undoControls.canUndo).toBe(true);
     harness2.triggerCanMoveOnUndo(() => {
       harness2.session.updatePlacement(undoControls, 'harbor-occupied');
+      sourcesAfterUndoReentry = harness2.sources.length;
     });
     expect(undoControls.undo()).toBe(false);
+    expect(harness2.sources.length).toBe(sourcesAfterUndoReentry);
     const afterUndoReentry = harness2.latestControls();
     expect(afterUndoReentry.version).toBe('harbor-occupied');
     expect(afterUndoReentry.message).toContain('Added E and Arrival.');
     expect(afterUndoReentry.message).not.toContain('saved layout');
     harness2.session.dispose();
+
+    // Reject a superseded PlacementControls handle on the same baseKey, and preserve feedback
+    // when begin() or undo() loses engine ownership during its own callback.
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(SAVED_HARBOR_MOVE));
+    let detachOnPreview = false;
+    let releasePreviewFrame: (() => void) | undefined;
+    let previewRevision = 0;
+    let previewMessage = '';
+    const harness3 = createHarness({
+      onSource(source, engine) {
+        if (detachOnPreview && source?.kind === 'placed' && source.placement?.active) {
+          detachOnPreview = false;
+          previewRevision = source.placement.feedbackRevision;
+          previewMessage = source.placement.message;
+          releasePreviewFrame = harness3.session.subscribeFrame(() => {});
+          engine.setScene(null);
+        }
+      },
+    });
+    const firstControls = harness3.latestControls();
+    expect(firstControls.begin('A')).toBe(true);
+    expect(harness3.latestControls().cancel()).toBe(true);
+    expect(harness3.session.updatePlacement(firstControls, 'harbor-free')).toBe(false);
+
+    detachOnPreview = true;
+    expect(harness3.latestControls().begin('A')).toBe(false);
+    releasePreviewFrame!();
+    harness3.session.apply({ ...defaultSettings, scene: 'placement', edit: true }, 'restore');
+    const afterPreviewDetach = harness3.latestControls();
+    expect(afterPreviewDetach.message).toBe(previewMessage);
+    expect(afterPreviewDetach.feedbackRevision).toBe(previewRevision);
+
+    let releaseUndoFrame: (() => void) | undefined;
+    const undoDetachControls = harness3.latestControls();
+    const messageBeforeUndoDetach = undoDetachControls.message;
+    const revisionBeforeUndoDetach = undoDetachControls.feedbackRevision;
+    harness3.triggerCanMoveOnUndo(() => {
+      releaseUndoFrame = harness3.session.subscribeFrame(() => {});
+      harness3.engine.setScene(null);
+    });
+    expect(undoDetachControls.undo()).toBe(false);
+    releaseUndoFrame!();
+    harness3.session.apply({ ...defaultSettings, scene: 'placement', edit: true }, 'restore');
+    const afterUndoDetach = harness3.latestControls();
+    expect(afterUndoDetach.message).toBe(messageBeforeUndoDetach);
+    expect(afterUndoDetach.feedbackRevision).toBe(revisionBeforeUndoDetach);
+    harness3.session.dispose();
   });
 });

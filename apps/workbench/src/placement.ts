@@ -118,26 +118,41 @@ function describeUpdate(report: PlacementReconciliation, editor: PlacementEditor
     lines.push(`${nodeId} → ${describeSlot(to.slot)} Automatic`);
   }
   const failure = report.undoFailure;
-  if (failure?.reason === 'occupied') {
-    lines.push(
-      `Cannot undo ${failure.nodeId}. ${failure.occupantId} occupies ${describeSlot(failure.slot)}.`,
-    );
-  } else if (failure?.reason === 'changed') {
-    const place = editor.get(failure.nodeId)!;
-    lines.push(
-      `Cannot undo. ${failure.nodeId} is ${place.pinned ? 'pinned' : 'automatic'} at ${describeSlot(place.slot)}.`,
-    );
-  } else if (failure && 'nodeId' in failure) {
-    const reason = {
-      missing: 'was removed',
-      fixed: 'is locked',
-      unsupported: 'is no longer movable',
-      outside: 'lost its original slot',
-      reparented: 'moved to another container',
-    };
-    lines.push(`Cannot undo. ${failure.nodeId} ${reason[failure.reason]}.`);
-  } else if (failure) {
-    lines.push('Cannot undo. The saved operation is missing or does not match.');
+  if (failure) {
+    switch (failure.reason) {
+      case 'occupied':
+        lines.push(
+          `Cannot undo ${failure.nodeId}. ${failure.occupantId} occupies ${describeSlot(failure.slot)}.`,
+        );
+        break;
+      case 'changed': {
+        const place = editor.get(failure.nodeId)!;
+        lines.push(
+          `Cannot undo. ${failure.nodeId} is ${place.pinned ? 'pinned' : 'automatic'} at ${describeSlot(place.slot)}.`,
+        );
+        break;
+      }
+      case 'missing':
+      case 'fixed':
+      case 'unsupported':
+      case 'outside':
+      case 'reparented': {
+        const reason = {
+          missing: 'was removed',
+          fixed: 'is locked',
+          unsupported: 'is no longer movable',
+          outside: 'lost its original slot',
+          reparented: 'moved to another container',
+        };
+        lines.push(`Cannot undo. ${failure.nodeId} ${reason[failure.reason]}.`);
+        break;
+      }
+      case 'missing-transaction':
+      case 'invalid':
+      case 'stale':
+        lines.push('Cannot undo. The saved operation is missing or does not match.');
+        break;
+    }
   } else if (report.transaction) {
     lines.push('Undo available while editing.');
   }

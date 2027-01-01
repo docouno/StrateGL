@@ -661,6 +661,7 @@ it('clears remembered focus when PlacementActions disables or collapses choices'
 
     // 2. Focus Undo and collapse choices via editing=false -> clears hadFocus without calling onFinish
     // (Workbench moves focus to Controls), and a later actions update with body focused does not steal focus.
+    screen.getByRole('button', { name: 'Outside' }).focus();
     const undoAgain = screen.getByRole('button', { name: 'Undo' });
     undoAgain.focus();
     rerender(
