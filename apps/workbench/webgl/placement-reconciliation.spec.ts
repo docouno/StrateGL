@@ -6,13 +6,17 @@ test.afterEach(checkErrors);
 const stale = { ok: false, reason: 'stale' };
 const denied = { ok: false, reason: 'denied' };
 
-for (const swap of [false, true]) {
-  test(`undoes a reconciled ${swap ? 'swap' : 'move'} across chunks on the updated graph`, async ({
+for (const { swap, mode } of [
+  { swap: false, mode: 'plan' as const },
+  { swap: true, mode: 'plan' as const },
+  { swap: true, mode: 'isometric' as const },
+]) {
+  test(`undoes a reconciled ${swap ? 'swap' : 'move'} across chunks on the updated graph in ${mode}`, async ({
     page,
   }) => {
-    await placementPage(page, { swap, adaptive: swap });
+    await placementPage(page, { swap, adaptive: swap, mode });
     const result = await page.evaluate(
-      ({ swap, far }) => {
+      ({ swap, mode, far }) => {
         const { engine, layout, api, step, pixel } = window.runtimeLab;
         const { graph, options, changes } = window.placementLab;
         const old = engine.placement!;
@@ -65,7 +69,10 @@ for (const swap of [false, true]) {
         try {
           engine.setScene(scene, { placement: { ...options, baseKey, initial: state } });
         } catch (error) {
-          rejected = error instanceof api.PlacementError && engine.placement === old;
+          rejected =
+            error instanceof api.PlacementError &&
+            error.code === 'invalid-initial' &&
+            engine.placement === old;
         }
         const proposal = layout.reconcilePlacement(scene, {
           baseKey,
@@ -122,7 +129,7 @@ for (const swap of [false, true]) {
         const undo = editor.undo(transaction);
         const after = read();
         const hits = [1.5, 19.5].map((v) => {
-          const p = engine.project(1.5, v, 0, { x: 0, y: 0 });
+          const p = engine.project(1.5, v, mode === 'isometric' ? 0.5 : 0, { x: 0, y: 0 });
           const hit = engine.pickPresented(after.frame, p.x, p.y);
           return hit?.kind === 'node' ? hit.id : null;
         });
@@ -167,7 +174,7 @@ for (const swap of [false, true]) {
           retry: editor.undo(transaction),
         };
       },
-      { swap, far: slot(1, 19) },
+      { swap, mode, far: slot(1, 19) },
     );
     expect(result).toMatchObject({
       rejected: true,

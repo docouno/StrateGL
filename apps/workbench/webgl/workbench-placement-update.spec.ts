@@ -135,6 +135,17 @@ for (const mode of ['plan', 'isometric']) {
         places: { ...original, ...updated },
         state: { revision: 2, baseKey: 'harbor-free', undoOf: null },
       });
+      const restoredHome = projection(await frame(page)).project(
+        1.5,
+        1.5,
+        mode === 'isometric' ? 0.5 : 0,
+      );
+      await page.mouse.click(restoredHome.x, restoredHome.y);
+      await expect.poll(async () => (await frame(page)).selection).toEqual(['A']);
+      await button(page, 'Link').click();
+      await expect(page.getByText('Link · A.out → B · shown')).toBeVisible();
+      await button(page, 'Arrival').click();
+      await expect(page.getByText('Arrival · E → N2 · shown')).toBeVisible();
       await page.reload();
       expect((await current(page)).places).toMatchObject({ ...original, ...updated });
       await expect(button(page, 'Undo')).toBeDisabled();
@@ -272,6 +283,73 @@ test('never saves a candidate replaced by another installation', async ({ page }
   await expect(feedback(page)).toHaveCount(0);
   await expect(page.getByText(/Scene unavailable/).first()).toBeVisible();
   expect(await raw(page)).toBe(record);
+});
+
+test('blocks a subscriber move before the updated grid presents its first frame', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  await move(page);
+  const attempts = await page.evaluateHandle(() => {
+    const engine = window.appTrace.engine!;
+    const outcomes: unknown[] = [];
+    engine.interaction.select('N3');
+    const editor = engine.placement;
+    const stop = engine.interaction.subscribe(() => {
+      if (engine.placement && engine.placement !== editor) {
+        stop();
+        outcomes.push(
+          engine.placement.move('B', {
+            explicitContainerId: 'Harbor',
+            localU: 3,
+            localV: 17,
+          }),
+        );
+      }
+    });
+    return outcomes;
+  });
+  await apply(page);
+  expect(await attempts.jsonValue()).toEqual([{ ok: false, reason: 'unavailable' }]);
+  await expect(feedback(page)).toContainText('Undo available while editing.');
+  const after = await current(page);
+  expect(after.places).toMatchObject({
+    ...original,
+    ...updated,
+    A: place(5, 17, true),
+  });
+  expect((await read(page)).state).toEqual(after.state);
+});
+
+test('queues a re-entrant preset change during Apply update without desynchronizing Workbench', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  await move(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    engine.interaction.select('N3');
+    const originalSetScene = engine.setScene.bind(engine);
+    let installed = false;
+    const editor = engine.placement;
+    const stop = engine.interaction.subscribe(() => {
+      if (!installed && engine.placement && engine.placement !== editor) {
+        installed = true;
+        stop();
+        engine.setScene = () => {
+          engine.setScene = originalSetScene;
+          throw new RangeError('Incoming preset rejected');
+        };
+        window.history.pushState(null, '', '?scene=prisms-100&drawer=controls');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }
+    });
+  });
+  await apply(page);
+  await expect(page.getByRole('alert')).toContainText('Incoming preset rejected');
+  await expect(page.getByLabel('Scene preset')).toHaveValue('placement');
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('placement');
+  expect((await current(page)).places).toMatchObject({ ...updated, A: place(5, 17, true) });
 });
 
 test('retries the original Harbor on bad stored positions but keeps a stale external transaction separate', async ({
@@ -455,9 +533,20 @@ test('updates while viewing, retains the chosen data on reentry and protects act
   await page.getByLabel('Edit placement').check();
   await waitIdle(page);
   await page.evaluate(() => window.appTrace.engine!.interaction.select('A'));
+  // Select the second update, close and reopen Controls, and verify the choice persists and fits.
+  const harborSelect = page.getByLabel('Harbor update');
+  await harborSelect.selectOption('harbor-occupied');
+  await button(page, 'Close panel').click();
+  await button(page, 'Controls').click();
+  await expect(harborSelect).toHaveValue('harbor-occupied');
+  const selectBox = (await harborSelect.boundingBox())!;
+  const applyBox = (await button(page, 'Apply update').boundingBox())!;
+  expect(selectBox.width).toBeGreaterThan(applyBox.width);
+
   await button(page, 'Choose destination').click();
   await expect(button(page, 'Apply update')).toBeDisabled();
-  await expect(page.getByLabel('Harbor update')).toBeDisabled();
+  await expect(harborSelect).toBeDisabled();
+  await expect(harborSelect).toHaveCSS('pointer-events', 'none');
   await button(page, 'Cancel').click();
   await expect(button(page, 'Apply update')).toBeEnabled();
 });
@@ -499,10 +588,26 @@ test('keeps a focused Reset and its refusal visible after a conflicting update',
   }
 });
 
-test('keeps long reports, storage warnings and Assets accessible in a narrow drawer', async ({
+test('keeps long reports scrollable without alerts, and keeps warnings and Assets accessible', async ({
   page,
 }) => {
   await openApp(page, query);
+  for (let i = 4; i < 20; i++) {
+    await exchange(page, 'N' + i, 'A');
+  }
+  await apply(page);
+  const statusNoAlert = feedback(page).getByRole('status');
+  await expect(statusNoAlert).toHaveCSS('overscroll-behavior-y', 'contain');
+  const scrollMetrics = await statusNoAlert.evaluate((element) => ({
+    scrollHeight: element.scrollHeight,
+    clientHeight: element.clientHeight,
+  }));
+  expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight);
+  await expect(button(page, 'Undo')).toBeInViewport({ ratio: 1 });
+  await expect(button(page, 'Link')).toBeInViewport({ ratio: 1 });
+
+  await button(page, 'Reset placement').click();
+  await waitIdle(page);
   for (let i = 4; i < 20; i++) {
     await exchange(page, 'N' + i, 'A');
   }
@@ -535,11 +640,27 @@ test('keeps long reports, storage warnings and Assets accessible in a narrow dra
   await expect.poll(() => report.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });
 
-test('restores an accepted update and its undo after a benchmark takes the canvas', async ({
+test('restores an accepted update and clears an active gesture after a benchmark takes the canvas', async ({
   page,
 }) => {
   test.setTimeout(90_000);
   await openApp(page, query);
+  // Start Choose destination before launching the benchmark to verify active clears on restore.
+  await page.evaluate(() => window.appTrace.engine!.interaction.select('A'));
+  await button(page, 'Choose destination').click();
+  await expect(button(page, 'Apply update')).toBeDisabled();
+  await button(page, 'Run benchmark').click();
+  await page.waitForFunction(() =>
+    window.appTrace.frames.some(
+      ({ stats }) => stats.visibleInstances === 10001 && stats.chunkUploads > 0,
+    ),
+  );
+  await button(page, 'Cancel benchmark').press('Enter');
+  await waitIdle(page);
+  await expect(button(page, 'Apply update')).toBeEnabled();
+  await page.evaluate(() => window.appTrace.engine!.interaction.select('A'));
+  await expect(button(page, 'Choose destination')).toBeEnabled();
+
   await exchange(page);
   await apply(page);
   const updatedGrid = await current(page);

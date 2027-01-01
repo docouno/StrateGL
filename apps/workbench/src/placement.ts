@@ -97,11 +97,7 @@ interface Installation {
   message: string;
 }
 
-function describeUpdate(
-  report: PlacementReconciliation,
-  snapshot: SceneSnapshot,
-  editor: PlacementEditor,
-) {
+function describeUpdate(report: PlacementReconciliation, editor: PlacementEditor) {
   const lines = ['Added E and Arrival. Removed N3.'];
   for (const { nodeId, place } of report.applied) {
     if (place.pinned) {
@@ -111,14 +107,12 @@ function describeUpdate(
   for (const { nodeId, reason } of report.pruned) {
     lines.push(`Dropped ${nodeId} (${reason}).`);
   }
-  for (const { nodeId, place, reason } of report.conflicts) {
-    const { localU, localV } = place.slot;
-    const occupant = snapshot.nodes.find(({ id }) => {
-      const current = editor.get(id)?.slot;
-      return current?.localU === localU && current.localV === localV;
-    });
-    const detail = occupant ? `${reason} by ${occupant.id}` : reason;
-    lines.push(`${nodeId} · ${describeSlot(place.slot)} ${detail}.`);
+  for (const conflict of report.conflicts) {
+    const detail =
+      conflict.reason === 'occupied' || (conflict.reason === 'fixed' && conflict.occupantId)
+        ? `${conflict.reason} by ${conflict.occupantId}`
+        : conflict.reason;
+    lines.push(`${conflict.nodeId} · ${describeSlot(conflict.place.slot)} ${detail}.`);
   }
   for (const { nodeId, to } of report.displaced) {
     lines.push(`${nodeId} → ${describeSlot(to.slot)} Automatic`);
@@ -222,7 +216,13 @@ export function createPlacementDemo(
       canSwap: () => editing,
       onInstall,
       onPreview(preview) {
-        if (binding !== live || binding.editor !== engine()?.placement) {
+        if (binding !== live) {
+          return;
+        }
+        if (binding.editor !== engine()?.placement) {
+          if (preview === null) {
+            active = null;
+          }
           return;
         }
         if (preview) {
@@ -244,7 +244,11 @@ export function createPlacementDemo(
         refresh();
       },
       onChange({ kind, transaction }, activeEditor) {
-        if (binding.editor !== activeEditor || engine()?.placement !== activeEditor) {
+        if (
+          binding !== live ||
+          binding.editor !== activeEditor ||
+          engine()?.placement !== activeEditor
+        ) {
           return;
         }
         binding.saved = {
@@ -259,13 +263,9 @@ export function createPlacementDemo(
           const verb = kind === 'move' ? 'Moved' : 'Restored';
           binding.message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
         }
-        // A subscriber may edit the incoming grid before setScene returns.
-        // Save that pair only when the session confirms the installation.
-        if (binding === live) {
-          unsaved = true;
-          persist(binding.saved);
-          refresh();
-        }
+        unsaved = true;
+        persist(binding.saved);
+        refresh();
       },
     };
   }
@@ -307,9 +307,7 @@ export function createPlacementDemo(
           return candidate.editor !== null && candidate.editor === engine()?.placement;
         },
         accept() {
-          if (candidate.saved === saved) {
-            candidate.message = describeUpdate(result, snapshot, candidate.editor!);
-          }
+          candidate.message = describeUpdate(result, candidate.editor!);
           live = candidate;
           unsaved = true;
           persist(live.saved);
@@ -319,6 +317,7 @@ export function createPlacementDemo(
     },
     install<T>(open: (placement: PlacementOptions) => T, resetBase: () => void): T {
       live.editor = null;
+      active = null;
       if (!blocked) {
         const activeEngine = engine();
         const hadInitial = live.saved !== null;

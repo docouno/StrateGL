@@ -1120,9 +1120,10 @@ export function openSession(
     const demo = prepared.demo;
     const edge = engine.highlightedEdgeId;
     const targets = engine.highlightedTargetIds;
-    changing = 'source';
+    changing = 'edit';
+    let next: PlacedSource | undefined;
     try {
-      const next = {
+      next = {
         kind: 'placed' as const,
         ...preparePreset('placement', { lod: applied.lod, geometryRevision: ++grant, harbor }),
         demo,
@@ -1133,15 +1134,15 @@ export function openSession(
       }
       const frameId = engine.getStats().frameId;
       let notice = interactionError(() =>
-        engine.setScene(next.snapshot, {
-          ...sceneOptions(next, applied),
+        engine.setScene(next!.snapshot, {
+          ...sceneOptions(next!, applied),
           placement: update.placement,
         }),
       );
       // A listener can throw after binding, install a different map or issue
       // another command. Verify ownership again after restoring each highlight.
       const installed = () =>
-        live() && prepared === previous && update.installed && installedSnapshot(next.snapshot);
+        live() && prepared === previous && update.installed && installedSnapshot(next!.snapshot);
       if (installed() && targets.length && !engine.highlightedTargetIds.length) {
         const kept = targets.filter((id) => engine.interaction.getTarget(id));
         if (kept.length) {
@@ -1171,7 +1172,6 @@ export function openSession(
       update.accept();
       publishInstalled(notice && 'Notification failed. ' + notice);
       observeScene(applied, next);
-      return true;
     } catch (reason) {
       if (live() && prepared === previous && ownsPlaced()) {
         publishInstalled('Update failed. ' + errorMessage(reason));
@@ -1181,7 +1181,11 @@ export function openSession(
     } finally {
       changing = null;
       applyPending();
+      if (active && editQueue?.incomingScene('placement')) {
+        editQueue.flush();
+      }
     }
+    return ownsPlaced() && prepared === next;
   }
 
   function installSource(
@@ -2266,7 +2270,12 @@ export function openSession(
       }
       // An edit already positions the new sheet. Apply the incoming
       // settings without fitting that same sheet a second time.
-      if (changing === 'edit' && action === 'navigate' && settings.scene === applied.scene) {
+      if (
+        changing === 'edit' &&
+        action === 'navigate' &&
+        isPlan(applied.scene) &&
+        settings.scene === applied.scene
+      ) {
         action = 'change';
       }
       pending = { settings, action, request: revealRequest };

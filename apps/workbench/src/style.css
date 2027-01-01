@@ -83,7 +83,8 @@ input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
 a:focus-visible,
-.source-error:focus-visible {
+.source-error:focus-visible,
+.placement-feedback [role='status']:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -377,7 +378,7 @@ main:has(> .placement-panel) {
 }
 /* A press outside the map can enable a disabled action before release.
    Start it on the row, while letting Cancel keep its own press. */
-.placement-actions[data-placing='true'] button:disabled {
+.placement-actions[data-placing='true'] :is(button, select):disabled {
   pointer-events: none;
 }
 .placement-options,
@@ -416,12 +417,17 @@ main:has(> .placement-panel) {
 .placement-feedback [role='status'] span {
   white-space: pre-line;
 }
+/* Keep long placement reports scrollable so actions and edge controls stay reachable. */
+.placement-actions .placement-feedback [role='status'] {
+  max-height: max(4lh, round(down, 25vh, 1lh));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
 /* Keep a focused Reset and its warning together even after a long report.
    Leave room for the selection and both destinations of a swap. */
 .placement-actions .placement-feedback:has([role='alert']) [role='status'] {
   gap: 0;
   max-height: max(3lh, round(down, 20vh, 1lh));
-  overflow: auto;
 }
 .placement-actions strong {
   color: var(--text);
@@ -436,11 +442,12 @@ main:has(> .placement-panel) {
   border: 0;
   padding: 6px;
 }
-.harbor-update button {
-  white-space: nowrap;
-}
 .placement-actions .choices button {
   flex: auto;
+}
+.placement-actions .choices.harbor-update button {
+  flex: none;
+  white-space: nowrap;
 }
 .placement-actions .choices button:enabled {
   background: var(--active);
@@ -524,6 +531,7 @@ main > .workbench-error {
   .panel > .placement-feedback [role='status'] {
     max-height: max(2lh, round(down, 25vh, 1lh));
     overflow: auto;
+    overscroll-behavior: contain;
   }
   @media (max-height: 480px) {
     /* A multiline warning must leave room to scroll the catalog. */

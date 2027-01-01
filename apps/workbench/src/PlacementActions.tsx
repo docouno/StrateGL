@@ -1,4 +1,4 @@
-import { useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
+import { useEffectEvent, useLayoutEffect, useRef } from 'react';
 import type { HarborUpdate } from './scenes.js';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
 
@@ -29,6 +29,8 @@ export function PlacementActions({
   actions,
   editing,
   disabled,
+  update,
+  onSelectUpdate,
   onEdit,
   onUpdate,
   onBegin,
@@ -38,6 +40,8 @@ export function PlacementActions({
   actions: PlacementControls;
   editing: boolean;
   disabled: boolean;
+  update?: HarborUpdate | undefined;
+  onSelectUpdate?: ((version: HarborUpdate) => void) | undefined;
   onUpdate?: ((version: HarborUpdate) => boolean) | undefined;
   onEdit: (enabled: boolean) => void;
   onBegin: () => void;
@@ -46,7 +50,6 @@ export function PlacementActions({
 }) {
   const { active, blocked, canUndo, error, feedbackRevision, hasChanges, id, message, place } =
     actions;
-  const [update, setUpdate] = useState<HarborUpdate>('harbor-free');
   const group = useRef<HTMLFieldSetElement>(null);
   const hadFocus = useRef(false);
   const revealFeedback = useEffectEvent(() => {
@@ -211,13 +214,13 @@ export function PlacementActions({
           </button>
         </div>
       )}
-      {onUpdate && !blocked && actions.version === 'harbor-65' && (
+      {onUpdate && update && onSelectUpdate && !blocked && actions.version === 'harbor-65' && (
         <div className="choices harbor-update">
           <select
             aria-label="Harbor update"
             disabled={active}
             value={update}
-            onChange={(event) => setUpdate(event.target.value as HarborUpdate)}
+            onChange={(event) => onSelectUpdate(event.target.value as HarborUpdate)}
           >
             <option value="harbor-free">Keep A’s start free</option>
             <option value="harbor-occupied">Put E at A’s start</option>
